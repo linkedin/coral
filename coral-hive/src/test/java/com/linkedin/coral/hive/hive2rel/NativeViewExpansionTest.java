@@ -509,6 +509,31 @@ public class NativeViewExpansionTest {
     }
   }
 
+  /**
+   * The caller-captured root is seeded at open. Renaming its stored column in place after open but before the first
+   * expansion must not change that request's output, and the provider is never asked for the root; a request opened
+   * afterwards sees the new alias.
+   */
+  @Test
+  public void testRootSeedIsSnapshotAtOpen() throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    CoralObjectId root = id("oh", "db1", "root");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int"));
+    List<StructField> storedFields = new ArrayList<>(Collections.singletonList(StructField.of("a", type("int"))));
+    MutableViewTable rootTable = new MutableViewTable(StructType.of(storedFields, true),
+        localView(root, "SELECT x FROM base", struct("x:int")).getNativeViewDefinition().get());
+
+    try (NativeViewResolution first = NativeViewResolution.open(provider, root, rootTable)) {
+      storedFields.set(0, StructField.of("renamed", type("int")));
+      assertEquals(first.expand().getRowType().getFieldNames(), Collections.singletonList("a"));
+    }
+
+    try (NativeViewResolution second = NativeViewResolution.open(provider, root, rootTable)) {
+      assertEquals(second.expand().getRowType().getFieldNames(), Collections.singletonList("renamed"));
+    }
+    assertEquals(provider.reads(root), 0, "the captured root must never be read from the provider");
+  }
+
   @Test
   public void testDirectCycleFailsWithOrderedPath() throws Exception {
     NativeViewTestCatalog provider = new NativeViewTestCatalog();
