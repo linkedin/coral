@@ -128,6 +128,25 @@ public class NativeViewSparkExpansionTest {
         "SELECT t1.y, t1.x\n" + "FROM spark_catalog.db1.t2 t1\n" + "WHERE t1.x > 1");
   }
 
+  /** Each occurrence of a child with a lateral explode explodes its own scan alias; no view name is emitted. */
+  @Test
+  public void testRepeatedLateralChildExplodesItsOwnOccurrence() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "id:int", "arr:array<int>"));
+    provider.add(CHILD,
+        localView(CHILD, "SELECT b.id, t.e FROM base b LATERAL VIEW explode(b.arr) t AS e", struct("id:int", "e:int")));
+    NativeCoralView root =
+        localView(ROOT, "SELECT l.id, r.e FROM child l JOIN child r ON l.id = r.id", struct("id:int", "e:int"));
+
+    String sql = expand(provider, root, baseToSparkCatalog()).getSql();
+
+    assertEquals(sql.split("LATERAL VIEW EXPLODE\\(", -1).length - 1, 2, sql);
+    assertTrue(sql.contains("EXPLODE(base.arr)"), sql);
+    assertTrue(sql.contains("EXPLODE(base0.arr)"), sql);
+    assertFalse(sql.contains("child"), sql);
+    assertEquals(provider.reads(CHILD), 1);
+  }
+
   @Test
   public void testRepeatedScansAreEachMapped() {
     NativeViewTestCatalog provider = new NativeViewTestCatalog();

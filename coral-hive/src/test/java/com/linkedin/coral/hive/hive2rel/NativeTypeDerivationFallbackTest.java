@@ -6,6 +6,7 @@
 package com.linkedin.coral.hive.hive2rel;
 
 import java.lang.reflect.Proxy;
+import java.util.Collections;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
@@ -17,6 +18,7 @@ import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.validate.SqlValidator;
+import org.apache.calcite.sql.validate.SqlValidatorException;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -32,66 +34,138 @@ import static org.testng.Assert.*;
 
 
 /**
- * Type derivation tries several candidate SELECTs and tolerates ordinary validation misses. A typed native
- * failure, or an {@link Error}, is terminal: it must surface unchanged after the first candidate, without
- * trying the next one and without being masked by the generic derivation error.
+ * The native type-derivation seam used by the Trino and Spark emitters tries several candidate SELECTs and
+ * tolerates ordinary Calcite validation rejections. A typed native failure, an {@link Error} or an interruption is
+ * terminal: it stops further candidates and surfaces as the original typed error, the same {@code Error}, or an
+ * {@code INTERRUPTED} failure at the emitter stage, never as the generic derivation error.
  */
 public class NativeTypeDerivationFallbackTest {
   // Two top-level SELECTs give type derivation two candidates.
   private static final String TOP_SQL = "SELECT a FROM foo UNION ALL SELECT a FROM bar";
+  private static final CoralObjectId ROOT = id("oh", "db1", "root");
   private static final IllegalStateException BACKEND_FAILURE = new IllegalStateException("metadata backend down");
 
-  /** A real typed failure produced by a native request whose provider failed for the base table. */
+  /** A real typed failure produced by a separate native request whose provider failed for the base table. */
   private static NativeViewResolutionException providerFailure() throws Exception {
-    CoralObjectId root = id("oh", "db1", "root");
     CoralObjectId base = id("oh", "db1", "base");
     NativeViewTestCatalog provider = new NativeViewTestCatalog().failOn(base, BACKEND_FAILURE);
-    NativeCoralView rootView = localView(root, "SELECT x FROM base", struct("x:int"));
-    try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
+    NativeCoralView rootView = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, rootView)) {
       NativeViewResolutionException e = expectNativeFailure(request::expand);
-      assertFailure(e, PROVIDER_FAILURE, LOOKUP, root, base);
+      assertFailure(e, PROVIDER_FAILURE, LOOKUP, ROOT, base);
       return e;
     }
   }
 
-  @DataProvider(name = "terminalFailures")
-  public Object[][] terminalFailures() throws Exception {
+  private static TypeDerivationUtil nativeUtil(Throwable firstValidationFailure, AtomicInteger validations,
+      NativeViewResolutionException.Stage stage) throws Exception {
+    return TypeDerivationUtil.forNativeView(validator(firstValidationFailure, validations),
+        SqlParser.create(TOP_SQL).parseQuery(), stage, ROOT);
+  }
+
+  private static Throwable derive(TypeDerivationUtil util) {
+    return expectThrowable(() -> util.getRelDataType(new SqlIdentifier("a", SqlParserPos.ZERO)));
+  }
+
+  @DataProvider(name = "typedFailures")
+  public Object[][] typedFailures() throws Exception {
     NativeViewResolutionException typed = providerFailure();
     return new Object[][] { { typed, typed },
 
-        // A known Calcite wrapper is unwrapped to the typed failure.
-        { new CalciteContextException("validation failed", typed), typed },
-
-        { new TerminalTestError(), null } };
+        { new CalciteContextException("validation failed", typed), typed } };
   }
 
-  @Test(dataProvider = "terminalFailures")
-  public void testTerminalFailureIsNotMaskedByCandidateFallback(Throwable thrownByValidator,
-      NativeViewResolutionException expectedTyped) throws Exception {
+  @Test(dataProvider = "typedFailures")
+  public void testTypedFailureSurvivesRawOrCalciteWrapped(Throwable injected, NativeViewResolutionException typed)
+      throws Exception {
     AtomicInteger validations = new AtomicInteger();
-    TypeDerivationUtil util =
-        new TypeDerivationUtil(validator(thrownByValidator, validations), SqlParser.create(TOP_SQL).parseQuery());
 
-    Throwable failure = expectThrowable(() -> util.getRelDataType(new SqlIdentifier("a", SqlParserPos.ZERO)));
+    Throwable failure = derive(nativeUtil(injected, validations, TRANSLATE));
 
-    assertEquals(validations.get(), 1, "no further candidate may be tried after a terminal failure");
-    if (expectedTyped == null) {
-      assertSame(failure, thrownByValidator);
-    } else {
-      assertTrue(failure instanceof NativeViewResolutionException, "got " + failure);
-      NativeViewResolutionException typed = (NativeViewResolutionException) failure;
-      assertEquals(typed.getCategory(), expectedTyped.getCategory());
-      assertEquals(typed.getStage(), expectedTyped.getStage());
-      assertEquals(typed.getIdentityPath(), expectedTyped.getIdentityPath());
-      assertSame(typed.getCause(), BACKEND_FAILURE);
+    assertSame(failure, typed);
+    assertSame(failure.getCause(), BACKEND_FAILURE);
+    assertEquals(validations.get(), 1, "no further candidate may be tried");
+  }
+
+  @Test
+  public void testErrorEscapesUnchangedRawOrCalciteWrapped() throws Exception {
+    TerminalTestError error = new TerminalTestError();
+    for (Throwable injected : new Throwable[] { error, new CalciteContextException("validation failed", error) }) {
+      AtomicInteger validations = new AtomicInteger();
+
+      assertSame(derive(nativeUtil(injected, validations, EMIT_SPARK)), error);
+      assertEquals(validations.get(), 1, "no further candidate may be tried");
     }
   }
 
+  @DataProvider(name = "emitterStages")
+  public Object[][] emitterStages() {
+    return new Object[][] { { TRANSLATE }, { EMIT_SPARK } };
+  }
+
+  @Test(dataProvider = "emitterStages")
+  public void testInterruptionIsTerminalAtTheEmitterStage(NativeViewResolutionException.Stage stage) throws Exception {
+    InterruptedException interrupted = new InterruptedException();
+    AtomicInteger validations = new AtomicInteger();
+    try {
+      Throwable failure =
+          derive(nativeUtil(new CalciteContextException("validation interrupted", interrupted), validations, stage));
+
+      assertTrue(failure instanceof NativeViewResolutionException, "got " + failure);
+      NativeViewResolutionException typed = (NativeViewResolutionException) failure;
+      assertEquals(typed.getCategory(), INTERRUPTED);
+      assertEquals(typed.getStage(), stage);
+      assertEquals(typed.getIdentityPath(), Collections.singletonList(ROOT));
+      assertSame(typed.getCause(), interrupted);
+      assertEquals(validations.get(), 1, "no further candidate may be tried");
+      assertTrue(Thread.currentThread().isInterrupted(), "the interrupt flag must be restored");
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  /** Control: an ordinary Calcite candidate rejection is retried and the type is derived from the next candidate. */
+  @Test
+  public void testOrdinaryCandidateRejectionIsRetried() throws Exception {
+    AtomicInteger validations = new AtomicInteger();
+    CalciteContextException rejection = candidateMiss();
+
+    RelDataType type =
+        nativeUtil(rejection, validations, TRANSLATE).getRelDataType(new SqlIdentifier("a", SqlParserPos.ZERO));
+
+    assertEquals(type.getSqlTypeName(), SqlTypeName.INTEGER);
+    assertEquals(validations.get(), 2);
+  }
+
+  /** When every candidate misses, the generic derivation failure keeps the miss chained for the emitter. */
+  @Test
+  public void testExhaustedOrdinaryMissesRetainTheChainedFailure() throws Exception {
+    AtomicInteger validations = new AtomicInteger();
+    TypeDerivationUtil util = TypeDerivationUtil.forNativeView(validator(candidateMiss(), validations, true),
+        SqlParser.create(TOP_SQL).parseQuery(), TRANSLATE, ROOT);
+
+    Throwable failure = derive(util);
+
+    assertTrue(failure instanceof RuntimeException, "got " + failure);
+    assertFalse(failure instanceof NativeViewResolutionException, "an ordinary miss is not a typed native failure");
+    assertNotNull(failure.getCause());
+    assertTrue(validations.get() > 1, "every candidate must be tried");
+  }
+
+  private static CalciteContextException candidateMiss() {
+    return new CalciteContextException("candidate validation miss",
+        new SqlValidatorException("candidate validation miss", null));
+  }
+
   /**
-   * A validator whose first validation throws {@code failure} and whose later validations would succeed, so a
-   * fallback that swallowed the failure would return a type instead of throwing.
+   * A validator whose first validation throws {@code failure} and whose later validations succeed, so a fallback that
+   * swallowed a terminal failure would return a type instead of throwing.
    */
   private static SqlValidator validator(Throwable failure, AtomicInteger validations) {
+    return validator(failure, validations, false);
+  }
+
+  private static SqlValidator validator(Throwable failure, AtomicInteger validations, boolean alwaysFail) {
     RelDataTypeFactory typeFactory = new JavaTypeFactoryImpl();
     RelDataType row = typeFactory.builder().add("a", SqlTypeName.INTEGER).build();
     return (SqlValidator) Proxy.newProxyInstance(SqlValidator.class.getClassLoader(),
@@ -100,7 +174,7 @@ public class NativeTypeDerivationFallbackTest {
             case "getValidatedNodeTypeIfKnown":
               return null;
             case "validate":
-              if (validations.incrementAndGet() == 1) {
+              if (validations.incrementAndGet() == 1 || alwaysFail) {
                 throw failure;
               }
               return args[0];

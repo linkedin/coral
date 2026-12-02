@@ -5,16 +5,18 @@
  */
 package com.linkedin.coral.hive.hive2rel;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.core.CorrelationId;
+import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.iceberg.Schema;
@@ -228,8 +230,8 @@ public class NativeViewExpansionTest {
   }
 
   /**
-   * A child with a correlated subquery, referenced twice, must not share correlation IDs between its occurrences:
-   * each occurrence gets a fresh conversion with the same reconciled row type.
+   * A child whose correlation is bound entirely inside its own definition is converted afresh per occurrence: the
+   * two occurrences have the same row type but no correlation ID in common, and the child is read once.
    */
   @Test
   public void testCorrelatedChildOccurrencesDoNotShareCorrelationIds() throws Exception {
@@ -245,21 +247,44 @@ public class NativeViewExpansionTest {
     NativeCoralView rootView = localView(root, "SELECT l.x FROM child l JOIN child r ON l.x = r.x", struct("x:int"));
 
     try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
-      List<CorrelationId> correlations = new ArrayList<>();
-      new RelVisitor() {
-        @Override
-        public void visit(RelNode node, int ordinal, RelNode parent) {
-          if (node instanceof Correlate) {
-            correlations.add(((Correlate) node).getCorrelationId());
-          }
-          super.visit(node, ordinal, parent);
-        }
-      }.go(request.expand());
-
-      assertEquals(correlations.size(), 2, "one correlation per child occurrence");
-      assertNotEquals(correlations.get(0), correlations.get(1));
+      Join join = firstJoin(request.expand());
+      assertEquals(join.getLeft().getRowType(), join.getRight().getRowType());
+      Set<CorrelationId> left = correlationIds(join.getLeft());
+      Set<CorrelationId> right = correlationIds(join.getRight());
+      assertFalse(left.isEmpty(), "expected the child's correlated EXISTS to keep a correlation");
+      assertFalse(right.isEmpty(), "expected the child's correlated EXISTS to keep a correlation");
+      left.retainAll(right);
+      assertTrue(left.isEmpty(), "correlation IDs shared by both occurrences: " + left);
     }
     assertEquals(provider.reads(child), 1);
+  }
+
+  private static Join firstJoin(RelNode rel) {
+    if (rel instanceof Join) {
+      return (Join) rel;
+    }
+    for (RelNode input : rel.getInputs()) {
+      Join join = firstJoin(input);
+      if (join != null) {
+        return join;
+      }
+    }
+    return null;
+  }
+
+  private static Set<CorrelationId> correlationIds(RelNode rel) {
+    Set<CorrelationId> ids = new HashSet<>();
+    new RelVisitor() {
+      @Override
+      public void visit(RelNode node, int ordinal, RelNode parent) {
+        ids.addAll(node.getVariablesSet());
+        if (node instanceof Correlate) {
+          ids.add(((Correlate) node).getCorrelationId());
+        }
+        super.visit(node, ordinal, parent);
+      }
+    }.go(rel);
+    return ids;
   }
 
   @Test
@@ -321,7 +346,7 @@ public class NativeViewExpansionTest {
 
     try (NativeViewResolution first = NativeViewResolution.open(provider, root, rootView)) {
       RelNode before = first.expand();
-      mutable.schema = struct("x:string", "y:int");
+      mutable.schema = struct("x:int", "y:string");
       mutable.properties = Collections.singletonMap("version", "2");
 
       CoralTable captured = first.getCatalog().getTable(base);
@@ -334,7 +359,7 @@ public class NativeViewExpansionTest {
     try (NativeViewResolution second = NativeViewResolution.open(provider, root, rootView)) {
       second.expand();
       CoralTable fresh = second.getCatalog().getTable(base);
-      assertEquals(fresh.getSchema(), struct("x:string", "y:int"));
+      assertEquals(fresh.getSchema(), struct("x:int", "y:string"));
       assertEquals(fresh.properties(), Collections.singletonMap("version", "2"));
     }
     assertEquals(provider.reads(base), 2, "one capture per request");

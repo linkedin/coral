@@ -175,22 +175,38 @@ public class NativeViewReconciliationTest {
     assertFalse(rel.getRowType().getFieldList().get(1).getType().isNullable());
   }
 
-  /**
-   * The parent validates against the child's reconciled plan, so the row type the child adapter reports and the plan
-   * it returns agree, including a non-null child expression behind a nullable stored column. Runs with Java
-   * assertions enabled, because Coral skips Calcite's converted-type check.
-   */
-  @Test
-  public void testChildRowTypeAndPlanAgreeIncludingNullability() {
-    assertTrue(NativeViewReconciliationTest.class.desiredAssertionStatus(), "expected -ea");
-    NativeViewTestCatalog provider = provider("r:int not null");
-    provider.add(CHILD, localView(CHILD, "SELECT r FROM base", struct("a:int")));
-    NativeCoralView root = localView(ROOT, "SELECT a FROM child WHERE a > 0", struct("a:int"));
+  @DataProvider(name = "childNullability")
+  public Object[][] childNullability() {
+    return new Object[][] {
+        // non-null child expression behind a nullable stored column
+        { "r:int not null", "a:int", false },
 
-    RelNode rel = expand(provider, root);
-    assertFields(rel, "a", "INTEGER");
-    assertFalse(rel.getRowType().getFieldList().get(0).getType().isNullable(),
-        "the parent must see the child's actual expression nullability");
+        // nullable child expression behind a NOT NULL stored column
+        { "r:int", "a:int not null", true } };
+  }
+
+  /**
+   * The child's row type as seen by the parent equals the type of the child's own converted plan, including
+   * nullability in both directions. Runs with Java assertions enabled, because Coral skips Calcite's converted-type
+   * check.
+   */
+  @Test(dataProvider = "childNullability")
+  public void testChildRowTypeAndPlanAgreeIncludingNullability(String baseColumn, String storedChildColumn,
+      boolean nullable) {
+    assertTrue(NativeViewReconciliationTest.class.desiredAssertionStatus(), "expected -ea");
+    NativeViewTestCatalog provider = provider(baseColumn);
+    NativeCoralView childView = localView(CHILD, "SELECT r FROM base", struct(storedChildColumn));
+    provider.add(CHILD, childView);
+
+    RelDataType childPlanType;
+    try (NativeViewResolution request = NativeViewResolution.open(provider, CHILD, childView)) {
+      childPlanType = request.expand().getRowType().getFieldList().get(0).getType();
+    }
+    RelNode parent = expand(provider, localView(ROOT, "SELECT a FROM child WHERE a > 0", struct("a:int")));
+    RelDataType seenByParent = parent.getRowType().getFieldList().get(0).getType();
+
+    assertEquals(childPlanType.isNullable(), nullable);
+    assertEquals(seenByParent, childPlanType);
   }
 
   @Test
@@ -316,9 +332,11 @@ public class NativeViewReconciliationTest {
    */
   @Test
   public void testChildFailureDuringParentValidationKeepsItsIdentity() {
-    NativeViewTestCatalog provider = provider("id:int", "info:struct<a:int>");
+    // The current struct removes c and adds b. The parent reads b, which the child's stored [a,c] does not have, so
+    // the parent can only bind it after resolving the child, and that resolution fails because c was removed.
+    NativeViewTestCatalog provider = provider("id:int", "info:struct<a:int,b:string>");
     provider.add(CHILD, localView(CHILD, "SELECT id, info FROM base", struct("id:int", "info:" + OLD_INFO)));
-    NativeCoralView root = localView(ROOT, "SELECT info.c AS c FROM child", struct("c:double"));
+    NativeCoralView root = localView(ROOT, "SELECT info.b AS b FROM child", struct("b:string"));
 
     assertFailure(expandFailure(provider, root), UNSUPPORTED, RECONCILE, ROOT, CHILD);
   }

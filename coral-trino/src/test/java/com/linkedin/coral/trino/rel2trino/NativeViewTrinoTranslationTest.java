@@ -146,6 +146,25 @@ public class NativeViewTrinoTranslationTest {
     assertEquals(provider.reads(t2), 1);
   }
 
+  /** Each occurrence of a child with a lateral explode unnests its own scan alias; no view name is emitted. */
+  @Test
+  public void testRepeatedLateralChildUnnestsItsOwnOccurrence() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "id:int", "arr:array<int>"));
+    provider.add(CHILD,
+        localView(CHILD, "SELECT b.id, t.e FROM base b LATERAL VIEW explode(b.arr) t AS e", struct("id:int", "e:int")));
+    NativeCoralView root =
+        localView(ROOT, "SELECT l.id, r.e FROM child l JOIN child r ON l.id = r.id", struct("id:int", "e:int"));
+
+    String sql = translate(provider, root, mapping(BASE, id("tc", "ts", "base"))).getSql();
+
+    assertEquals(sql.split("UNNEST\\(", -1).length - 1, 2, sql);
+    assertTrue(sql.contains("UNNEST(\"base\".\"arr\")"), sql);
+    assertTrue(sql.contains("UNNEST(\"base0\".\"arr\")"), sql);
+    assertFalse(sql.contains("child"), sql);
+    assertEquals(provider.reads(CHILD), 1);
+  }
+
   @Test
   public void testRepeatedScansAreEachMappedWithDistinctAliases() {
     NativeViewTestCatalog provider = new NativeViewTestCatalog();
