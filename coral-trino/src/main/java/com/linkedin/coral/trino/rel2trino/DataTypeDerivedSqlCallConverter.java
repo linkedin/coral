@@ -12,10 +12,14 @@ import org.apache.calcite.sql.util.SqlShuttle;
 
 import com.linkedin.coral.common.HiveMetastoreClient;
 import com.linkedin.coral.common.catalog.CoralCatalog;
+import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
 import com.linkedin.coral.common.functions.Function;
 import com.linkedin.coral.common.transformers.SqlCallTransformers;
 import com.linkedin.coral.common.utils.TypeDerivationUtil;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
+import com.linkedin.coral.hive.hive2rel.NativeSourceValidation;
+import com.linkedin.coral.hive.hive2rel.functions.HiveFunctionResolver;
 import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunction;
 import com.linkedin.coral.trino.rel2trino.transformers.CastOperatorTransformer;
 import com.linkedin.coral.trino.rel2trino.transformers.ConcatOperatorTransformer;
@@ -36,7 +40,7 @@ import com.linkedin.coral.trino.rel2trino.transformers.UnionSqlCallTransformer;
  */
 public class DataTypeDerivedSqlCallConverter extends SqlShuttle {
   private final SqlCallTransformers operatorTransformerList;
-  private final HiveToRelConverter toRelConverter;
+  private final HiveFunctionResolver functionResolver;
 
   public DataTypeDerivedSqlCallConverter(HiveMetastoreClient mscClient, SqlNode topSqlNode) {
     this(new HiveToRelConverter(mscClient), topSqlNode);
@@ -46,11 +50,28 @@ public class DataTypeDerivedSqlCallConverter extends SqlShuttle {
     this(new HiveToRelConverter(coralCatalog), topSqlNode);
   }
 
+  /**
+   * Native view constructor: types are derived against the captured base tables of a native request, and a failure
+   * that is terminal for the request is not mistaken for a candidate validation miss.
+   *
+   * @param validation the request's validation context; no target names are ever registered in it
+   * @param rootId the root view of the request, which identifies an interruption
+   */
+  public DataTypeDerivedSqlCallConverter(NativeSourceValidation validation, SqlNode topSqlNode, CoralObjectId rootId) {
+    this(validation.getFunctionResolver(), topSqlNode,
+        TypeDerivationUtil.forNativeView(validation.getValidator(), topSqlNode, Stage.TRANSLATE, rootId));
+  }
+
   private DataTypeDerivedSqlCallConverter(HiveToRelConverter toRelConverter, SqlNode topSqlNode) {
-    this.toRelConverter = toRelConverter;
+    this(toRelConverter.getFunctionResolver(), topSqlNode,
+        new TypeDerivationUtil(toRelConverter.getSqlValidator(), topSqlNode));
+  }
+
+  private DataTypeDerivedSqlCallConverter(HiveFunctionResolver functionResolver, SqlNode topSqlNode,
+      TypeDerivationUtil typeDerivationUtil) {
+    this.functionResolver = functionResolver;
     topSqlNode.accept(new RegisterDynamicFunctionsForTypeDerivation());
 
-    TypeDerivationUtil typeDerivationUtil = new TypeDerivationUtil(toRelConverter.getSqlValidator(), topSqlNode);
     operatorTransformerList = SqlCallTransformers.of(new FromUtcTimestampOperatorTransformer(typeDerivationUtil),
         new GenericProjectTransformer(typeDerivationUtil), new NamedStructToCastTransformer(typeDerivationUtil),
         new ConcatOperatorTransformer(typeDerivationUtil), new SubstrOperatorTransformer(typeDerivationUtil),
@@ -70,7 +91,7 @@ public class DataTypeDerivedSqlCallConverter extends SqlShuttle {
         // Register versioned SqlUserDefinedFunctions in RelConverter's dynamicFunctionRegistry.
         // This enables the SqlValidator to derive RelDataType for SqlCalls that involve these operators.
         Function function = new Function(sqlCall.getOperator().getName(), sqlCall.getOperator());
-        toRelConverter.getFunctionResolver().addDynamicFunctionToTheRegistry(sqlCall.getOperator().getName(), function);
+        functionResolver.addDynamicFunctionToTheRegistry(sqlCall.getOperator().getName(), function);
       }
       return super.visit(sqlCall);
     }

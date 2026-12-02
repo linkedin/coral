@@ -20,6 +20,20 @@ public class CoralParseDriver extends ParseDriver {
   private static final Log LOG =
       LogFactory.getLog("com.linkedin.coral.hive.hive2rel.parsetree.parser.CoralParseDriver");
 
+  private final boolean allowMultipartRelations;
+
+  public CoralParseDriver() {
+    this(false);
+  }
+
+  /**
+   * @param allowMultipartRelations whether query relation names may have more than two parts. Only native view
+   *                                definitions qualify relations with a catalog and a multi-level namespace.
+   */
+  public CoralParseDriver(boolean allowMultipartRelations) {
+    this.allowMultipartRelations = allowMultipartRelations;
+  }
+
   @Override
   public ASTNode parse(String command) throws ParseException {
     if (LOG.isDebugEnabled()) {
@@ -48,7 +62,21 @@ public class CoralParseDriver extends ParseDriver {
 
     ASTNode tree = (ASTNode) r.getTree();
     tree.setUnknownTokenBoundaries();
+    if (!allowMultipartRelations) {
+      rejectMultipartRelations(tree);
+    }
     return tree;
+  }
+
+  private static void rejectMultipartRelations(ASTNode node) throws ParseException {
+    if (node.getType() == HiveParser.TOK_TABNAME && node.getChildCount() > 2) {
+      ArrayList<ParseError> errors = new ArrayList<>();
+      errors.add(new ParseError("relation names may have at most two parts outside native view definitions"));
+      throw new ParseException(errors);
+    }
+    for (int i = 0; i < node.getChildCount(); i++) {
+      rejectMultipartRelations((ASTNode) node.getChild(i));
+    }
   }
 
   public static class HiveLexerCoral extends HiveLexer {

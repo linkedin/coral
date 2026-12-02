@@ -5,6 +5,7 @@
  */
 package com.linkedin.coral.schema.avro;
 
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedList;
@@ -61,7 +62,11 @@ import com.linkedin.coral.com.google.common.base.Preconditions;
 import com.linkedin.coral.common.HiveMetastoreClient;
 import com.linkedin.coral.common.HiveUncollect;
 import com.linkedin.coral.common.catalog.CoralCatalog;
+import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.CoralTable;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.common.utils.NativeFailures;
+import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.hive.hive2rel.functions.OrdinalReturnTypeInferenceV2;
 
 
@@ -172,6 +177,28 @@ public class RelToAvroSchemaConverter {
   }
 
   /**
+   * Generates the avro schema of the expanded plan of a native view. Base tables are the objects the request
+   * captured, identified by the canonical identity recorded on each scan, so nothing is read from any catalog again.
+   *
+   * @param request the open request that produced {@code plan}
+   * @param plan the expanded plan of {@code request}
+   * @param strictMode configure whether to use strict mode
+   * @param forceLowercase configure whether to return view schema in lowercase mode
+   * @return avro schema of the plan, with the stored names and order of the view's top-level columns
+   * @throws NativeViewResolutionException {@code INFERENCE} at {@code INFER}, with the identity path of the base table
+   *         whose schema cannot be determined
+   */
+  public static Schema convertNativeView(@Nonnull NativeViewResolution request, @Nonnull RelNode plan,
+      boolean strictMode, boolean forceLowercase) {
+    Preconditions.checkNotNull(request, "request cannot be null");
+    Preconditions.checkNotNull(plan, "RelNode to convert cannot be null");
+
+    Map<RelNode, Schema> schemaMap = new HashMap<>();
+    plan.accept(new SchemaRelShuttle(request, schemaMap, strictMode, forceLowercase));
+    return schemaMap.get(plan);
+  }
+
+  /**
    * This class extends RelShuttleImp. It's used to generate avro schema while traversing
    * the calcite IR RelNode in a bottom-up manner
    *
@@ -206,10 +233,25 @@ public class RelToAvroSchemaConverter {
     @Nullable
     private final CoralCatalog coralCatalog;
 
+    // Set only for native views, whose base tables are resolved by canonical identity among the request's captures.
+    @Nullable
+    private final NativeViewResolution nativeRequest;
+
     public SchemaRelShuttle(@Nullable CoralCatalog coralCatalog, @Nullable HiveMetastoreClient hiveMetastoreClient,
         Map<RelNode, Schema> schemaMap, boolean strictMode, boolean forceLowercase) {
       this.coralCatalog = coralCatalog;
       this.hiveMetastoreClient = hiveMetastoreClient;
+      this.nativeRequest = null;
+      this.schemaMap = schemaMap;
+      this.strictMode = strictMode;
+      this.forceLowercase = forceLowercase;
+    }
+
+    public SchemaRelShuttle(NativeViewResolution nativeRequest, Map<RelNode, Schema> schemaMap, boolean strictMode,
+        boolean forceLowercase) {
+      this.coralCatalog = null;
+      this.hiveMetastoreClient = null;
+      this.nativeRequest = nativeRequest;
       this.schemaMap = schemaMap;
       this.strictMode = strictMode;
       this.forceLowercase = forceLowercase;
@@ -411,6 +453,16 @@ public class RelToAvroSchemaConverter {
      * @throws RuntimeException if the configured catalog/metastore cannot find the table or produce its schema.
      */
     private Schema getTableScanSchema(TableScan tableScan) {
+      if (nativeRequest != null) {
+        CoralObjectId baseId = nativeRequest.getBaseTableId(tableScan);
+        try {
+          CoralTable captured = nativeRequest.getBaseTable(tableScan);
+          return SchemaUtilities.getAvroSchemaForTable(captured, strictMode);
+        } catch (RuntimeException e) {
+          throw NativeFailures.classify(e, NativeViewResolutionException.Category.INFERENCE,
+              NativeViewResolutionException.Stage.INFER, Arrays.asList(nativeRequest.getRootId(), baseId));
+        }
+      }
       List<String> qualifiedName = tableScan.getTable().getQualifiedName();
       String dbName = qualifiedName.get(1);
       String tableName = qualifiedName.get(2);

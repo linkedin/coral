@@ -50,6 +50,8 @@ import com.linkedin.coral.com.google.common.collect.ImmutableList;
 import com.linkedin.coral.com.google.common.collect.ImmutableMap;
 import com.linkedin.coral.common.functions.CoralSqlUnnestOperator;
 import com.linkedin.coral.common.functions.FunctionFieldReferenceOperator;
+import com.linkedin.coral.common.utils.NativeScanTargets;
+import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.hive.hive2rel.functions.CoralINOperator;
 
 
@@ -64,7 +66,27 @@ public class CoralRelToSqlNodeConverter extends RelToSqlConverter {
    * Creates a CoralRelToSqlNodeConverter.
    */
   public CoralRelToSqlNodeConverter() {
+    this(null);
+  }
+
+  /**
+   * Creates a converter for the expanded plan of a native view. Every base-table scan is emitted under its canonical
+   * source identity and recorded, for {@link NativeScanTargets} to rename once all rewrites are done; and no
+   * projection is elided to a star.
+   *
+   * @param nativeRequest the request whose plan is converted, or null for the legacy behavior
+   */
+  public CoralRelToSqlNodeConverter(NativeViewResolution nativeRequest) {
     super(INSTANCE);
+    this.nativeRequest = nativeRequest;
+  }
+
+  private final NativeViewResolution nativeRequest;
+  private final List<NativeScanTargets.ScanIdentifier> nativeScans = new ArrayList<>();
+
+  /** The scan relations emitted so far for a native view, one per occurrence in the plan. */
+  public List<NativeScanTargets.ScanIdentifier> getNativeScans() {
+    return nativeScans;
   }
 
   /**
@@ -210,6 +232,11 @@ public class CoralRelToSqlNodeConverter extends RelToSqlConverter {
    */
   @Override
   public Result visit(TableScan e) {
+    if (nativeRequest != null) {
+      NativeScanTargets.ScanIdentifier identifier = NativeScanTargets.sourceIdentifier(nativeRequest.getBaseTableId(e));
+      nativeScans.add(identifier);
+      return result(identifier, ImmutableList.of(Clause.FROM), e, null);
+    }
     List<String> qualifiedName = e.getTable().getQualifiedName();
     if (qualifiedName.size() > 2) {
       qualifiedName = qualifiedName.subList(qualifiedName.size() - 2, qualifiedName.size());
@@ -235,7 +262,9 @@ public class CoralRelToSqlNodeConverter extends RelToSqlConverter {
     e.getVariablesSet();
     Result x = visitChild(0, e.getInput());
     parseCorrelTable(e, x);
-    if (isStar(e.getChildExps(), e.getInput().getRowType(), e.getRowType())) {
+    // A native view never elides a projection to a star: its column list is the stored contract, which a star over
+    // a base table that may gain columns would not keep.
+    if (nativeRequest == null && isStar(e.getChildExps(), e.getInput().getRowType(), e.getRowType())) {
       return x;
     }
     final Builder builder = x.builder(e, Clause.SELECT);

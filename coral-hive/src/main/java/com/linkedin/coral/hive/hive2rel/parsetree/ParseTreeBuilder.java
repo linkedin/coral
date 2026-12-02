@@ -45,6 +45,7 @@ import org.apache.hadoop.hive.metastore.api.Table;
 
 import com.linkedin.coral.com.google.common.collect.ImmutableList;
 import com.linkedin.coral.com.google.common.collect.Iterables;
+import com.linkedin.coral.common.catalog.CoralViewDefinition;
 import com.linkedin.coral.common.functions.CoralSqlUnnestOperator;
 import com.linkedin.coral.common.functions.Function;
 import com.linkedin.coral.common.functions.FunctionFieldReferenceOperator;
@@ -108,15 +109,35 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
     ParseDriver pd = new CoralParseDriver();
     try {
       ASTNode root = pd.parse(sql);
-      return processAST(root, hiveView);
+      return processAST(root, new ParseContext(hiveView));
     } catch (ParseException e) {
       throw new RuntimeException(e);
     }
   }
 
-  private SqlNode processAST(ASTNode node, @Nullable Table hiveView) {
-    ParseContext ctx = new ParseContext(hiveView);
+  /**
+   * Creates a parse tree for the SQL of a native view definition. Relation names may carry a catalog and a
+   * multi-level namespace, and function names resolve against the UDFs declared by {@code definition}.
+   */
+  public SqlNode processNative(String sql, CoralViewDefinition definition) {
+    ParseDriver pd = new CoralParseDriver(true);
+    try {
+      ASTNode root = pd.parse(sql);
+      return processAST(root, new ParseContext(definition));
+    } catch (ParseException e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  private SqlNode processAST(ASTNode node, ParseContext ctx) {
     return visit(node, ctx);
+  }
+
+  private Function resolveFunction(String functionName, ParseContext ctx, int numOfOperands) {
+    if (ctx.nativeView != null) {
+      return functionResolver.tryResolveNative(functionName, ctx.nativeView.getUdfs(), numOfOperands);
+    }
+    return functionResolver.tryResolve(functionName, ctx.hiveTable.orElse(null), numOfOperands);
   }
 
   @Override
@@ -546,7 +567,7 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
     ASTNode functionNode = (ASTNode) children.get(0);
     String functionName = functionNode.getText();
     List<SqlNode> sqlOperands = visitChildren(children, ctx);
-    Function hiveFunction = functionResolver.tryResolve(functionName, ctx.hiveTable.orElse(null),
+    Function hiveFunction = resolveFunction(functionName, ctx,
         // The first element of sqlOperands is the operator itself. The actual # of operands is sqlOperands.size() - 1
         sqlOperands.size() - 1);
 
@@ -571,7 +592,7 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
       // so we rewrite instances of SUBSTRING as SUBSTR
       SqlNode originalNode = sqlOperands.get(0);
       SqlNode substrNode = new SqlIdentifier(ImmutableList.of("SUBSTR"), null, originalNode.getParserPosition(), null);
-      hiveFunction = functionResolver.tryResolve("SUBSTR", ctx.hiveTable.orElse(null), sqlOperands.size() - 1);
+      hiveFunction = resolveFunction("SUBSTR", ctx, sqlOperands.size() - 1);
       return hiveFunction.createCall(substrNode, sqlOperands.subList(1, sqlOperands.size()), quantifier);
     }
 
@@ -666,7 +687,7 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
 
   @Override
   protected SqlNode visitSubquery(ASTNode node, ParseContext ctx) {
-    ParseContext subQueryContext = new ParseContext(ctx.getHiveTable().orElse(null));
+    ParseContext subQueryContext = ctx.fresh();
     List<SqlNode> sqlNodes = visitChildren(node, subQueryContext);
     if (sqlNodes.size() == 1) {
       return sqlNodes.get(0);
@@ -740,13 +761,13 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
     ArrayList<Node> children = node.getChildren();
     checkState(children != null && !children.isEmpty());
     SqlNode cte = null;
-    ParseContext qc = new ParseContext(ctx.getHiveTable().orElse(null));
+    ParseContext qc = ctx.fresh();
     for (Node child : node.getChildren()) {
       ASTNode ast = (ASTNode) child;
       if (ast.getType() == HiveParser.TOK_CTE) {
         // Child of type TOK_CTE represents the "WITH" list
         /** See {@link #visitCTE(ASTNode, ParseContext) visitCTE} for the return value */
-        cte = visit(ast, new ParseContext(null));
+        cte = visit(ast, ctx.nativeView != null ? ctx.fresh() : new ParseContext((Table) null));
       } else {
         // The return values are ignored since all other children of SELECT query will be captures via ParseConext qc.
         visit(ast, qc);
@@ -938,7 +959,7 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
     // -- allowPartial
 
     // Use a separate context to avoid inadvertently having the "ORDER BY" clause from the window added to the SELECT query.
-    ctx = new ParseContext(ctx.hiveTable.orElse(null));
+    ctx = ctx.fresh();
 
     SqlWindow partitionSpec = (SqlWindow) visitOptionalChildByType(node, ctx, HiveParser.TOK_PARTITIONINGSPEC);
     SqlWindow windowRange = (SqlWindow) visitOptionalChildByType(node, ctx, HiveParser.TOK_WINDOWRANGE);
@@ -1065,6 +1086,7 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
   static class ParseContext {
     @SuppressWarnings("OptionalUsedAsFieldOrParameterType")
     private final Optional<Table> hiveTable;
+    private final CoralViewDefinition nativeView;
     SqlNodeList keywords;
     SqlNode from;
     SqlNodeList selects;
@@ -1076,6 +1098,17 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
 
     ParseContext(@Nullable Table hiveTable) {
       this.hiveTable = Optional.ofNullable(hiveTable);
+      this.nativeView = null;
+    }
+
+    /** A context with the same function resolution scope and none of the query clauses collected so far. */
+    ParseContext fresh() {
+      return nativeView != null ? new ParseContext(nativeView) : new ParseContext(hiveTable.orElse(null));
+    }
+
+    ParseContext(CoralViewDefinition nativeView) {
+      this.hiveTable = Optional.empty();
+      this.nativeView = nativeView;
     }
 
     Optional<Table> getHiveTable() {

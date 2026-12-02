@@ -59,17 +59,28 @@ class HiveSqlToRelConverter extends SqlToRelConverter {
       query = validator.validate(query);
     }
 
+    // The thread-local provider is needed only while converting. Put back whatever the caller had, so a long-lived
+    // worker thread keeps its own provider and never retains one built for this conversion.
+    JaninoRelMetadataProvider previousProvider = RelMetadataQuery.THREAD_PROVIDERS.get();
     RelMetadataQuery.THREAD_PROVIDERS.set(JaninoRelMetadataProvider.of(cluster.getMetadataProvider()));
-    RelNode result = convertQueryRecursive(query, top, null).rel;
-    RelCollation collation = RelCollations.EMPTY;
+    try {
+      RelNode result = convertQueryRecursive(query, top, null).rel;
+      RelCollation collation = RelCollations.EMPTY;
 
-    if (SQL2REL_LOGGER.isDebugEnabled()) {
-      SQL2REL_LOGGER.debug(RelOptUtil.dumpPlan("Plan after converting SqlNode to RelNode", result,
-          SqlExplainFormat.TEXT, SqlExplainLevel.EXPPLAN_ATTRIBUTES));
+      if (SQL2REL_LOGGER.isDebugEnabled()) {
+        SQL2REL_LOGGER.debug(RelOptUtil.dumpPlan("Plan after converting SqlNode to RelNode", result,
+            SqlExplainFormat.TEXT, SqlExplainLevel.EXPPLAN_ATTRIBUTES));
+      }
+
+      final RelDataType validatedRowType = validator.getValidatedNodeType(query);
+      return RelRoot.of(result, validatedRowType, query.getKind()).withCollation(collation);
+    } finally {
+      if (previousProvider == null) {
+        RelMetadataQuery.THREAD_PROVIDERS.remove();
+      } else {
+        RelMetadataQuery.THREAD_PROVIDERS.set(previousProvider);
+      }
     }
-
-    final RelDataType validatedRowType = validator.getValidatedNodeType(query);
-    return RelRoot.of(result, validatedRowType, query.getKind()).withCollation(collation);
   }
 
   @Override

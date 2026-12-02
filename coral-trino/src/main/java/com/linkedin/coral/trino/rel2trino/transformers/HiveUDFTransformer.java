@@ -5,6 +5,8 @@
  */
 package com.linkedin.coral.trino.rel2trino.transformers;
 
+import java.util.function.BiConsumer;
+
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlOperator;
@@ -20,6 +22,20 @@ import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunctio
  * i.e. from `com.linkedin.stdudfs.parsing.hive.Ip2Str` to `ip2str`.
  */
 public class HiveUDFTransformer extends SqlCallTransformer {
+  private final BiConsumer<String, VersionedSqlUserDefinedFunction> observer;
+
+  public HiveUDFTransformer() {
+    this((trinoFunctionName, function) -> {
+    });
+  }
+
+  /**
+   * @param observer notified of every UDF call that is lowered, with the function name emitted to Trino and the
+   *                 original operator, which still carries the implementation class and artifacts
+   */
+  public HiveUDFTransformer(BiConsumer<String, VersionedSqlUserDefinedFunction> observer) {
+    this.observer = observer;
+  }
 
   @Override
   protected boolean condition(SqlCall sqlCall) {
@@ -33,6 +49,7 @@ public class HiveUDFTransformer extends SqlCallTransformer {
   protected SqlCall transform(SqlCall sqlCall) {
     final SqlOperator operator = sqlCall.getOperator();
     final String trinoFunctionName = ((VersionedSqlUserDefinedFunction) operator).getShortFunctionName();
+    observer.accept(trinoFunctionName, (VersionedSqlUserDefinedFunction) operator);
     return createSqlOperator(trinoFunctionName, operator.getReturnTypeInference())
         .createCall(new SqlNodeList(sqlCall.getOperandList(), SqlParserPos.ZERO));
   }

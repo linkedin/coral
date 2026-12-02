@@ -23,7 +23,6 @@ import org.apache.calcite.prepare.CalciteCatalogReader;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
-import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlOperatorTable;
@@ -271,7 +270,7 @@ public abstract class ToRelConverter {
     // 1. Our type system is not perfect replication of Hive so this can be incorrect
     // 2. Converted expression is harder to validate for correctness(because it appears different from input)
     if (relBuilder == null) {
-      Hook.REL_BUILDER_SIMPLIFY.add(Hook.propertyJ(false));
+      HiveRelBuilder.disableSimplification();
       relBuilder = HiveRelBuilder.create(config);
     }
     return relBuilder;

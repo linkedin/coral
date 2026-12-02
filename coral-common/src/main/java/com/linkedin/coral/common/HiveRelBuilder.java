@@ -18,11 +18,13 @@ import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexBuilder;
+import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.tools.FrameworkConfig;
 import org.apache.calcite.tools.Frameworks;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.calcite.util.Pair;
+import org.apache.calcite.util.Util;
 
 import static org.apache.calcite.rel.core.RelFactories.DEFAULT_AGGREGATE_FACTORY;
 import static org.apache.calcite.rel.core.RelFactories.DEFAULT_EXCHANGE_FACTORY;
@@ -53,7 +55,37 @@ import static org.apache.calcite.rel.core.RelFactories.DEFAULT_VALUES_FACTORY;
  */
 public class HiveRelBuilder extends RelBuilder {
   private HiveRelBuilder(Context context, RelOptCluster cluster, RelOptSchema relOptSchema) {
-    super(context, cluster, relOptSchema);
+    super(withoutSimplification(context), cluster, relOptSchema);
+  }
+
+  /**
+   * Pins {@link RelBuilder.Config#simplify} to false in the first config the builder sees, keeping every other
+   * option and factory of {@code context}. This covers builders created before {@link #disableSimplification()}
+   * has run, for example through {@link #LOGICAL_BUILDER}.
+   */
+  private static Context withoutSimplification(Context context) {
+    Context existing = context == null ? Contexts.empty() : context;
+    RelBuilder.Config config = Util.first(existing.unwrap(RelBuilder.Config.class), RelBuilder.Config.DEFAULT);
+    return Contexts.chain(Contexts.of(config.toBuilder().withSimplify(false).build()), existing);
+  }
+
+  /**
+   * Turns off Calcite's rel simplification for the lifetime of the process. Calcite consults
+   * {@link Hook#REL_BUILDER_SIMPLIFY} whenever it constructs a {@link RelBuilder}, including the lazily created ones
+   * inside {@code SqlToRelConverter}, so a scoped registration would not cover them. The handler is stateless and is
+   * registered exactly once, on the first call.
+   */
+  public static void disableSimplification() {
+    SimplificationHook.INSTALLED.run();
+  }
+
+  private static final class SimplificationHook {
+    static final Runnable INSTALLED = () -> {
+    };
+
+    static {
+      Hook.REL_BUILDER_SIMPLIFY.add(Hook.propertyJ(false));
+    }
   }
 
   public static RelBuilder create(FrameworkConfig config) {

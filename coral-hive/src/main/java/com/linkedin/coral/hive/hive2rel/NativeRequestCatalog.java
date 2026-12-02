@@ -1,0 +1,311 @@
+/**
+ * Copyright 2026 LinkedIn Corporation. All rights reserved.
+ * Licensed under the BSD-2 Clause license.
+ * See LICENSE in the project root for license information.
+ */
+package com.linkedin.coral.hive.hive2rel;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Supplier;
+
+import com.linkedin.coral.common.catalog.CoralCatalog;
+import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.CoralTable;
+import com.linkedin.coral.common.catalog.CoralViewDefinition;
+import com.linkedin.coral.common.catalog.NativeCoralView;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException.Category;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
+import com.linkedin.coral.common.catalog.TableType;
+import com.linkedin.coral.common.types.CoralDataType;
+import com.linkedin.coral.common.types.StructType;
+
+
+/**
+ * The request-private catalog behind a {@link NativeViewResolution}. It wraps the borrowed provider and captures each
+ * object, or its absence, once per canonical identity. Captures are immutable snapshots, so a request keeps seeing the
+ * metadata it first read even if the provider's objects change afterwards, while a new request starts empty.
+ *
+ * <p>Provider failures are never reported as absence and never retried: they surface as typed
+ * {@link NativeViewResolutionException}s that carry the exact provider exception as their cause. Use is confined to
+ * the thread that owns the request.
+ */
+final class NativeRequestCatalog implements CoralCatalog {
+  private final CoralCatalog provider;
+  private final Supplier<List<CoralObjectId>> activePath;
+  private final Map<CoralObjectId, CoralTable> captured = new HashMap<>();
+  private final Map<NamespaceKey, Boolean> namespaces = new HashMap<>();
+  private final Map<NamespaceKey, List<String>> tableNames = new HashMap<>();
+  private List<String> catalogNames;
+  private boolean closed;
+
+  NativeRequestCatalog(CoralCatalog provider, Supplier<List<CoralObjectId>> activePath) {
+    this.provider = provider;
+    this.activePath = activePath;
+  }
+
+  /** Records the already captured root, so the provider is never asked for it. */
+  void seed(CoralObjectId canonicalId, CoralTable root) {
+    captured.put(canonicalId, snapshot(canonicalId, root));
+  }
+
+  /** Applies the provider's naming rules; a failing or nonconforming provider is a typed lookup failure. */
+  CoralObjectId canonical(CoralObjectId id) {
+    checkOpen();
+    CoralObjectId canonical;
+    try {
+      canonical = provider.canonicalize(id);
+    } catch (NativeViewResolutionException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      throw failure(Category.PROVIDER_FAILURE, Stage.LOOKUP, id, "provider failed to canonicalize an identity", e);
+    }
+    if (canonical == null) {
+      throw failure(Category.INVALID_METADATA, Stage.LOOKUP, id, "provider returned no canonical identity", null);
+    }
+    return canonical;
+  }
+
+  /**
+   * Returns the captured object for an already canonical identity, reading it from the provider the first time.
+   * Returns null for a true absence, which is memoized like any other capture.
+   */
+  CoralTable lookup(CoralObjectId canonicalId) {
+    checkOpen();
+    if (captured.containsKey(canonicalId)) {
+      return captured.get(canonicalId);
+    }
+    CoralTable table;
+    try {
+      table = provider.getTable(canonicalId);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw failure(Category.PROVIDER_FAILURE, Stage.LOOKUP, canonicalId, "provider lookup was interrupted", e);
+    } catch (NativeViewResolutionException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      throw failure(Category.PROVIDER_FAILURE, Stage.LOOKUP, canonicalId, "provider lookup failed", e);
+    }
+    CoralTable snapshot = table == null ? null : snapshot(canonicalId, table);
+    captured.put(canonicalId, snapshot);
+    return snapshot;
+  }
+
+  @Override
+  public CoralObjectId canonicalize(CoralObjectId id) {
+    return canonical(id);
+  }
+
+  @Override
+  public CoralTable getTable(CoralObjectId id) {
+    return lookup(canonical(id));
+  }
+
+  @Override
+  public List<String> getCatalogNames() {
+    checkOpen();
+    if (catalogNames == null) {
+      catalogNames = immutableCopy(discover(() -> provider.getCatalogNames(), "catalog discovery"));
+    }
+    return catalogNames;
+  }
+
+  @Override
+  public List<List<String>> getNamespaces(String catalog) {
+    checkOpen();
+    List<List<String>> namespaces = discover(() -> provider.getNamespaces(catalog), "namespace discovery");
+    List<List<String>> copy = new ArrayList<>();
+    for (List<String> namespace : namespaces) {
+      copy.add(Collections.unmodifiableList(new ArrayList<>(namespace)));
+    }
+    return Collections.unmodifiableList(copy);
+  }
+
+  @Override
+  public boolean namespaceExists(String catalog, List<String> namespace) {
+    checkOpen();
+    NamespaceKey key = new NamespaceKey(catalog, namespace);
+    Boolean known = namespaces.get(key);
+    if (known == null) {
+      known = discover(() -> provider.namespaceExists(catalog, key.namespace), "namespace discovery");
+      namespaces.put(key, known);
+    }
+    return known;
+  }
+
+  /**
+   * Whether {@code namespace} can be traversed: it exists, or it is a proper prefix of a namespace the provider
+   * lists, as {@code ns1} is for {@code ns1.ns2}.
+   */
+  boolean isAddressable(String catalog, List<String> namespace) {
+    if (namespaceExists(catalog, namespace)) {
+      return true;
+    }
+    for (List<String> candidate : getNamespaces(catalog)) {
+      if (candidate.size() > namespace.size() && candidate.subList(0, namespace.size()).equals(namespace)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @Override
+  public List<String> getTableNames(String catalog, List<String> namespace) {
+    checkOpen();
+    NamespaceKey key = new NamespaceKey(catalog, namespace);
+    List<String> names = tableNames.get(key);
+    if (names == null) {
+      names = immutableCopy(discover(() -> provider.getTableNames(catalog, key.namespace), "table discovery"));
+      tableNames.put(key, names);
+    }
+    return names;
+  }
+
+  // The unqualified API deliberately exposes nothing: a native request never bridges to it.
+  @Override
+  public CoralTable getTable(String namespace, String tableName) {
+    return null;
+  }
+
+  @Override
+  public boolean namespaceExists(String namespace) {
+    return false;
+  }
+
+  @Override
+  public List<String> getAllTables(String namespace) {
+    return Collections.emptyList();
+  }
+
+  @Override
+  public List<String> getAllNamespaces() {
+    return Collections.emptyList();
+  }
+
+  void close() {
+    closed = true;
+    captured.clear();
+    namespaces.clear();
+    tableNames.clear();
+    catalogNames = null;
+  }
+
+  private void checkOpen() {
+    if (closed) {
+      throw new IllegalStateException("The native view resolution request is closed");
+    }
+  }
+
+  private interface Discovery<T> {
+    T run() throws InterruptedException;
+  }
+
+  private <T> T discover(Discovery<T> discovery, String what) {
+    try {
+      return discovery.run();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw failure(Category.PROVIDER_FAILURE, Stage.LOOKUP, null, "provider " + what + " was interrupted", e);
+    } catch (NativeViewResolutionException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      throw failure(Category.PROVIDER_FAILURE, Stage.LOOKUP, null, "provider " + what + " failed", e);
+    }
+  }
+
+  /** Builds a failure whose path is the active view chain followed by {@code id}, when known. */
+  NativeViewResolutionException failure(Category category, Stage stage, CoralObjectId id, String detail,
+      Throwable cause) {
+    List<CoralObjectId> path = new ArrayList<>(activePath.get());
+    if (id != null) {
+      path.add(id);
+    }
+    return new NativeViewResolutionException(category, stage, path, detail, cause);
+  }
+
+  private CoralTable snapshot(CoralObjectId id, CoralTable table) {
+    if (table instanceof NativeCoralView) {
+      return table;
+    }
+    CoralDataType schema = table.getSchema();
+    if (!(schema instanceof StructType)) {
+      throw failure(Category.INVALID_METADATA, Stage.LOOKUP, id, "the captured row type is not a struct", null);
+    }
+    TableType type = table.tableType();
+    java.util.Optional<CoralViewDefinition> definition = table.getNativeViewDefinition();
+    Map<String, String> properties = table.properties();
+    Map<String, String> copy =
+        Collections.unmodifiableMap(properties == null ? new HashMap<String, String>() : new HashMap<>(properties));
+    if (definition.isPresent()) {
+      return NativeCoralView.of(id, (StructType) schema, copy, definition.get());
+    }
+    return new CapturedTable(table.name(), copy, type, (StructType) schema);
+  }
+
+  private static List<String> immutableCopy(List<String> values) {
+    return Collections.unmodifiableList(new ArrayList<>(values));
+  }
+
+  private static final class NamespaceKey {
+    private final String catalog;
+    private final List<String> namespace;
+
+    private NamespaceKey(String catalog, List<String> namespace) {
+      this.catalog = catalog;
+      this.namespace = Collections.unmodifiableList(new ArrayList<>(namespace));
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (!(o instanceof NamespaceKey)) {
+        return false;
+      }
+      NamespaceKey other = (NamespaceKey) o;
+      return catalog.equals(other.catalog) && namespace.equals(other.namespace);
+    }
+
+    @Override
+    public int hashCode() {
+      return 31 * catalog.hashCode() + namespace.hashCode();
+    }
+  }
+
+  /** A physical table's name, properties and row type, copied when the table was first read. */
+  private static final class CapturedTable implements CoralTable {
+    private final String name;
+    private final Map<String, String> properties;
+    private final TableType type;
+    private final StructType schema;
+
+    private CapturedTable(String name, Map<String, String> properties, TableType type, StructType schema) {
+      this.name = name;
+      this.properties = properties;
+      this.type = type;
+      this.schema = schema;
+    }
+
+    @Override
+    public String name() {
+      return name;
+    }
+
+    @Override
+    public Map<String, String> properties() {
+      return properties;
+    }
+
+    @Override
+    public TableType tableType() {
+      return type;
+    }
+
+    @Override
+    public StructType getSchema() {
+      return schema;
+    }
+  }
+}

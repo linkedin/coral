@@ -7,15 +7,21 @@ package com.linkedin.coral.spark;
 
 import java.util.Set;
 
+import org.apache.calcite.sql.SqlBasicCall;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.util.SqlShuttle;
 
 import com.linkedin.coral.common.HiveMetastoreClient;
 import com.linkedin.coral.common.catalog.CoralCatalog;
+import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
+import com.linkedin.coral.common.functions.Function;
 import com.linkedin.coral.common.transformers.SqlCallTransformers;
 import com.linkedin.coral.common.utils.TypeDerivationUtil;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
+import com.linkedin.coral.hive.hive2rel.NativeSourceValidation;
+import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunction;
 import com.linkedin.coral.spark.containers.SparkUDFInfo;
 import com.linkedin.coral.spark.transformers.ExtractUnionFunctionTransformer;
 
@@ -52,6 +58,34 @@ public class DataTypeDerivedSqlCallConverter extends SqlShuttle {
   public DataTypeDerivedSqlCallConverter(CoralCatalog coralCatalog, SqlNode topSqlNode,
       Set<SparkUDFInfo> sparkUDFInfos) {
     this(new HiveToRelConverter(coralCatalog), topSqlNode, sparkUDFInfos);
+  }
+
+  /**
+   * Native view constructor: types are derived against the captured base tables of a native request, and a failure
+   * that is terminal for the request is not mistaken for a candidate validation miss.
+   *
+   * @param validation the request's validation context; no target names are ever registered in it
+   * @param rootId the root view of the request, which identifies an interruption
+   */
+  public DataTypeDerivedSqlCallConverter(NativeSourceValidation validation, SqlNode topSqlNode,
+      Set<SparkUDFInfo> sparkUDFInfos, CoralObjectId rootId) {
+    this.toRelConverter = null;
+    // Versioned UDF calls carry operators that the validator can only find by name once they are registered.
+    topSqlNode.accept(new SqlShuttle() {
+      @Override
+      public SqlNode visit(SqlCall call) {
+        if (call instanceof SqlBasicCall && call.getOperator() instanceof VersionedSqlUserDefinedFunction
+            && call.getOperator().getName().contains(".")) {
+          validation.getFunctionResolver().addDynamicFunctionToTheRegistry(call.getOperator().getName(),
+              new Function(call.getOperator().getName(), call.getOperator()));
+        }
+        return super.visit(call);
+      }
+    });
+    typeDerivationUtil =
+        TypeDerivationUtil.forNativeView(validation.getValidator(), topSqlNode, Stage.EMIT_SPARK, rootId);
+    operatorTransformerList =
+        SqlCallTransformers.of(new ExtractUnionFunctionTransformer(typeDerivationUtil, sparkUDFInfos));
   }
 
   private DataTypeDerivedSqlCallConverter(HiveToRelConverter toRelConverter, SqlNode topSqlNode,

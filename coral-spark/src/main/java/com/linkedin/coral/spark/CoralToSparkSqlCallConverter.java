@@ -5,6 +5,7 @@
  */
 package com.linkedin.coral.spark;
 
+import java.util.Optional;
 import java.util.Set;
 
 import org.apache.calcite.sql.SqlCall;
@@ -33,131 +34,138 @@ import static com.linkedin.coral.spark.transformers.TransportUDFTransformer.*;
 public class CoralToSparkSqlCallConverter extends SqlShuttle {
   private final SqlCallTransformers sqlCallTransformers;
 
+  private final Set<SparkUDFInfo> sparkUDFInfos;
+  // Null unless the Scala runtime is supplied by the caller instead of being discovered from a Spark session.
+  private final Optional<ScalaVersion> suppliedScalaVersion;
+
   public CoralToSparkSqlCallConverter(Set<SparkUDFInfo> sparkUDFInfos) {
+    this(sparkUDFInfos, null);
+  }
+
+  /**
+   * Converter for native views: no Spark session is consulted. A transport UDF mapping that matches a call uses
+   * {@code scalaVersion}, and fails as unsupported if it is empty or the mapping has no artifact for it.
+   */
+  public CoralToSparkSqlCallConverter(Set<SparkUDFInfo> sparkUDFInfos, Optional<ScalaVersion> scalaVersion) {
+    this.sparkUDFInfos = sparkUDFInfos;
+    this.suppliedScalaVersion = scalaVersion;
     this.sqlCallTransformers = SqlCallTransformers.of(
         // Transport UDFs
-        new TransportUDFTransformer("com.linkedin.dali.udf.date.hive.DateFormatToEpoch",
+        transport("com.linkedin.dali.udf.date.hive.DateFormatToEpoch",
             "com.linkedin.stdudfs.daliudfs.spark.DateFormatToEpoch", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.dali.udf.date.hive.EpochToDateFormat",
+        transport("com.linkedin.dali.udf.date.hive.EpochToDateFormat",
             "com.linkedin.stdudfs.daliudfs.spark.EpochToDateFormat", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.dali.udf.date.hive.EpochToEpochMilliseconds",
+        transport("com.linkedin.dali.udf.date.hive.EpochToEpochMilliseconds",
             "com.linkedin.stdudfs.daliudfs.spark.EpochToEpochMilliseconds", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.dali.udf.isguestmemberid.hive.IsGuestMemberId",
+        transport("com.linkedin.dali.udf.isguestmemberid.hive.IsGuestMemberId",
             "com.linkedin.stdudfs.daliudfs.spark.IsGuestMemberId", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.dali.udf.istestmemberid.hive.IsTestMemberId",
+        transport("com.linkedin.dali.udf.istestmemberid.hive.IsTestMemberId",
             "com.linkedin.stdudfs.daliudfs.spark.IsTestMemberId", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.dali.udf.maplookup.hive.MapLookup",
-            "com.linkedin.stdudfs.daliudfs.spark.MapLookup", DALI_UDFS_IVY_URL_SPARK_2_11, DALI_UDFS_IVY_URL_SPARK_2_12,
-            sparkUDFInfos),
+        transport("com.linkedin.dali.udf.maplookup.hive.MapLookup", "com.linkedin.stdudfs.daliudfs.spark.MapLookup",
+            DALI_UDFS_IVY_URL_SPARK_2_11, DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.dali.udf.sanitize.hive.Sanitize",
-            "com.linkedin.stdudfs.daliudfs.spark.Sanitize", DALI_UDFS_IVY_URL_SPARK_2_11, DALI_UDFS_IVY_URL_SPARK_2_12,
-            sparkUDFInfos),
+        transport("com.linkedin.dali.udf.sanitize.hive.Sanitize", "com.linkedin.stdudfs.daliudfs.spark.Sanitize",
+            DALI_UDFS_IVY_URL_SPARK_2_11, DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.dali.udf.watbotcrawlerlookup.hive.WATBotCrawlerLookup",
+        transport("com.linkedin.dali.udf.watbotcrawlerlookup.hive.WATBotCrawlerLookup",
             "com.linkedin.stdudfs.daliudfs.spark.WatBotCrawlerLookup", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.daliudfs.hive.DateFormatToEpoch",
+        transport("com.linkedin.stdudfs.daliudfs.hive.DateFormatToEpoch",
             "com.linkedin.stdudfs.daliudfs.spark.DateFormatToEpoch", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.daliudfs.hive.EpochToDateFormat",
+        transport("com.linkedin.stdudfs.daliudfs.hive.EpochToDateFormat",
             "com.linkedin.stdudfs.daliudfs.spark.EpochToDateFormat", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.daliudfs.hive.EpochToEpochMilliseconds",
+        transport("com.linkedin.stdudfs.daliudfs.hive.EpochToEpochMilliseconds",
             "com.linkedin.stdudfs.daliudfs.spark.EpochToEpochMilliseconds", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.daliudfs.hive.GetProfileSections",
+        transport("com.linkedin.stdudfs.daliudfs.hive.GetProfileSections",
             "com.linkedin.stdudfs.daliudfs.spark.GetProfileSections", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.stringudfs.hive.InitCap",
-            "com.linkedin.stdudfs.stringudfs.spark.InitCap",
+        transport("com.linkedin.stdudfs.stringudfs.hive.InitCap", "com.linkedin.stdudfs.stringudfs.spark.InitCap",
             "ivy://com.linkedin.standard-udfs-common-sql-udfs:standard-udfs-string-udfs:1.0.1?classifier=spark_2.11",
-            "ivy://com.linkedin.standard-udfs-common-sql-udfs:standard-udfs-string-udfs:1.0.1?classifier=spark_2.12",
-            sparkUDFInfos),
+            "ivy://com.linkedin.standard-udfs-common-sql-udfs:standard-udfs-string-udfs:1.0.1?classifier=spark_2.12"),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.daliudfs.hive.IsGuestMemberId",
+        transport("com.linkedin.stdudfs.daliudfs.hive.IsGuestMemberId",
             "com.linkedin.stdudfs.daliudfs.spark.IsGuestMemberId", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.daliudfs.hive.IsTestMemberId",
+        transport("com.linkedin.stdudfs.daliudfs.hive.IsTestMemberId",
             "com.linkedin.stdudfs.daliudfs.spark.IsTestMemberId", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.daliudfs.hive.MapLookup",
-            "com.linkedin.stdudfs.daliudfs.spark.MapLookup", DALI_UDFS_IVY_URL_SPARK_2_11, DALI_UDFS_IVY_URL_SPARK_2_12,
-            sparkUDFInfos),
+        transport("com.linkedin.stdudfs.daliudfs.hive.MapLookup", "com.linkedin.stdudfs.daliudfs.spark.MapLookup",
+            DALI_UDFS_IVY_URL_SPARK_2_11, DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.daliudfs.hive.PortalLookup",
-            "com.linkedin.stdudfs.daliudfs.spark.PortalLookup", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+        transport("com.linkedin.stdudfs.daliudfs.hive.PortalLookup", "com.linkedin.stdudfs.daliudfs.spark.PortalLookup",
+            DALI_UDFS_IVY_URL_SPARK_2_11, DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.daliudfs.hive.Sanitize",
-            "com.linkedin.stdudfs.daliudfs.spark.Sanitize", DALI_UDFS_IVY_URL_SPARK_2_11, DALI_UDFS_IVY_URL_SPARK_2_12,
-            sparkUDFInfos),
+        transport("com.linkedin.stdudfs.daliudfs.hive.Sanitize", "com.linkedin.stdudfs.daliudfs.spark.Sanitize",
+            DALI_UDFS_IVY_URL_SPARK_2_11, DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.userinterfacelookup.hive.UserInterfaceLookup",
+        transport("com.linkedin.stdudfs.userinterfacelookup.hive.UserInterfaceLookup",
             "com.linkedin.stdudfs.userinterfacelookup.spark.UserInterfaceLookup",
             "ivy://com.linkedin.standard-udf-userinterfacelookup:userinterfacelookup-std-udf:0.0.27?classifier=spark_2.11",
-            "ivy://com.linkedin.standard-udf-userinterfacelookup:userinterfacelookup-std-udf:0.0.27?classifier=spark_2.12",
-            sparkUDFInfos),
+            "ivy://com.linkedin.standard-udf-userinterfacelookup:userinterfacelookup-std-udf:0.0.27?classifier=spark_2.12"),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.daliudfs.hive.WatBotCrawlerLookup",
+        transport("com.linkedin.stdudfs.daliudfs.hive.WatBotCrawlerLookup",
             "com.linkedin.stdudfs.daliudfs.spark.WatBotCrawlerLookup", DALI_UDFS_IVY_URL_SPARK_2_11,
-            DALI_UDFS_IVY_URL_SPARK_2_12, sparkUDFInfos),
+            DALI_UDFS_IVY_URL_SPARK_2_12),
 
-        new TransportUDFTransformer("com.linkedin.jemslookup.udf.hive.JemsLookup",
-            "com.linkedin.jemslookup.udf.spark.JemsLookup",
+        transport("com.linkedin.jemslookup.udf.hive.JemsLookup", "com.linkedin.jemslookup.udf.spark.JemsLookup",
             "ivy://com.linkedin.jobs-udf:jems-udfs:2.1.7?classifier=spark_2.11",
-            "ivy://com.linkedin.jobs-udf:jems-udfs:2.1.7?classifier=spark_2.12", sparkUDFInfos),
+            "ivy://com.linkedin.jobs-udf:jems-udfs:2.1.7?classifier=spark_2.12"),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.parsing.hive.UserAgentParser",
+        transport("com.linkedin.stdudfs.parsing.hive.UserAgentParser",
             "com.linkedin.stdudfs.parsing.spark.UserAgentParser",
             "ivy://com.linkedin.standard-udfs-parsing:parsing-stdudfs:3.0.3?classifier=spark_2.11",
-            "ivy://com.linkedin.standard-udfs-parsing:parsing-stdudfs:3.0.3?classifier=spark_2.12", sparkUDFInfos),
+            "ivy://com.linkedin.standard-udfs-parsing:parsing-stdudfs:3.0.3?classifier=spark_2.12"),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.parsing.hive.Ip2Str",
-            "com.linkedin.stdudfs.parsing.spark.Ip2Str",
+        transport("com.linkedin.stdudfs.parsing.hive.Ip2Str", "com.linkedin.stdudfs.parsing.spark.Ip2Str",
             "ivy://com.linkedin.standard-udfs-parsing:parsing-stdudfs:3.0.3?classifier=spark_2.11",
-            "ivy://com.linkedin.standard-udfs-parsing:parsing-stdudfs:3.0.3?classifier=spark_2.12", sparkUDFInfos),
+            "ivy://com.linkedin.standard-udfs-parsing:parsing-stdudfs:3.0.3?classifier=spark_2.12"),
 
-        new TransportUDFTransformer("com.linkedin.stdudfs.lookup.hive.BrowserLookup",
-            "com.linkedin.stdudfs.lookup.spark.BrowserLookup",
+        transport("com.linkedin.stdudfs.lookup.hive.BrowserLookup", "com.linkedin.stdudfs.lookup.spark.BrowserLookup",
             "ivy://com.linkedin.standard-udfs-parsing:parsing-stdudfs:3.0.3?classifier=spark_2.11",
-            "ivy://com.linkedin.standard-udfs-parsing:parsing-stdudfs:3.0.3?classifier=spark_2.12", sparkUDFInfos),
+            "ivy://com.linkedin.standard-udfs-parsing:parsing-stdudfs:3.0.3?classifier=spark_2.12"),
 
-        new TransportUDFTransformer("com.linkedin.jobs.udf.hive.ConvertIndustryCode",
-            "com.linkedin.jobs.udf.spark.ConvertIndustryCode",
+        transport("com.linkedin.jobs.udf.hive.ConvertIndustryCode", "com.linkedin.jobs.udf.spark.ConvertIndustryCode",
             "ivy://com.linkedin.jobs-udf:jobs-udfs:2.1.6?classifier=spark_2.11",
-            "ivy://com.linkedin.jobs-udf:jobs-udfs:2.1.6?classifier=spark_2.12", sparkUDFInfos),
+            "ivy://com.linkedin.jobs-udf:jobs-udfs:2.1.6?classifier=spark_2.12"),
 
         // Transport UDF for unit test
-        new TransportUDFTransformer("com.linkedin.coral.hive.hive2rel.CoralTestUDF",
-            "com.linkedin.coral.spark.CoralTestUDF",
-            "ivy://com.linkedin.coral.spark.CoralTestUDF?classifier=spark_2.11", null, sparkUDFInfos),
+        transport("com.linkedin.coral.hive.hive2rel.CoralTestUDF", "com.linkedin.coral.spark.CoralTestUDF",
+            "ivy://com.linkedin.coral.spark.CoralTestUDF?classifier=spark_2.11", null),
 
         // Built-in operator
         new OperatorRenameSqlCallTransformer(SqlStdOperatorTable.CARDINALITY, 1, "size"),
 
         // Fall back to the original Hive UDF defined in StaticHiveFunctionRegistry after failing to apply transformers above
-        new HiveUDFTransformer(sparkUDFInfos),
+        new HiveUDFTransformer(sparkUDFInfos, suppliedScalaVersion == null),
 
         // Transform `generic_project` function
         new FuzzyUnionGenericProjectTransformer(sparkUDFInfos));
+  }
+
+  private TransportUDFTransformer transport(String hiveUDFClassName, String sparkUDFClassName,
+      String artifactoryUrlSpark211, String artifactoryUrlSpark212) {
+    return new TransportUDFTransformer(hiveUDFClassName, sparkUDFClassName, artifactoryUrlSpark211,
+        artifactoryUrlSpark212, sparkUDFInfos, suppliedScalaVersion);
   }
 
   @Override

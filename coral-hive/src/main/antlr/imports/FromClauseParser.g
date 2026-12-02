@@ -54,8 +54,8 @@ catch (RecognitionException e) {
 tableAllColumns
     : STAR
         -> ^(TOK_ALLCOLREF)
-    | tableName DOT STAR
-        -> ^(TOK_ALLCOLREF tableName)
+    | relationName DOT STAR
+        -> ^(TOK_ALLCOLREF relationName)
     ;
 
 // (table|column)
@@ -183,7 +183,7 @@ tableSample
 tableSource
 @init { gParent.pushMsg("table source", state); }
 @after { gParent.popMsg(state); }
-    : tabname=tableName
+    : tabname=relationName
     ((tableProperties) => props=tableProperties)?
     ((tableSample) => ts=tableSample)?
     ((KW_AS) => (KW_AS asAlias=identifier)
@@ -196,6 +196,16 @@ tableAliasCandidate
     :
     Identifier
     | nonReserved -> Identifier[$nonReserved.text]
+    ;
+
+// Query relation name of any depth. Only native view definitions may use more than two parts; CoralParseDriver
+// rejects deeper names for every other parse. DDL keeps using tableName.
+relationName
+@init { gParent.pushMsg("relation name", state); }
+@after { gParent.popMsg(state); }
+    :
+    first=identifier (DOT rest+=identifier)*
+    -> ^(TOK_TABNAME $first $rest*)
     ;
 
 tableName

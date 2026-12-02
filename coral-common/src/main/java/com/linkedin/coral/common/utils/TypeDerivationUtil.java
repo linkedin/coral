@@ -5,11 +5,15 @@
  */
 package com.linkedin.coral.common.utils;
 
+import java.io.InterruptedIOException;
+import java.nio.channels.ClosedByInterruptException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.runtime.CalciteContextException;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlNode;
@@ -19,6 +23,9 @@ import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.util.SqlShuttle;
 import org.apache.calcite.sql.validate.SqlValidator;
 
+import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+
 
 /**
  * This is a utility class which helps derive the RelDataType of a given SqlNode.
@@ -26,10 +33,32 @@ import org.apache.calcite.sql.validate.SqlValidator;
 public class TypeDerivationUtil {
   private final SqlValidator sqlValidator;
   private final List<SqlSelect> topSelectNodes = new ArrayList<>();
+  // Non-null only for native views, where terminal failures must not be mistaken for candidate validation misses.
+  private final NativeViewResolutionException.Stage nativeStage;
+  private final CoralObjectId nativeRootId;
 
   public TypeDerivationUtil(SqlValidator sqlValidator, SqlNode topSqlNode) {
+    this(sqlValidator, topSqlNode, null, null);
+  }
+
+  private TypeDerivationUtil(SqlValidator sqlValidator, SqlNode topSqlNode,
+      NativeViewResolutionException.Stage nativeStage, CoralObjectId nativeRootId) {
     this.sqlValidator = sqlValidator;
+    this.nativeStage = nativeStage;
+    this.nativeRootId = nativeRootId;
     topSqlNode.accept(new SqlNodePreprocessorForTypeDerivation());
+  }
+
+  /**
+   * Creates a derivation helper for native view resolution. Candidate SELECTs are still retried after an ordinary
+   * validation miss, but a {@link NativeViewResolutionException}, an {@link Error} or an interruption stops the
+   * derivation at once, including when Calcite has wrapped it in a {@link CalciteContextException}. A typed failure and
+   * an {@code Error} surface unchanged; an interruption restores the interrupt flag and surfaces as an
+   * {@link NativeViewResolutionException.Category#INTERRUPTED} failure at {@code stage} for {@code rootId}.
+   */
+  public static TypeDerivationUtil forNativeView(SqlValidator sqlValidator, SqlNode topSqlNode,
+      NativeViewResolutionException.Stage stage, CoralObjectId rootId) {
+    return new TypeDerivationUtil(sqlValidator, topSqlNode, stage, rootId);
   }
 
   /**
@@ -78,7 +107,7 @@ public class TypeDerivationUtil {
         sqlValidator.validate(dummySqlSelect);
         return sqlValidator.getValidatedNodeType(dummySqlSelect).getFieldList().get(0).getType();
       } catch (Throwable t) {
-        lastFailure = t;
+        lastFailure = candidateFailure(t);
       }
     }
 
@@ -92,13 +121,45 @@ public class TypeDerivationUtil {
       sqlValidator.validate(dummySqlSelect);
       return sqlValidator.getValidatedNodeType(sqlNode);
     } catch (Throwable t) {
-      lastFailure = t;
+      lastFailure = candidateFailure(t);
     }
 
     // Chain the cause: without it this message masks the real failure (e.g. an authorization denial
     // while loading a base table's schema).
     throw new RuntimeException(String.format("Failed to derive the RelDataType for SqlNode: %s with topSqlNode: %s",
         sqlNode, topSelectNodes.get(0)), lastFailure);
+  }
+
+  /**
+   * Returns {@code t} when it is an ordinary candidate miss. For native views, throws instead when {@code t}, or the
+   * failure Calcite wrapped in a {@link CalciteContextException}, is terminal.
+   */
+  private Throwable candidateFailure(Throwable t) {
+    if (nativeStage == null) {
+      return t;
+    }
+    for (Throwable current = t; current != null; current = current.getCause()) {
+      if (current instanceof NativeViewResolutionException) {
+        throw (NativeViewResolutionException) current;
+      }
+      if (current instanceof Error) {
+        throw (Error) current;
+      }
+      if (isInterruption(current)) {
+        Thread.currentThread().interrupt();
+        throw new NativeViewResolutionException(NativeViewResolutionException.Category.INTERRUPTED, nativeStage,
+            Collections.singletonList(nativeRootId), "interrupted while deriving a data type", current);
+      }
+      if (!(current instanceof CalciteContextException)) {
+        break;
+      }
+    }
+    return t;
+  }
+
+  private static boolean isInterruption(Throwable t) {
+    return t instanceof InterruptedException || t instanceof InterruptedIOException
+        || t instanceof ClosedByInterruptException || t instanceof CancellationException;
   }
 
   public RelDataType leastRestrictive(List<RelDataType> types) {

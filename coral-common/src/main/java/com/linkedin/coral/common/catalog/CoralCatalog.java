@@ -5,6 +5,7 @@
  */
 package com.linkedin.coral.common.catalog;
 
+import java.util.Collections;
 import java.util.List;
 
 
@@ -58,4 +59,46 @@ public interface CoralCatalog {
    * @return List of namespace names, empty list if no namespaces are accessible
    */
   List<String> getAllNamespaces();
+
+  /**
+   * Applies this provider's naming rules to {@code id}. The result is the key used for lookups and request-scoped
+   * caches, so lookup and discovery must agree on canonical spelling.
+   *
+   * @return the canonical identity, never null; the default returns {@code id} unchanged
+   */
+  default CoralObjectId canonicalize(CoralObjectId id) {
+    return id;
+  }
+
+  /**
+   * Retrieves an object by its structured identity. Native providers must override this method together with the
+   * qualified discovery methods below. The default exposes no native objects and deliberately does not bridge to the
+   * unqualified {@link #getTable(String, String)} or select a default catalog.
+   *
+   * @return the object, or {@code null} if it does not exist; provider failures must be thrown, never returned as null
+   * @throws InterruptedException if the lookup is interrupted
+   */
+  default CoralTable getTable(CoralObjectId id) throws InterruptedException {
+    return null;
+  }
+
+  /** Names of the catalogs this provider exposes; the default exposes none. */
+  default List<String> getCatalogNames() throws InterruptedException {
+    return Collections.emptyList();
+  }
+
+  /** Addressable namespace paths within {@code catalog}; the default exposes none. */
+  default List<List<String>> getNamespaces(String catalog) throws InterruptedException {
+    return Collections.emptyList();
+  }
+
+  /** Whether {@code namespace} exists within {@code catalog}; the default returns false. */
+  default boolean namespaceExists(String catalog, List<String> namespace) throws InterruptedException {
+    return false;
+  }
+
+  /** Names of the tables and views in {@code namespace} within {@code catalog}; the default exposes none. */
+  default List<String> getTableNames(String catalog, List<String> namespace) throws InterruptedException {
+    return Collections.emptyList();
+  }
 }

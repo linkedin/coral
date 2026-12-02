@@ -5,6 +5,8 @@
  */
 package com.linkedin.coral.hive.hive2rel.functions;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.Array;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -25,7 +27,7 @@ import org.apache.hadoop.hive.serde2.typeinfo.TypeInfoUtils;
 import com.linkedin.coral.common.TypeConverter;
 
 
-public class HiveGenericUDFReturnTypeInference implements SqlReturnTypeInference {
+public class HiveGenericUDFReturnTypeInference implements SqlReturnTypeInference, AutoCloseable {
   private final String _udfClassName;
   private final List<String> _udfDependencies;
   private final ArtifactsResolver _artifactsResolver;
@@ -108,11 +110,28 @@ public class HiveGenericUDFReturnTypeInference implements SqlReturnTypeInference
     } catch (NoClassDefFoundError error) {
       if (error.getMessage().contains("GenericUDF")) {
         // If GenericUDF class could not be found, add `hive-exec:core` in `_udfDependencies` to download the missing class
-        _udfClassLoader = null; // set it to null to re-download
+        close(); // release the loader being replaced, then re-download
         _udfDependencies.add("org.apache.hive:hive-exec:1.1.0");
         return Class.forName(_udfClassName, true, getUdfClassLoader());
       }
       throw error;
+    }
+  }
+
+  /**
+   * Closes the class loader created to load the UDF, if any. Only the loader this instance created is closed; its
+   * parent, the system class loader, is shared and untouched.
+   */
+  @Override
+  public void close() {
+    URLClassLoader loader = _udfClassLoader;
+    _udfClassLoader = null;
+    if (loader != null) {
+      try {
+        loader.close();
+      } catch (IOException e) {
+        throw new UncheckedIOException("Unable to close the class loader of " + _udfClassName, e);
+      }
     }
   }
 

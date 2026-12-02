@@ -9,8 +9,11 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.function.Function;
 
 import org.apache.calcite.rel.BiRel;
 import org.apache.calcite.rel.RelNode;
@@ -32,8 +35,16 @@ import org.apache.calcite.sql.type.SqlTypeName;
 import com.linkedin.coral.com.google.common.collect.ImmutableList;
 import com.linkedin.coral.common.HiveMetastoreClient;
 import com.linkedin.coral.common.catalog.CoralCatalog;
+import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException.Category;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
 import com.linkedin.coral.common.functions.CoralSqlUnnestOperator;
 import com.linkedin.coral.common.functions.FunctionFieldReferenceOperator;
+import com.linkedin.coral.common.utils.NativeFailures;
+import com.linkedin.coral.common.utils.NativeScanTargets;
+import com.linkedin.coral.hive.hive2rel.NativeSourceValidation;
+import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.hive.hive2rel.functions.CoralINOperator;
 import com.linkedin.coral.transformers.CoralRelToSqlNodeConverter;
 
@@ -59,6 +70,9 @@ public class RelToTrinoConverter extends RelToSqlConverter {
   private Map<String, Boolean> configs = new HashMap<>();
   private HiveMetastoreClient _hiveMetastoreClient;
   private CoralCatalog _coralCatalog;
+  // Set only for native views, where scans keep their canonical source identity until the targets are applied.
+  private NativeViewResolution nativeRequest;
+  private final List<NativeScanTargets.ScanIdentifier> nativeScans = new ArrayList<>();
 
   /**
    * Creates a RelToTrinoConverter.
@@ -94,6 +108,62 @@ public class RelToTrinoConverter extends RelToSqlConverter {
     checkNotNull(configs);
     this.configs = configs;
     _hiveMetastoreClient = mscClient;
+  }
+
+  private RelToTrinoConverter(NativeViewResolution request) {
+    super(CoralRelToSqlNodeConverter.INSTANCE);
+    this.nativeRequest = request;
+  }
+
+  /**
+   * Translates the native view of an open request to Trino SQL.
+   *
+   * <p>The request supplies the expanded plan, which contains only base-table scans. Every scan is mapped to the
+   * target identity {@code targetNameMapper} returns for its canonical source identity: a Trino catalog, exactly one
+   * schema, and a name. A scan without a target, a target of another shape, or two distinct sources mapped to one
+   * target fails the translation. The mapping is applied last, so type-dependent rewrites see the source tables.
+   * The UDFs the SQL calls are reported with it; none is registered or loaded.
+   *
+   * @throws NativeViewResolutionException a {@code TRANSLATION} failure at {@code TRANSLATE} for any untyped failure
+   *         of this stage, {@code INTERRUPTED} for an interruption or cancellation, or the typed failure of an
+   *         earlier stage as it was raised
+   */
+  public static TrinoViewTranslation convert(NativeViewResolution request,
+      Function<CoralObjectId, Optional<CoralObjectId>> targetNameMapper) {
+    checkNotNull(request);
+    checkNotNull(targetNameMapper);
+    RelNode plan = request.expand();
+    CoralObjectId rootId = request.getRootId();
+    try {
+      return new RelToTrinoConverter(request).convertNative(plan, request.newSourceValidation(), targetNameMapper,
+          rootId);
+    } catch (Throwable t) {
+      throw NativeFailures.classify(t, Category.TRANSLATION, Stage.TRANSLATE, Collections.singletonList(rootId));
+    }
+  }
+
+  private TrinoViewTranslation convertNative(RelNode plan, NativeSourceValidation validation,
+      Function<CoralObjectId, Optional<CoralObjectId>> targetNameMapper, CoralObjectId rootId) {
+    SqlNode sqlNode = convertToSqlNode(plan);
+    SqlNode typeDerived = sqlNode.accept(new DataTypeDerivedSqlCallConverter(validation, sqlNode, rootId));
+
+    Map<String, TrinoUdfRequirement> udfs = new LinkedHashMap<>();
+    SqlNode lowered = typeDerived.accept(new CoralToTrinoSqlCallConverter(configs, (trinoFunctionName, function) -> {
+      TrinoUdfRequirement requirement =
+          new TrinoUdfRequirement(trinoFunctionName, function.getFunctionClassName(), function.getIvyDependencies());
+      TrinoUdfRequirement previous = udfs.putIfAbsent(trinoFunctionName, requirement);
+      if (previous != null && !previous.equals(requirement)) {
+        throw new NativeViewResolutionException(Category.TRANSLATION, Stage.TRANSLATE,
+            Collections.singletonList(rootId),
+            "incompatible requirements would bind the emitted function " + trinoFunctionName, null);
+      }
+    }));
+
+    SqlNode rewritten = lowered.accept(new TrinoSqlRewriter());
+    SqlNode mapped = NativeScanTargets.apply(rewritten, nativeScans, targetNameMapper, rootId, Category.TRANSLATION,
+        Stage.TRANSLATE, 1);
+    return new TrinoViewTranslation(mapped.toSqlString(TrinoSqlDialect.INSTANCE).toString(),
+        new ArrayList<>(udfs.values()));
   }
 
   /**
@@ -154,7 +224,9 @@ public class RelToTrinoConverter extends RelToSqlConverter {
     e.getVariablesSet();
     Result x = visitChild(0, e.getInput());
     parseCorrelTable(e, x);
-    if (isStar(e.getChildExps(), e.getInput().getRowType(), e.getRowType())) {
+    // A native view never elides a projection to a star: its column list is the stored contract, which a star over
+    // a base table that may gain columns would not keep.
+    if (nativeRequest == null && isStar(e.getChildExps(), e.getInput().getRowType(), e.getRowType())) {
       return x;
     }
     final Builder builder = x.builder(e, Clause.SELECT);
@@ -259,6 +331,12 @@ public class RelToTrinoConverter extends RelToSqlConverter {
    */
   @Override
   public Result visit(TableScan e) {
+    if (nativeRequest != null) {
+      // The canonical source identity, not the two-part legacy form: it is what type derivation validates against.
+      NativeScanTargets.ScanIdentifier identifier = NativeScanTargets.sourceIdentifier(nativeRequest.getBaseTableId(e));
+      nativeScans.add(identifier);
+      return result(identifier, ImmutableList.of(Clause.FROM), e, null);
+    }
     List<String> qualifiedName = e.getTable().getQualifiedName();
     if (qualifiedName.size() > 2) {
       qualifiedName = qualifiedName.subList(qualifiedName.size() - 2, qualifiedName.size()); // take last two entries

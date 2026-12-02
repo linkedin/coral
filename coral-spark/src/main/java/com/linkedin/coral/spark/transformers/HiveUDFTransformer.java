@@ -43,9 +43,19 @@ public class HiveUDFTransformer extends SqlCallTransformer {
           // for unit test
           "com.linkedin.coral.hive.hive2rel.CoralTestUnsupportedUDF");
   private final Set<SparkUDFInfo> sparkUDFInfos;
+  private final boolean logArtifacts;
 
   public HiveUDFTransformer(Set<SparkUDFInfo> sparkUDFInfos) {
+    this(sparkUDFInfos, true);
+  }
+
+  /**
+   * @param logArtifacts whether to log the artifact coordinates of the function; native views do not, because
+   *                     coordinates may carry credentials
+   */
+  public HiveUDFTransformer(Set<SparkUDFInfo> sparkUDFInfos, boolean logArtifacts) {
     this.sparkUDFInfos = sparkUDFInfos;
+    this.logArtifacts = logArtifacts;
   }
 
   @Override
@@ -66,8 +76,10 @@ public class HiveUDFTransformer extends SqlCallTransformer {
     final String originalViewTextFunctionName = operator.getOriginalViewTextFunctionName();
     final List<String> dependencies = operator.getIvyDependencies();
     List<URI> listOfUris = dependencies.stream().map(URI::create).collect(Collectors.toList());
-    LOG.info("Function: {} is not a Builtin UDF or Transport UDF. We fall back to its Hive "
-        + "function with ivy dependency: {}", operatorName, String.join(",", dependencies));
+    if (logArtifacts) {
+      LOG.info("Function: {} is not a Builtin UDF or Transport UDF. We fall back to its Hive "
+          + "function with ivy dependency: {}", operatorName, String.join(",", dependencies));
+    }
     final SparkUDFInfo sparkUDFInfo = new SparkUDFInfo(operator.getFunctionClassName(), originalViewTextFunctionName,
         listOfUris, SparkUDFInfo.UDFTYPE.HIVE_CUSTOM_UDF);
     sparkUDFInfos.add(sparkUDFInfo);

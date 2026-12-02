@@ -5,6 +5,8 @@
  */
 package com.linkedin.coral.schema.avro;
 
+import java.util.Collections;
+
 import javax.annotation.Nullable;
 
 import org.apache.avro.Schema;
@@ -17,9 +19,13 @@ import com.linkedin.coral.com.google.common.annotations.VisibleForTesting;
 import com.linkedin.coral.com.google.common.base.Preconditions;
 import com.linkedin.coral.common.HiveMetastoreClient;
 import com.linkedin.coral.common.catalog.CoralCatalog;
+import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.CoralTable;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.catalog.TableType;
+import com.linkedin.coral.common.utils.NativeFailures;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
+import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 
 
 /**
@@ -92,6 +98,37 @@ public class ViewToAvroSchemaConverter {
   public static ViewToAvroSchemaConverter create(CoralCatalog coralCatalog) {
     Preconditions.checkNotNull(coralCatalog);
     return new ViewToAvroSchemaConverter(coralCatalog);
+  }
+
+  /**
+   * Infers the avro schema of the native view of an open request, from the same expansion and the same captured
+   * metadata that serve a Spark or Trino emitter of the request. The field names and their order are the view's
+   * stored top-level names; types and nullability follow the reconciled expressions, so a widening cast determines
+   * its type and a structured column carries the nested fields of the current base tables.
+   *
+   * <p>A new native caller should pass {@code strictMode=false, forceLowercase=false}. In flex mode the record is
+   * named after the view and placed in the namespace of its database.
+   *
+   * @throws NativeViewResolutionException {@code INFERENCE} at {@code INFER} for an untyped failure of this stage, or
+   *         the typed failure of an earlier stage as it was raised
+   */
+  public static Schema inferNativeView(NativeViewResolution request, boolean strictMode, boolean forceLowercase) {
+    Preconditions.checkNotNull(request);
+    RelNode plan = request.expand();
+    CoralObjectId rootId = request.getRootId();
+    try {
+      Schema avroSchema = RelToAvroSchemaConverter.convertNativeView(request, plan, strictMode, forceLowercase);
+      if (!strictMode) {
+        String database = String.join(".",
+            rootId.getNamespace().isEmpty() ? Collections.singletonList(rootId.getCatalog()) : rootId.getNamespace());
+        avroSchema =
+            SchemaUtilities.setupNameAndNamespace(avroSchema, rootId.getName(), database + "." + rootId.getName());
+      }
+      return forceLowercase ? ToLowercaseSchemaVisitor.visit(avroSchema) : avroSchema;
+    } catch (Throwable t) {
+      throw NativeFailures.classify(t, NativeViewResolutionException.Category.INFERENCE,
+          NativeViewResolutionException.Stage.INFER, Collections.singletonList(rootId));
+    }
   }
 
   /**

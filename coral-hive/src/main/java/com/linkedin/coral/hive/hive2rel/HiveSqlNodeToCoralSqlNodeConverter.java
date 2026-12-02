@@ -22,7 +22,10 @@ public class HiveSqlNodeToCoralSqlNodeConverter extends SqlShuttle {
   private final SqlCallTransformers operatorTransformerList;
 
   public HiveSqlNodeToCoralSqlNodeConverter(SqlValidator sqlValidator, SqlNode topSqlNode) {
-    TypeDerivationUtil typeDerivationUtil = new TypeDerivationUtil(sqlValidator, topSqlNode);
+    this(new TypeDerivationUtil(sqlValidator, topSqlNode));
+  }
+
+  public HiveSqlNodeToCoralSqlNodeConverter(TypeDerivationUtil typeDerivationUtil) {
     operatorTransformerList = SqlCallTransformers.of(new ShiftArrayIndexTransformer(typeDerivationUtil));
   }
 

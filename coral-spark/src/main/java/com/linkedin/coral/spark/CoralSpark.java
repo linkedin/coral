@@ -5,8 +5,14 @@
  */
 package com.linkedin.coral.spark;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import org.apache.avro.Schema;
@@ -21,9 +27,18 @@ import org.apache.calcite.sql.SqlSelect;
 import com.linkedin.coral.com.google.common.collect.ImmutableList;
 import com.linkedin.coral.common.HiveMetastoreClient;
 import com.linkedin.coral.common.catalog.CoralCatalog;
+import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException.Category;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
+import com.linkedin.coral.common.utils.NativeFailures;
+import com.linkedin.coral.common.utils.NativeScanTargets;
+import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.spark.containers.SparkRelInfo;
 import com.linkedin.coral.spark.containers.SparkUDFInfo;
 import com.linkedin.coral.spark.dialect.SparkSqlDialect;
+import com.linkedin.coral.spark.exceptions.UnsupportedUDFException;
+import com.linkedin.coral.spark.transformers.TransportUDFTransformer;
 import com.linkedin.coral.transformers.CoralRelToSqlNodeConverter;
 
 
@@ -192,6 +207,78 @@ public class CoralSpark {
     SqlNode sparkSqlNode = coralSqlNodeWithRelDataTypeDerivedConversions
         .accept(new CoralSqlNodeToSparkSqlNodeConverter()).accept(new CoralToSparkSqlCallConverter(sparkUDFInfos));
     return sparkSqlNode.accept(new SparkSqlRewriter());
+  }
+
+  /**
+   * Expands the native view of an open request to Spark SQL, for a Spark target of the same dialect as the view or
+   * not. The authored SQL is never returned as is: the request supplies the expanded plan, which contains only
+   * base-table scans, and the SQL is generated from it.
+   *
+   * <p>Every scan is mapped to the identity {@code targetNameMapper} returns for its canonical source identity: a
+   * catalog, a namespace of any depth, and a name. A scan without a target, or two distinct sources mapped to one
+   * target, fail the expansion. The mapping is applied last, so type-dependent rewrites see the captured source
+   * tables. The UDFs the SQL calls are reported with it and none is registered; no Spark session is started or
+   * consulted. A transport UDF that matches a call takes the Scala runtime from {@code transportScalaVersion}.
+   *
+   * @throws NativeViewResolutionException an {@code EMISSION} failure at {@code EMIT_SPARK} for any untyped failure of
+   *         this stage, {@code UNSUPPORTED} for a UDF Coral Spark cannot emit, {@code INTERRUPTED} for an
+   *         interruption or cancellation, or the typed failure of an earlier stage as it was raised
+   */
+  public static SparkViewExpansion expandNativeView(NativeViewResolution request,
+      Function<CoralObjectId, Optional<CoralObjectId>> targetNameMapper,
+      Optional<TransportUDFTransformer.ScalaVersion> transportScalaVersion) {
+    Objects.requireNonNull(request, "request");
+    Objects.requireNonNull(targetNameMapper, "targetNameMapper");
+    Objects.requireNonNull(transportScalaVersion, "transportScalaVersion");
+    RelNode plan = request.expand();
+    CoralObjectId rootId = request.getRootId();
+    try {
+      return expandNativePlan(request, plan, rootId, targetNameMapper, transportScalaVersion);
+    } catch (Throwable t) {
+      throw emissionFailure(t, rootId);
+    }
+  }
+
+  private static SparkViewExpansion expandNativePlan(NativeViewResolution request, RelNode plan, CoralObjectId rootId,
+      Function<CoralObjectId, Optional<CoralObjectId>> targetNameMapper,
+      Optional<TransportUDFTransformer.ScalaVersion> transportScalaVersion) {
+    SparkRelInfo sparkRelInfo = IRRelToSparkRelTransformer.transform(plan);
+    Set<SparkUDFInfo> sparkUDFInfos = sparkRelInfo.getSparkUDFInfos();
+
+    CoralRelToSqlNodeConverter rel2sql = new CoralRelToSqlNodeConverter(request);
+    SqlNode coralSqlNode = rel2sql.convert(sparkRelInfo.getSparkRelNode());
+    SqlNode derived = coralSqlNode.accept(
+        new DataTypeDerivedSqlCallConverter(request.newSourceValidation(), coralSqlNode, sparkUDFInfos, rootId));
+    SqlNode sparkSqlNode = derived.accept(new CoralSqlNodeToSparkSqlNodeConverter())
+        .accept(new CoralToSparkSqlCallConverter(sparkUDFInfos, transportScalaVersion)).accept(new SparkSqlRewriter());
+    SqlNode mapped = NativeScanTargets.apply(sparkSqlNode, rel2sql.getNativeScans(), targetNameMapper, rootId,
+        Category.EMISSION, Stage.EMIT_SPARK, -1);
+
+    List<SparkUDFInfo> udfs = new ArrayList<>(sparkUDFInfos);
+    udfs.sort(Comparator.comparing(SparkUDFInfo::getFunctionName).thenComparing(SparkUDFInfo::getClassName)
+        .thenComparing(udf -> udf.getUdfType().name()).thenComparing(udf -> udf.getArtifactoryUrls().toString()));
+    for (int i = 1; i < udfs.size(); i++) {
+      if (udfs.get(i).getFunctionName().equals(udfs.get(i - 1).getFunctionName())) {
+        throw new NativeViewResolutionException(Category.EMISSION, Stage.EMIT_SPARK, Collections.singletonList(rootId),
+            "incompatible requirements would bind the emitted function " + udfs.get(i).getFunctionName(), null);
+      }
+    }
+    return new SparkViewExpansion(constructSparkSQL(mapped), udfs);
+  }
+
+  private static NativeViewResolutionException emissionFailure(Throwable failure, CoralObjectId rootId) {
+    List<CoralObjectId> path = Collections.singletonList(rootId);
+    int depth = 0;
+    for (Throwable cause = failure; cause != null && depth < 32; cause = cause.getCause(), depth++) {
+      if (cause instanceof NativeViewResolutionException) {
+        return (NativeViewResolutionException) cause;
+      }
+      if (cause instanceof UnsupportedUDFException) {
+        return new NativeViewResolutionException(Category.UNSUPPORTED, Stage.EMIT_SPARK, path,
+            "the view uses a function that Coral Spark cannot emit", cause);
+      }
+    }
+    return NativeFailures.classify(failure, Category.EMISSION, Stage.EMIT_SPARK, path);
   }
 
   public static String constructSparkSQL(SqlNode sparkSqlNode) {

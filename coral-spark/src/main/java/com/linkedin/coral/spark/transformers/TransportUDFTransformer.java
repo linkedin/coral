@@ -7,6 +7,7 @@ package com.linkedin.coral.spark.transformers;
 
 import java.net.URI;
 import java.util.Collections;
+import java.util.Optional;
 import java.util.Set;
 
 import org.apache.calcite.sql.SqlCall;
@@ -31,15 +32,28 @@ public class TransportUDFTransformer extends SqlCallTransformer {
   private final String artifactoryUrlSpark211;
   private final String artifactoryUrlSpark212;
   private final Set<SparkUDFInfo> sparkUDFInfos;
+  // Null unless the Scala runtime is supplied by the caller, as it is for native views, where no Spark session
+  // is consulted: the runtime is then used only once a transport mapping actually matches.
+  private final Optional<ScalaVersion> suppliedScalaVersion;
   private ScalaVersion scalaVersion;
 
   public TransportUDFTransformer(String hiveUDFClassName, String sparkUDFClassName, String artifactoryUrlSpark211,
       String artifactoryUrlSpark212, Set<SparkUDFInfo> sparkUDFInfos) {
+    this(hiveUDFClassName, sparkUDFClassName, artifactoryUrlSpark211, artifactoryUrlSpark212, sparkUDFInfos, null);
+  }
+
+  /**
+   * @param suppliedScalaVersion the Scala runtime of the target Spark, or empty if unknown, for emission that must
+   *                             not discover it from a Spark session; null to discover it from the active session
+   */
+  public TransportUDFTransformer(String hiveUDFClassName, String sparkUDFClassName, String artifactoryUrlSpark211,
+      String artifactoryUrlSpark212, Set<SparkUDFInfo> sparkUDFInfos, Optional<ScalaVersion> suppliedScalaVersion) {
     this.hiveUDFClassName = hiveUDFClassName;
     this.sparkUDFClassName = sparkUDFClassName;
     this.artifactoryUrlSpark211 = artifactoryUrlSpark211;
     this.artifactoryUrlSpark212 = artifactoryUrlSpark212;
     this.sparkUDFInfos = sparkUDFInfos;
+    this.suppliedScalaVersion = suppliedScalaVersion;
   }
 
   private static final Logger LOG = LoggerFactory.getLogger(TransportUDFTransformer.class);
@@ -55,10 +69,20 @@ public class TransportUDFTransformer extends SqlCallTransformer {
 
   @Override
   protected boolean condition(SqlCall sqlCall) {
-    scalaVersion = getScalaVersionOfSpark();
+    if (suppliedScalaVersion == null) {
+      scalaVersion = getScalaVersionOfSpark();
+    }
     if (!(sqlCall.getOperator() instanceof VersionedSqlUserDefinedFunction)
         || !hiveUDFClassName.equalsIgnoreCase(sqlCall.getOperator().getName())) {
       return false;
+    }
+    if (suppliedScalaVersion != null) {
+      if (!suppliedScalaVersion.isPresent()) {
+        throw new UnsupportedUDFException(String.format(
+            "Transport UDF for class '%s' needs the Scala runtime of the target Spark, which was not supplied",
+            hiveUDFClassName));
+      }
+      scalaVersion = suppliedScalaVersion.get();
     }
     if (scalaVersion == ScalaVersion.SCALA_2_11 && artifactoryUrlSpark211 != null
         || scalaVersion == ScalaVersion.SCALA_2_12 && artifactoryUrlSpark212 != null) {

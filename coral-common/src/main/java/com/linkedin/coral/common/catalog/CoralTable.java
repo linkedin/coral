@@ -6,6 +6,7 @@
 package com.linkedin.coral.common.catalog;
 
 import java.util.Map;
+import java.util.Optional;
 
 import com.linkedin.coral.common.types.CoralDataType;
 
@@ -48,4 +49,12 @@ public interface CoralTable {
    * @return CoralDataType representing the table schema (typically a StructType)
    */
   CoralDataType getSchema();
+
+  /**
+   * Returns the caller-captured native view definition, if this object is a native view. Objects without native
+   * metadata, including every {@link HiveTable}, follow the unchanged legacy path.
+   */
+  default Optional<CoralViewDefinition> getNativeViewDefinition() {
+    return Optional.empty();
+  }
 }

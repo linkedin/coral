@@ -23,11 +23,20 @@ public class ParseError {
   private final BaseRecognizer br;
   private final RecognitionException re;
   private final String[] tokenNames;
+  private final String message;
+
+  ParseError(String message) {
+    this.br = null;
+    this.re = null;
+    this.tokenNames = null;
+    this.message = message;
+  }
 
   ParseError(BaseRecognizer br, RecognitionException re, String[] tokenNames) {
     this.br = br;
     this.re = re;
     this.tokenNames = tokenNames;
+    this.message = null;
   }
 
   BaseRecognizer getBaseRecognizer() {
@@ -43,6 +52,9 @@ public class ParseError {
   }
 
   String getMessage() {
+    if (message != null) {
+      return message;
+    }
     return br.getErrorHeader(re) + " " + br.getErrorMessage(re, tokenNames);
   }
 }

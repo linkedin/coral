@@ -7,6 +7,7 @@ package com.linkedin.coral.trino.rel2trino;
 
 import java.util.Collection;
 import java.util.Map;
+import java.util.function.BiConsumer;
 
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlNode;
@@ -22,6 +23,7 @@ import com.linkedin.coral.common.transformers.SourceOperatorMatchSqlCallTransfor
 import com.linkedin.coral.common.transformers.SqlCallTransformers;
 import com.linkedin.coral.hive.hive2rel.functions.HiveRLikeOperator;
 import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
+import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunction;
 import com.linkedin.coral.trino.rel2trino.functions.TrinoElementAtFunction;
 import com.linkedin.coral.trino.rel2trino.transformers.AsOperatorTransformer;
 import com.linkedin.coral.trino.rel2trino.transformers.CollectListOrSetFunctionTransformer;
@@ -51,6 +53,16 @@ public class CoralToTrinoSqlCallConverter extends SqlShuttle {
   private final SqlCallTransformers sqlCallTransformers;
 
   public CoralToTrinoSqlCallConverter(Map<String, Boolean> configs) {
+    this(configs, (trinoFunctionName, function) -> {
+    });
+  }
+
+  /**
+   * @param udfObserver notified of every versioned UDF call lowered to a Trino function, before the original
+   *                    function metadata is dropped
+   */
+  public CoralToTrinoSqlCallConverter(Map<String, Boolean> configs,
+      BiConsumer<String, VersionedSqlUserDefinedFunction> udfObserver) {
     this.sqlCallTransformers = SqlCallTransformers.of(new SqlSelectAliasAppenderTransformer(),
         // conditional functions
         new CoralRegistryOperatorRenameSqlCallTransformer("nvl", 2, "coalesce"),
@@ -107,7 +119,7 @@ public class CoralToTrinoSqlCallConverter extends SqlShuttle {
         new ToDateOperatorTransformer(configs.getOrDefault(AVOID_TRANSFORM_TO_DATE_UDF, false)),
         new CurrentTimestampTransformer(), new FromUnixtimeOperatorTransformer(),
 
-        new HiveUDFTransformer(),
+        new HiveUDFTransformer(udfObserver),
 
         new ReturnTypeAdjustmentTransformer(configs), new UnnestOperatorTransformer(), new AsOperatorTransformer(),
         new JoinSqlCallTransformer(), new NullOrderingTransformer(), new SubstrIndexTransformer());
