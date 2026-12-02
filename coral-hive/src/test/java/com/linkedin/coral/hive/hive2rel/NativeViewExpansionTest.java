@@ -155,6 +155,36 @@ public class NativeViewExpansionTest {
     }
   }
 
+  @DataProvider(name = "missingMultipartNamespaces")
+  public Object[][] missingMultipartNamespaces() {
+    return new Object[][] { { "SELECT x FROM oh.ns1.ns2.t" }, { "SELECT x FROM ns1.ns2.t" } };
+  }
+
+  /**
+   * The namespace ns1.ns2 does not exist (ns1 does), so Calcite never asks for the table itself. The relation is
+   * still a missing relation at its exactly qualified identity, and no default-prefixed decoy is read.
+   */
+  @Test(dataProvider = "missingMultipartNamespaces")
+  public void testMissingMultipartNamespaceIsNotFound(String sql) throws Exception {
+    CoralObjectId existingInNs1 = id("oh", "ns1", "other");
+    CoralObjectId[] decoys = { id("oh", "db1", "ns1", "ns2", "t"), id("oh", "ns2", "t") };
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(existingInNs1, table(existingInNs1, "x:int"));
+    for (CoralObjectId decoy : decoys) {
+      provider.put(decoy, table(decoy, "x:int"));
+    }
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, NOT_FOUND, LOOKUP, root, id("oh", "ns1", "ns2", "t"));
+      assertNull(e.getCause());
+    }
+    for (CoralObjectId decoy : decoys) {
+      assertEquals(provider.reads(decoy), 0, "decoy read: " + decoy);
+    }
+  }
+
   /** CTE and table-alias scopes still bind before catalog lookup, even when the catalog root has the same name. */
   @Test
   public void testCteAndAliasScopesBindBeforeCatalogNames() throws Exception {
