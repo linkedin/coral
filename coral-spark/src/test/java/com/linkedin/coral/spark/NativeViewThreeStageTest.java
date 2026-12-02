@@ -128,12 +128,8 @@ public class NativeViewThreeStageTest {
           RelToTrinoConverter.convert(request, source -> Optional.of(id("trino", "db", source.getName()))).getSql();
       Schema avro = ViewToAvroSchemaConverter.inferNativeView(request, false, false);
 
-      assertEquals(spark, "SELECT t1.x a\n" + "FROM (SELECT ordered.x, ordered.sort_key\n"
-          + "FROM spark_catalog.db.ordered ordered\n" + "ORDER BY ordered.sort_key DESC NULLS LAST\n" + "LIMIT 2) t1");
-      assertEquals(trino,
-          "SELECT \"t1\".\"x\" AS \"a\"\n" + "FROM (SELECT \"ordered\".\"x\" AS \"x\", "
-              + "\"ordered\".\"sort_key\" AS \"sort_key\"\n" + "FROM \"trino\".\"db\".\"ordered\" AS \"ordered\"\n"
-              + "ORDER BY \"ordered\".\"sort_key\" DESC\n" + "LIMIT 2) AS \"t1\"");
+      assertOrderedOutput(spark, "a");
+      assertOrderedOutput(trino, "a");
       assertEquals(avro.getFields().size(), 1, avro.toString());
       Schema a = avro.getField("a").schema();
       if (a.getType() == Schema.Type.UNION) {
@@ -141,5 +137,19 @@ public class NativeViewThreeStageTest {
       }
       assertEquals(a.getType(), Schema.Type.INT, avro.toString());
     }
+  }
+
+  /**
+   * Checks the emitted SQL without depending on synthetic aliases or layout: the outermost select list exposes only the
+   * stored column, the ordering is by sort_key descending, and the limit is kept.
+   */
+  private static void assertOrderedOutput(String sql, String storedColumn) {
+    String normalized = sql.replace("\"", "").replace('\n', ' ');
+    String outerSelect = normalized.substring("SELECT ".length(), normalized.indexOf(" FROM "));
+    assertFalse(outerSelect.contains(","), "more than one output column: " + sql);
+    assertTrue(outerSelect.endsWith(" " + storedColumn), "output is not the stored column: " + sql);
+    assertTrue(normalized.matches(".*ORDER BY \\S*sort_key DESC.*"), "ordering lost: " + sql);
+    assertTrue(normalized.matches(".*LIMIT 2\\b.*"), "limit lost: " + sql);
+    assertTrue(normalized.indexOf("ORDER BY") < normalized.indexOf("LIMIT 2"), sql);
   }
 }

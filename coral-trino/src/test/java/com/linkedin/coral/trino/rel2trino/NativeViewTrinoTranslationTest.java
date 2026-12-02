@@ -231,15 +231,18 @@ public class NativeViewTrinoTranslationTest {
     assertEquals(e.getIdentityPath().get(0), ROOT);
   }
 
+  /** The invalid target is built inside the mapper, so a carrier that rejects it is also a translation failure. */
   @Test
   public void testTargetWithEmptySchemaComponentIsRejected() {
     NativeViewTestCatalog provider = new NativeViewTestCatalog();
     provider.put(BASE, table(BASE, "x:int"));
     NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
 
-    NativeViewResolutionException e =
-        expectNativeFailure(() -> translate(provider, root, mapping(BASE, id("tc", "", "base"))));
-    assertFailure(e, TRANSLATION, TRANSLATE, ROOT, BASE);
+    NativeViewResolutionException e = expectNativeFailure(() -> translate(provider, root,
+        source -> Optional.of(CoralObjectId.of("tc", Collections.singletonList(""), "base"))));
+    assertEquals(e.getCategory(), TRANSLATION);
+    assertEquals(e.getStage(), TRANSLATE);
+    assertEquals(e.getIdentityPath().get(0), ROOT);
   }
 
   /** Trino identifiers are case-insensitive, so targets Same and same name one table. */

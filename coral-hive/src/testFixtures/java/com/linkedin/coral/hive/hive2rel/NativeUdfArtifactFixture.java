@@ -31,6 +31,8 @@ public final class NativeUdfArtifactFixture {
   public static final String COORDINATE = "ivy://com.linkedin.coral.test:native-udf:1.0";
   public static final String WORKING_UDF = "nativeudf.PlusOneUdf";
   public static final String FAILING_UDF = "nativeudf.FailingInitUdf";
+  public static final String ERROR_UDF = "nativeudf.ErrorInitUdf";
+  public static final String INTERRUPTED_UDF = "nativeudf.InterruptedInitUdf";
   public static final String WORKING_RESOURCE = "nativeudf/PlusOneUdf.class";
 
   private static final String RECORDER = UdfLoaderRecorder.class.getName();
@@ -56,6 +58,25 @@ public final class NativeUdfArtifactFixture {
           "    throw new UDFArgumentException(\"fixture initialize failure\");", "  }",
           "  public Object evaluate(DeferredObject[] arguments) { return null; }",
           "  public String getDisplayString(String[] children) { return \"failing\"; }", "}");
+
+  private static final String ERROR_SOURCE =
+      String.join("\n", "package nativeudf;", "import org.apache.hadoop.hive.ql.udf.generic.GenericUDF;",
+          "import org.apache.hadoop.hive.serde2.objectinspector.ObjectInspector;",
+          "public class ErrorInitUdf extends GenericUDF {",
+          "  public ObjectInspector initialize(ObjectInspector[] arguments) {",
+          "    " + RECORDER + ".record(getClass().getClassLoader());", "    throw " + RECORDER + ".FIXTURE_ERROR;",
+          "  }", "  public Object evaluate(DeferredObject[] arguments) { return null; }",
+          "  public String getDisplayString(String[] children) { return \"error\"; }", "}");
+
+  private static final String INTERRUPTED_SOURCE =
+      String.join("\n", "package nativeudf;", "import org.apache.hadoop.hive.ql.udf.generic.GenericUDF;",
+          "import org.apache.hadoop.hive.serde2.objectinspector.ObjectInspector;",
+          "public class InterruptedInitUdf extends GenericUDF {",
+          "  public ObjectInspector initialize(ObjectInspector[] arguments) {",
+          "    " + RECORDER + ".record(getClass().getClassLoader());",
+          "    " + RECORDER + ".<RuntimeException> sneakyThrow(" + RECORDER + ".FIXTURE_INTERRUPTION);",
+          "    return null;", "  }", "  public Object evaluate(DeferredObject[] arguments) { return null; }",
+          "  public String getDisplayString(String[] children) { return \"interrupted\"; }", "}");
 
   private NativeUdfArtifactFixture() {
   }
@@ -89,18 +110,23 @@ public final class NativeUdfArtifactFixture {
     try {
       Path working = sources.resolve("nativeudf/PlusOneUdf.java");
       Path failing = sources.resolve("nativeudf/FailingInitUdf.java");
+      Path error = sources.resolve("nativeudf/ErrorInitUdf.java");
+      Path interrupted = sources.resolve("nativeudf/InterruptedInitUdf.java");
       Files.createDirectories(working.getParent());
       Files.write(working, WORKING_SOURCE.getBytes(StandardCharsets.UTF_8));
       Files.write(failing, FAILING_SOURCE.getBytes(StandardCharsets.UTF_8));
+      Files.write(error, ERROR_SOURCE.getBytes(StandardCharsets.UTF_8));
+      Files.write(interrupted, INTERRUPTED_SOURCE.getBytes(StandardCharsets.UTF_8));
       JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
       int status = compiler.run(null, null, null, "-classpath", System.getProperty("java.class.path"), "-d",
-          classes.toString(), working.toString(), failing.toString());
+          classes.toString(), working.toString(), failing.toString(), error.toString(), interrupted.toString());
       if (status != 0) {
         throw new IllegalStateException("could not compile the fixture UDFs");
       }
       Files.createDirectories(jar.getParentFile().toPath());
       try (JarOutputStream out = new JarOutputStream(new FileOutputStream(jar))) {
-        for (String entry : Arrays.asList(WORKING_RESOURCE, "nativeudf/FailingInitUdf.class")) {
+        for (String entry : Arrays.asList(WORKING_RESOURCE, "nativeudf/FailingInitUdf.class",
+            "nativeudf/ErrorInitUdf.class", "nativeudf/InterruptedInitUdf.class")) {
           out.putNextEntry(new JarEntry(entry));
           out.write(Files.readAllBytes(classes.resolve(entry)));
           out.closeEntry();

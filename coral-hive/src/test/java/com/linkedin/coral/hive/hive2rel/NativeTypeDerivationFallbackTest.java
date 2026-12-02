@@ -124,6 +124,22 @@ public class NativeTypeDerivationFallbackTest {
     }
   }
 
+  /** An unexpected runtime failure is not a candidate miss: no further candidate is tried and it is not masked. */
+  @Test
+  public void testUnexpectedRuntimeFailureIsNotRetried() throws Exception {
+    IllegalStateException unexpected = new IllegalStateException("unexpected validator state");
+    AtomicInteger validations = new AtomicInteger();
+
+    Throwable failure = derive(nativeUtil(unexpected, validations, TRANSLATE));
+
+    assertEquals(validations.get(), 1, "an unexpected runtime failure must not be retried");
+    boolean preserved = false;
+    for (Throwable t = failure; t != null; t = t.getCause()) {
+      preserved |= t == unexpected;
+    }
+    assertTrue(preserved, "the unexpected failure must be preserved, got " + failure);
+  }
+
   /** Control: an ordinary Calcite candidate rejection is retried and the type is derived from the next candidate. */
   @Test
   public void testOrdinaryCandidateRejectionIsRetried() throws Exception {

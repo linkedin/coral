@@ -63,7 +63,6 @@ public class NativeUdfLoaderIsolatedTest {
 
   private static void assertRecordedLoadersClosed() {
     assertTrue(UdfLoaderRecorder.recordedCount() > 0, "the fixture UDF was never loaded from its artifact");
-    // A loader that is no longer reachable has been released; every reachable one must be closed.
     for (ClassLoader loader : UdfLoaderRecorder.loaders()) {
       assertTrue(loader instanceof URLClassLoader, String.valueOf(loader));
       assertNull(loader.getResource(NativeUdfArtifactFixture.WORKING_RESOURCE), "loader still open: " + loader);
@@ -95,13 +94,73 @@ public class NativeUdfLoaderIsolatedTest {
     assertRecordedLoadersClosed();
   }
 
+  /** An {@link Error} raised by the UDF's initializer, which Coral invokes reflectively, escapes as itself. */
+  @Test
+  public void testUdfInitializerErrorEscapesUnchanged() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, rootCalling(NativeUdfArtifactFixture.ERROR_UDF))) {
+      assertSame(expectThrowable(request::expand), UdfLoaderRecorder.FIXTURE_ERROR);
+    }
+    assertRecordedLoadersClosed();
+  }
+
+  /** An interruption surfacing from the reflectively invoked initializer is terminal and restores the flag. */
+  @Test
+  public void testUdfInitializerInterruptionIsInterrupted() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, rootCalling(NativeUdfArtifactFixture.INTERRUPTED_UDF))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertEquals(e.getCategory(), INTERRUPTED);
+      assertEquals(e.getStage(), EXPAND);
+      assertEquals(e.getIdentityPath().get(0), ROOT);
+      assertSame(e.getCause(), UdfLoaderRecorder.FIXTURE_INTERRUPTION);
+      assertTrue(Thread.currentThread().isInterrupted(), "the interrupt flag must be restored");
+    } finally {
+      Thread.interrupted();
+    }
+    assertRecordedLoadersClosed();
+  }
+
+  /**
+   * Artifact coordinates can carry credentials, so a native artifact resolution failure must not log them. The same
+   * failure through a legacy view still logs as before, which proves the capture sees the resolver's diagnostics.
+   */
+  @Test
+  public void testNativeArtifactFailureDoesNotLogCoordinates() {
+    String secret = "coral_secret_artifact_5q2";
+    String coordinate = "ivy://com.example." + secret + ":missing-udf:1.0";
+    String udfClass = "nativeudf.MissingUdf";
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT fixture_fn(x) AS y FROM base", struct("y:int"),
+        CoralViewUdf.of("fixture_fn", udfClass, Collections.singletonList(coordinate)));
+
+    try (LogCapture logs = new LogCapture()) {
+      try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+        expectNativeFailure(request::expand);
+      }
+      assertFalse(logs.contains(secret), "native resolution logged an artifact coordinate");
+
+      expectThrowable(
+          () -> new HiveToRelConverter(legacyCatalogWithDynamicUdf(udfClass, coordinate)).convertView("db", "v"));
+      assertTrue(logs.contains(secret), "control: legacy artifact diagnostics were not captured");
+    }
+  }
+
   /** A legacy Hive view whose function property names the fixture UDF, loaded dynamically from its artifact. */
   private static CoralCatalog legacyCatalogWithDynamicUdf() {
+    return legacyCatalogWithDynamicUdf(NativeUdfArtifactFixture.WORKING_UDF, NativeUdfArtifactFixture.COORDINATE);
+  }
+
+  private static CoralCatalog legacyCatalogWithDynamicUdf(String udfClass, String coordinate) {
     Map<String, CoralTable> tables = new HashMap<>();
     tables.put("db.base", legacyTable("base", "MANAGED_TABLE", null, "x", new HashMap<>()));
     Map<String, String> params = new HashMap<>();
-    params.put("functions", "fixture_fn:" + NativeUdfArtifactFixture.WORKING_UDF);
-    params.put("dependencies", NativeUdfArtifactFixture.COORDINATE);
+    params.put("functions", "fixture_fn:" + udfClass);
+    params.put("dependencies", coordinate);
     tables.put("db.v", legacyTable("v", "VIRTUAL_VIEW", "SELECT fixture_fn(x) AS y FROM db.base", "y", params));
     return new CoralCatalog() {
       @Override

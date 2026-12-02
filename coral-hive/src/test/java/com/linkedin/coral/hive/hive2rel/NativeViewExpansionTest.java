@@ -11,6 +11,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import org.apache.calcite.rel.RelNode;
@@ -27,6 +28,7 @@ import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.CoralTable;
+import com.linkedin.coral.common.catalog.CoralViewDefinition;
 import com.linkedin.coral.common.catalog.IcebergTable;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
@@ -469,7 +471,7 @@ public class NativeViewExpansionTest {
   /**
    * The provider's schema objects are built over mutable field lists, at the top level and in a nested struct, for a
    * base table and for a child view's stored schema. Mutating those lists after capture must not change what the
-   * open request sees, while a fresh request sees the new shape.
+   * open request sees, while a fresh request sees the new shapes.
    */
   @Test
   public void testCaptureDeepCopiesMutableSchemaFieldLists() throws Exception {
@@ -482,14 +484,15 @@ public class NativeViewExpansionTest {
     List<StructField> childStoredFields = new ArrayList<>(struct("x:int", "info:struct<a:int>").getFields());
     NativeViewTestCatalog provider = new NativeViewTestCatalog();
     provider.put(base, new MetadataTable(base, StructType.of(baseFields, true)));
-    provider.add(child, localView(child, "SELECT * FROM base", StructType.of(childStoredFields, true)));
+    provider.put(child, new MutableViewTable(StructType.of(childStoredFields, true),
+        localView(child, "SELECT * FROM base", struct("x:int")).getNativeViewDefinition().get()));
     NativeCoralView rootView = localView(root, "SELECT * FROM child", struct("x:int", "info:struct<a:int>"));
 
     try (NativeViewResolution first = NativeViewResolution.open(provider, root, rootView)) {
       first.expand();
       nestedFields.add(StructField.of("b", type("string")));
       baseFields.add(StructField.of("added", type("string")));
-      childStoredFields.add(StructField.of("extra", type("int")));
+      childStoredFields.add(StructField.of("added", type("string")));
 
       assertEquals(first.getCatalog().getTable(base).getSchema(), struct("x:int", "info:struct<a:int>"));
       assertEquals(first.getCatalog().getTable(child).getSchema(), struct("x:int", "info:struct<a:int>"));
@@ -499,6 +502,9 @@ public class NativeViewExpansionTest {
       RelNode rel = second.expand();
       assertEquals(second.getCatalog().getTable(base).getSchema(),
           struct("x:int", "info:struct<a:int,b:string>", "added:string"));
+      assertEquals(second.getCatalog().getTable(child).getSchema(),
+          struct("x:int", "info:struct<a:int>", "added:string"));
+      assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("x", "info"));
       assertEquals(rel.getRowType().getFieldList().get(1).getType().getFieldNames(), Arrays.asList("a", "b"));
     }
   }
@@ -579,6 +585,42 @@ public class NativeViewExpansionTest {
     @Override
     public CoralDataType getSchema() {
       return schema;
+    }
+  }
+
+  /** A provider view object whose stored schema wraps a list the provider can still change. */
+  private static final class MutableViewTable implements CoralTable {
+    private final StructType storedSchema;
+    private final CoralViewDefinition definition;
+
+    private MutableViewTable(StructType storedSchema, CoralViewDefinition definition) {
+      this.storedSchema = storedSchema;
+      this.definition = definition;
+    }
+
+    @Override
+    public String name() {
+      return "db1.child";
+    }
+
+    @Override
+    public Map<String, String> properties() {
+      return Collections.emptyMap();
+    }
+
+    @Override
+    public TableType tableType() {
+      return TableType.VIEW;
+    }
+
+    @Override
+    public CoralDataType getSchema() {
+      return storedSchema;
+    }
+
+    @Override
+    public Optional<CoralViewDefinition> getNativeViewDefinition() {
+      return Optional.of(definition);
     }
   }
 }
