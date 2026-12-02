@@ -26,12 +26,14 @@ import org.apache.commons.io.FileUtils;
  * {@code nativeUdfLoaderTest} task points {@code IVY_SETTINGS_LOCATION} and {@code IVY_CACHE_DIR} into
  * {@link #ROOT_PROPERTY}, so resolution never leaves the local disk.
  */
-final class NativeUdfArtifactFixture {
-  static final String ROOT_PROPERTY = "native.udf.ivy.root";
-  static final String COORDINATE = "ivy://com.linkedin.coral.test:native-udf:1.0";
-  static final String WORKING_UDF = "nativeudf.PlusOneUdf";
-  static final String FAILING_UDF = "nativeudf.FailingInitUdf";
-  static final String WORKING_RESOURCE = "nativeudf/PlusOneUdf.class";
+public final class NativeUdfArtifactFixture {
+  public static final String ROOT_PROPERTY = "native.udf.ivy.root";
+  public static final String COORDINATE = "ivy://com.linkedin.coral.test:native-udf:1.0";
+  public static final String WORKING_UDF = "nativeudf.PlusOneUdf";
+  public static final String FAILING_UDF = "nativeudf.FailingInitUdf";
+  public static final String WORKING_RESOURCE = "nativeudf/PlusOneUdf.class";
+
+  private static final String RECORDER = UdfLoaderRecorder.class.getName();
 
   private static final String WORKING_SOURCE =
       String.join("\n", "package nativeudf;", "import org.apache.hadoop.hive.ql.udf.generic.GenericUDF;",
@@ -59,10 +61,11 @@ final class NativeUdfArtifactFixture {
   }
 
   /** Creates the repository, settings file and cache under the directory named by {@link #ROOT_PROPERTY}. */
-  static void install() throws IOException {
+  public static void install() throws IOException {
     String rootPath = System.getProperty(ROOT_PROPERTY);
     if (rootPath == null || System.getenv("IVY_SETTINGS_LOCATION") == null) {
-      throw new IllegalStateException("run through the nativeUdfLoaderTest task, which sets the Ivy environment");
+      throw new IllegalStateException(
+          "run through a task that sets the Ivy environment (nativeUdfLoaderTest, nativeViewSoakTest), which sets the Ivy environment");
     }
     File root = new File(rootPath);
     FileUtils.deleteDirectory(root);

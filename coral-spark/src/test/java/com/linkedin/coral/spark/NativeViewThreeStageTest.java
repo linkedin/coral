@@ -18,10 +18,11 @@ import org.testng.annotations.Test;
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
+import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
 import com.linkedin.coral.schema.avro.ViewToAvroSchemaConverter;
 import com.linkedin.coral.trino.rel2trino.RelToTrinoConverter;
 
-import static com.linkedin.coral.spark.NativeViewTestCatalog.*;
+import static com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog.*;
 import static org.testng.Assert.*;
 
 

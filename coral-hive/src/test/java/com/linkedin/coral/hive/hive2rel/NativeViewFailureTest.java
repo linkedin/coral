@@ -179,6 +179,19 @@ public class NativeViewFailureTest {
     }
   }
 
+  /** An unknown column is a typed failure of the view, never reported as a missing table. */
+  @Test
+  public void testUnknownColumnIsNotReportedAsMissingTable() throws Exception {
+    NativeViewTestCatalog provider = chain();
+    NativeCoralView root = localView(ROOT, "SELECT no_such_column FROM base", struct("x:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertNotEquals(e.getCategory(), NOT_FOUND);
+      assertEquals(e.getIdentityPath(), Collections.singletonList(ROOT));
+    }
+  }
+
   @Test
   public void testUndeclaredFunctionIsUnsupported() throws Exception {
     NativeViewTestCatalog provider = chain();

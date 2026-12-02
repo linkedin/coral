@@ -5,12 +5,16 @@
  */
 package com.linkedin.coral.hive.hive2rel;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rel.core.Correlate;
+import org.apache.calcite.rel.core.CorrelationId;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.iceberg.Schema;
@@ -19,9 +23,12 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.IcebergTable;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.common.catalog.TableType;
+import com.linkedin.coral.common.types.CoralDataType;
 import com.linkedin.coral.hive.hive2rel.parsetree.parser.ParseException;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
@@ -118,6 +125,43 @@ public class NativeViewExpansionTest {
     assertEquals(provider.unqualifiedCalls(), 0);
   }
 
+  /**
+   * A provider-specific alias spelling is canonicalized by the provider before lookup. Discovery lists only the
+   * canonical name, so without canonicalization the alias would not resolve.
+   */
+  @Test
+  public void testProviderCanonicalizationDeduplicatesAliasedSpellings() throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog()
+        .canonicalizeWith(id -> "base_alias".equals(id.getName()) ? base : id).put(base, table(base, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+    NativeCoralView rootView =
+        localView(root, "SELECT a.x FROM base a JOIN base_alias b ON a.x = b.x", struct("x:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
+      assertEquals(scanIds(request, request.expand()), Arrays.asList(base, base));
+    }
+    assertEquals(provider.reads(base), 1);
+    assertEquals(provider.totalReads(), 1, "only canonical identities may reach the provider");
+  }
+
+  /** A quoted name containing a dot is one component, not a namespace separator. */
+  @Test
+  public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
+    CoralObjectId dotted = id("oh", "db1", "a.b");
+    CoralObjectId decoy = id("oh", "a", "b");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(dotted, table(dotted, "x:int"));
+    provider.put(decoy, table(decoy, "x:string"));
+    CoralObjectId root = id("oh", "db1", "root");
+    NativeCoralView rootView = localView(root, "SELECT x FROM `a.b`", struct("x:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(dotted));
+    }
+    assertEquals(provider.reads(decoy), 0);
+  }
+
   /** Iceberg tables remain physical tables under a native view. */
   @Test
   public void testIcebergBaseTableIsAPhysicalScan() throws Exception {
@@ -183,6 +227,41 @@ public class NativeViewExpansionTest {
     assertEquals(provider.reads(base), 1);
   }
 
+  /**
+   * A child with a correlated subquery, referenced twice, must not share correlation IDs between its occurrences:
+   * each occurrence gets a fresh conversion with the same reconciled row type.
+   */
+  @Test
+  public void testCorrelatedChildOccurrencesDoNotShareCorrelationIds() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    CoralObjectId base = id("oh", "db1", "base");
+    CoralObjectId other = id("oh", "db1", "other");
+    CoralObjectId child = id("oh", "db1", "child");
+    CoralObjectId root = id("oh", "db1", "root");
+    provider.put(base, table(base, "x:int"));
+    provider.put(other, table(other, "x:int"));
+    provider.add(child, localView(child, "SELECT b.x FROM base b WHERE EXISTS (SELECT 1 FROM other o WHERE o.x = b.x)",
+        struct("x:int")));
+    NativeCoralView rootView = localView(root, "SELECT l.x FROM child l JOIN child r ON l.x = r.x", struct("x:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
+      List<CorrelationId> correlations = new ArrayList<>();
+      new RelVisitor() {
+        @Override
+        public void visit(RelNode node, int ordinal, RelNode parent) {
+          if (node instanceof Correlate) {
+            correlations.add(((Correlate) node).getCorrelationId());
+          }
+          super.visit(node, ordinal, parent);
+        }
+      }.go(request.expand());
+
+      assertEquals(correlations.size(), 2, "one correlation per child occurrence");
+      assertNotEquals(correlations.get(0), correlations.get(1));
+    }
+    assertEquals(provider.reads(child), 1);
+  }
+
   @Test
   public void testExpandIsCachedAndCatalogServesCaptures() throws Exception {
     NativeViewTestCatalog provider = new NativeViewTestCatalog();
@@ -225,6 +304,40 @@ public class NativeViewExpansionTest {
       }
     }
     assertEquals(provider.reads(child), 2, "one capture per request");
+  }
+
+  /**
+   * The provider hands out one mutable object and changes its schema and properties in place after capture. The
+   * open request keeps the captured snapshot; a fresh request sees the new state.
+   */
+  @Test
+  public void testCaptureSnapshotsAMutableProviderObject() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    CoralObjectId base = id("oh", "db1", "base");
+    MutableTable mutable = new MutableTable(struct("x:int"), Collections.singletonMap("version", "1"));
+    provider.put(base, mutable);
+    CoralObjectId root = id("oh", "db1", "root");
+    NativeCoralView rootView = localView(root, "SELECT x FROM base", struct("x:int"));
+
+    try (NativeViewResolution first = NativeViewResolution.open(provider, root, rootView)) {
+      RelNode before = first.expand();
+      mutable.schema = struct("x:string", "y:int");
+      mutable.properties = Collections.singletonMap("version", "2");
+
+      CoralTable captured = first.getCatalog().getTable(base);
+      assertEquals(captured.getSchema(), struct("x:int"));
+      assertEquals(captured.properties(), Collections.singletonMap("version", "1"));
+      assertSame(first.expand(), before);
+      assertEquals(before.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
+    }
+
+    try (NativeViewResolution second = NativeViewResolution.open(provider, root, rootView)) {
+      second.expand();
+      CoralTable fresh = second.getCatalog().getTable(base);
+      assertEquals(fresh.getSchema(), struct("x:string", "y:int"));
+      assertEquals(fresh.properties(), Collections.singletonMap("version", "2"));
+    }
+    assertEquals(provider.reads(base), 2, "one capture per request");
   }
 
   @Test
@@ -273,5 +386,36 @@ public class NativeViewExpansionTest {
       parseFailure |= t instanceof ParseException;
     }
     assertTrue(parseFailure, "expected a parse failure but got " + failure);
+  }
+
+  /** A provider object whose metadata changes in place, as a live catalog handle might. */
+  private static final class MutableTable implements CoralTable {
+    private volatile CoralDataType schema;
+    private volatile Map<String, String> properties;
+
+    private MutableTable(CoralDataType schema, Map<String, String> properties) {
+      this.schema = schema;
+      this.properties = properties;
+    }
+
+    @Override
+    public String name() {
+      return "db1.base";
+    }
+
+    @Override
+    public Map<String, String> properties() {
+      return properties;
+    }
+
+    @Override
+    public TableType tableType() {
+      return TableType.TABLE;
+    }
+
+    @Override
+    public CoralDataType getSchema() {
+      return schema;
+    }
   }
 }

@@ -25,12 +25,13 @@ import com.linkedin.coral.common.catalog.CoralViewUdf;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
+import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
 import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
 import com.linkedin.coral.trino.trino2rel.parsetree.TrinoParserDriver;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
-import static com.linkedin.coral.trino.rel2trino.NativeViewTestCatalog.*;
+import static com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog.*;
 import static org.testng.Assert.*;
 
 import coral.shading.io.trino.sql.tree.DereferenceExpression;
@@ -121,6 +122,28 @@ public class NativeViewTrinoTranslationTest {
 
     assertEquals(translation.getSql(), "SELECT \"concat\"(CAST(\"t1\".\"x\" AS VARCHAR(65535)), 'k') AS \"k\"\n"
         + "FROM \"oh\".\"db1\".\"t2\" AS \"t1\"");
+  }
+
+  /**
+   * Type derivation for the second UNION ALL branch first validates against the first branch, where relation
+   * t2 is not in scope. That candidate miss must be recovered from, not reported as a missing table, so both
+   * branches get their type-dependent casts.
+   */
+  @Test
+  public void testCandidateRelationMissDuringTypeDerivationIsRecovered() {
+    CoralObjectId t1 = id("oh", "db1", "t1");
+    CoralObjectId t2 = id("oh", "db1", "t2");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(t1, table(t1, "x:int"));
+    provider.put(t2, table(t2, "z:int"));
+    NativeCoralView root = localView(ROOT,
+        "SELECT concat(t1.x, 'k') AS k FROM t1 UNION ALL SELECT concat(t2.z, 'k') AS k FROM t2", struct("k:string"));
+
+    String sql = translate(provider, root, mapping(t1, id("tc", "ts", "t1"), t2, id("tc", "ts", "t2"))).getSql();
+
+    assertTrue(sql.contains("CAST(\"t1\".\"x\" AS VARCHAR(65535))"), sql);
+    assertTrue(sql.contains("CAST(\"t2\".\"z\" AS VARCHAR(65535))"), sql);
+    assertEquals(provider.reads(t2), 1);
   }
 
   @Test
@@ -327,11 +350,47 @@ public class NativeViewTrinoTranslationTest {
         "SELECT CAST(\"base\".\"x\" AS BIGINT) AS \"a\"\n" + "FROM \"tc\".\"ts\".\"base\" AS \"base\"");
   }
 
+  private static final String OLD_INFO = "struct<a:int,c:double>";
+  private static final String NEW_INFO = "struct<a:int,b:string,c:double>";
+
+  /**
+   * A stored SELECT * over (id, info) keeps its two top-level columns after the base appends a column, while the
+   * struct passes through whole with its added nested field: no cast to, or projection onto, the old shape.
+   */
   @Test
-  public void testTypedNestedShapeChangeFailsTranslation() {
+  public void testAdditiveStructPassesThroughExplicitProjection() {
     NativeViewTestCatalog provider = new NativeViewTestCatalog();
-    provider.put(BASE, table(BASE, "id:int", "info:struct<a:int,c:int>"));
-    NativeCoralView root = localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:struct<a:int>"));
+    provider.put(BASE, table(BASE, "id:int", "info:" + NEW_INFO, "added:string"));
+    NativeCoralView root = localView(ROOT, "SELECT * FROM base", struct("id:int", "info:" + OLD_INFO));
+
+    assertEquals(translate(provider, root, mapping(BASE, id("tc", "ts", "base"))).getSql(),
+        "SELECT \"base\".\"id\" AS \"id\", \"base\".\"info\" AS \"info\"\n"
+            + "FROM \"tc\".\"ts\".\"base\" AS \"base\"");
+  }
+
+  /** A parent reads existing field c, or newly inserted b, through a child saved before the insertion. */
+  @Test
+  public void testParentReadsNestedFieldsThroughOlderChild() {
+    for (String field : new String[] { "c", "b" }) {
+      NativeViewTestCatalog provider = new NativeViewTestCatalog();
+      provider.put(BASE, table(BASE, "id:int", "info:" + NEW_INFO));
+      provider.add(CHILD, localView(CHILD, "SELECT * FROM base", struct("id:int", "info:" + OLD_INFO)));
+      String storedType = "c".equals(field) ? "double" : "string";
+      NativeCoralView root =
+          localView(ROOT, "SELECT info." + field + " AS " + field + " FROM child", struct(field + ":" + storedType));
+
+      String sql = translate(provider, root, mapping(BASE, id("tc", "ts", "base"))).getSql();
+      assertEquals(outputColumns(sql), Collections.singletonList(field), sql);
+      assertTrue(sql.contains("\"info\".\"" + field + "\""), sql);
+      assertFalse(sql.contains("CAST("), sql);
+    }
+  }
+
+  @Test
+  public void testIncompatibleNestedChangeFailsTranslation() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "id:int", "info:struct<a:int>"));
+    NativeCoralView root = localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:" + OLD_INFO));
 
     NativeViewResolutionException e =
         expectNativeFailure(() -> translate(provider, root, mapping(BASE, id("tc", "ts", "base"))));

@@ -17,17 +17,18 @@ import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
+import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
-import static com.linkedin.coral.schema.avro.NativeViewTestCatalog.*;
+import static com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog.*;
 import static org.testng.Assert.*;
 
 
 /**
  * Avro inference for expanded native views: names and order come from the stored aliases, types and
- * nullability from the reconciled expressions, opaque JSON text stays one string field, and typed nested
- * shape changes fail closed instead of producing a stale record.
+ * nullability from the reconciled expressions, opaque JSON text stays one string field, and compatible added nested
+ * fields appear in the record while incompatible nested changes fail closed.
  */
 public class NativeViewAvroSchemaTest {
   private static final CoralObjectId ROOT = id("oh", "db1", "root");
@@ -147,11 +148,46 @@ public class NativeViewAvroSchemaTest {
     assertEquals(fieldNames(infoSchema), Arrays.asList("a", "b"));
   }
 
+  /** An added nested field appears in the inferred record, in its current position, as in Hive. */
   @Test
-  public void testTypedNestedShapeChangeFailsInference() {
-    NativeCoralView root = localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:struct<a:int>"));
-    NativeViewResolutionException e =
-        expectNativeFailure(() -> infer(provider("id:int", "info:struct<a:int,c:int>"), root));
+  public void testAdditiveNestedFieldAppearsInTheRecord() {
+    NativeCoralView root = localView(ROOT, "SELECT * FROM base", struct("id:int", "info:struct<a:int,c:double>"));
+
+    Schema schema = infer(provider("id:int", "info:struct<a:int,b:string,c:double>", "added:string"), root);
+
+    assertEquals(fieldNames(schema), Arrays.asList("id", "info"));
+    Schema info = fieldType(schema, "info");
+    assertEquals(fieldNames(info), Arrays.asList("a", "b", "c"));
+    assertEquals(fieldType(info, "b").getType(), Schema.Type.STRING);
+    assertEquals(fieldType(info, "c").getType(), Schema.Type.DOUBLE);
+  }
+
+  @Test
+  public void testAdditiveFieldInArrayOfStructsAppearsInTheElementRecord() {
+    NativeCoralView root =
+        localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:array<struct<a:int,c:double>>"));
+
+    Schema info = fieldType(infer(provider("id:int", "info:array<struct<a:int,b:string,c:double>>"), root), "info");
+
+    assertEquals(info.getType(), Schema.Type.ARRAY);
+    assertEquals(fieldNames(nonNull(info.getElementType())), Arrays.asList("a", "b", "c"));
+  }
+
+  /** A parent reading field c through a child saved before b was inserted infers c's type. */
+  @Test
+  public void testParentNestedFieldReadInfersTheFieldType() {
+    NativeViewTestCatalog provider = provider("id:int", "info:struct<a:int,b:string,c:double>");
+    provider.add(CHILD, localView(CHILD, "SELECT * FROM base", struct("id:int", "info:struct<a:int,c:double>")));
+    NativeCoralView root = localView(ROOT, "SELECT info.c AS c FROM child", struct("c:double"));
+
+    assertEquals(fieldType(infer(provider, root), "c").getType(), Schema.Type.DOUBLE);
+  }
+
+  @Test
+  public void testIncompatibleNestedChangeFailsInference() {
+    NativeCoralView root =
+        localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:struct<a:int,c:double>"));
+    NativeViewResolutionException e = expectNativeFailure(() -> infer(provider("id:int", "info:struct<a:int>"), root));
     assertFailure(e, UNSUPPORTED, RECONCILE, ROOT);
   }
 

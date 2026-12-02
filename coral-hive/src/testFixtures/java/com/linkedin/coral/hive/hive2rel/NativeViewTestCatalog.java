@@ -16,6 +16,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
@@ -56,6 +57,7 @@ public class NativeViewTestCatalog implements CoralCatalog, Closeable {
   private final AtomicInteger closeCalls = new AtomicInteger();
   private volatile Consumer<CoralObjectId> onRead = id -> {
   };
+  private volatile Function<CoralObjectId, CoralObjectId> canonicalizer = Function.identity();
 
   public NativeViewTestCatalog put(CoralObjectId id, CoralTable table) {
     objects.put(id, table);
@@ -76,6 +78,26 @@ public class NativeViewTestCatalog implements CoralCatalog, Closeable {
   public NativeViewTestCatalog clearFailures() {
     failures.clear();
     return this;
+  }
+
+  /** Applies the provider's naming rules; {@link #getTable(CoralObjectId)} only finds canonical spellings. */
+  public NativeViewTestCatalog canonicalizeWith(Function<CoralObjectId, CoralObjectId> rule) {
+    this.canonicalizer = rule;
+    return this;
+  }
+
+  /** Total {@link #getTable(CoralObjectId)} calls across all identities. */
+  public int totalReads() {
+    int total = 0;
+    for (AtomicInteger count : reads.values()) {
+      total += count.get();
+    }
+    return total;
+  }
+
+  @Override
+  public CoralObjectId canonicalize(CoralObjectId id) {
+    return canonicalizer.apply(id);
   }
 
   public NativeViewTestCatalog onRead(Consumer<CoralObjectId> callback) {

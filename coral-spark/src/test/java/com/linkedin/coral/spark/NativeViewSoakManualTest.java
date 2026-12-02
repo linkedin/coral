@@ -19,24 +19,32 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
+import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.CoralViewUdf;
 import com.linkedin.coral.common.catalog.NativeCoralView;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.types.CoralTypeKind;
 import com.linkedin.coral.common.types.PrimitiveType;
+import com.linkedin.coral.hive.hive2rel.NativeUdfArtifactFixture;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
+import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
+import com.linkedin.coral.hive.hive2rel.UdfLoaderRecorder;
 import com.linkedin.coral.schema.avro.ViewToAvroSchemaConverter;
 import com.linkedin.coral.trino.rel2trino.RelToTrinoConverter;
 
-import static com.linkedin.coral.spark.NativeViewTestCatalog.*;
+import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
+import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
+import static com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog.*;
 import static org.testng.Assert.*;
 
 
 /**
  * Opt-in resource soak for native view resolution, run only by {@code :coral-spark:nativeViewSoakTest} (not by
  * {@code check}). In one warmed JVM it records idle noise, then equal batches of successful Spark/Trino/Avro
- * requests and every failure kind, sampling post-GC heap, live threads, threads started since the warmed baseline and open file
+ * requests (including a UDF loaded from a local artifact) and every failure kind, sampling post-GC heap, live threads, threads started since the warmed baseline and open file
  * descriptors after each batch. The raw series is written to {@code build/reports/native-view-soak.csv}. A
  * missing counter or a trend that does not settle within the idle noise fails the run.
  */
@@ -49,6 +57,11 @@ public class NativeViewSoakManualTest {
   private static final CoralObjectId ROOT = id("oh", "db1", "root");
   private static final CoralObjectId CHILD = id("oh", "db1", "child");
   private static final CoralObjectId BASE = id("oh", "db1", "base");
+
+  @BeforeClass
+  public void installUdfRepository() throws Exception {
+    NativeUdfArtifactFixture.install();
+  }
 
   @Test
   public void testRepeatedResolutionStabilizes() throws Exception {
@@ -73,6 +86,9 @@ public class NativeViewSoakManualTest {
     Sample secondHalfStart = batches.get(BATCHES / 2);
     Sample last = batches.get(BATCHES - 1);
     assertTrue(finalRequestSucceeded, "a valid request must succeed after the failure batches");
+    for (Sample batch : batches) {
+      assertTrue(batch.artifactLoads > 0, "the local UDF artifact path was not exercised: " + batch);
+    }
     assertTrue(last.heap - secondHalfStart.heap <= tolerance, "post-GC heap kept growing: " + batches);
     assertTrue(last.threads <= idle.get(0).threads, "live threads grew: " + batches);
     assertEquals(last.newThreads, 0, "threads were left running: " + batches);
@@ -82,24 +98,44 @@ public class NativeViewSoakManualTest {
   private static void runBatch() {
     for (int i = 0; i < REQUESTS_PER_KIND; i++) {
       assertTrue(successfulRequest());
-      expectNativeFailure(
+      assertEquals(resolveAll(provider(), udfRoot(NativeUdfArtifactFixture.WORKING_UDF)), 3);
+      expectTyped(INVALID_METADATA, LOOKUP,
           () -> resolveAll(provider().put(BASE, new MetadataTable(BASE, PrimitiveType.of(CoralTypeKind.INT, true))),
               root("SELECT x FROM child")));
-      expectNativeFailure(() -> resolveAll(provider(), root("SELECT FROM WHERE")));
-      expectNativeFailure(() -> {
+      expectTyped(INVALID_SQL, PARSE, () -> resolveAll(provider(), root("SELECT FROM WHERE")));
+      expectTyped(TRANSLATION, EXPAND, () -> resolveAll(provider(), udfRoot(NativeUdfArtifactFixture.FAILING_UDF)));
+      expectTyped(EMISSION, EMIT_SPARK, () -> {
+        try (NativeViewResolution request = NativeViewResolution.open(provider(), ROOT, root("SELECT x FROM child"))) {
+          CoralSpark.expandNativeView(request, source -> Optional.<CoralObjectId> empty(), Optional.empty());
+        }
+      });
+      expectTyped(TRANSLATION, TRANSLATE, () -> {
         try (NativeViewResolution request = NativeViewResolution.open(provider(), ROOT, root("SELECT x FROM child"))) {
           RelToTrinoConverter.convert(request, source -> Optional.<CoralObjectId> empty());
         }
       });
-      expectNativeFailure(() -> {
+      expectTyped(INFERENCE, INFER, () -> {
         try (NativeViewResolution request = NativeViewResolution.open(provider(), ROOT, root("SELECT x FROM child"))) {
           ViewToAvroSchemaConverter.inferNativeView(request, true, false);
         }
       });
-      expectNativeFailure(() -> resolveAll(provider().failOn(CHILD, new InterruptedException("cancelled")),
-          root("SELECT x FROM child")));
-      Thread.interrupted();
+      expectTyped(PROVIDER_FAILURE, LOOKUP,
+          () -> resolveAll(provider().failOn(CHILD, new InterruptedException("cancelled")),
+              root("SELECT x FROM child")));
+      assertTrue(Thread.interrupted(), "the interrupt flag must be restored");
     }
+  }
+
+  private static void expectTyped(NativeViewResolutionException.Category category,
+      NativeViewResolutionException.Stage stage, ThrowingRunnable action) {
+    NativeViewResolutionException e = expectNativeFailure(action);
+    assertEquals(e.getCategory(), category, String.valueOf(e));
+    assertEquals(e.getStage(), stage, String.valueOf(e));
+  }
+
+  private static NativeCoralView udfRoot(String udfClass) {
+    return localView(ROOT, "SELECT fixture_fn(x) AS x FROM child", struct("x:int"),
+        CoralViewUdf.of("fixture_fn", udfClass, Collections.singletonList(NativeUdfArtifactFixture.COORDINATE)));
   }
 
   private static boolean successfulRequest() {
@@ -138,6 +174,9 @@ public class NativeViewSoakManualTest {
   }
 
   private static Sample sample(String label, Set<Long> baselineThreads) throws InterruptedException {
+    int artifactLoads = UdfLoaderRecorder.loaders().size();
+    // Do not keep loaders reachable across samples; only the count is reported.
+    UdfLoaderRecorder.clear();
     for (int i = 0; i < 3; i++) {
       System.gc();
       Thread.sleep(100);
@@ -155,7 +194,7 @@ public class NativeViewSoakManualTest {
       throw new AssertionError("open file descriptor counter unavailable; the soak is inconclusive");
     }
     long fds = ((com.sun.management.UnixOperatingSystemMXBean) os).getOpenFileDescriptorCount();
-    return new Sample(label, heap, threads, newThreads, fds);
+    return new Sample(label, heap, threads, newThreads, fds, artifactLoads);
   }
 
   private static long range(List<Sample> samples) {
@@ -170,14 +209,14 @@ public class NativeViewSoakManualTest {
 
   private static void report(List<Sample> idle, List<Sample> batches, boolean finalRequestSucceeded)
       throws IOException {
-    List<String> lines =
-        new ArrayList<>(Collections.singletonList("label,postGcHeapBytes,liveThreads,newThreads,openFds"));
+    List<String> lines = new ArrayList<>(
+        Collections.singletonList("label,postGcHeapBytes,liveThreads,newThreads,openFds,udfArtifactLoads"));
     for (List<Sample> series : Arrays.asList(idle, batches)) {
       for (Sample s : series) {
         lines.add(s.toString());
       }
     }
-    lines.add("finalRequestSucceeded," + finalRequestSucceeded + ",,,");
+    lines.add("finalRequestSucceeded," + finalRequestSucceeded + ",,,,");
     File out = new File("build/reports/native-view-soak.csv");
     Files.createDirectories(out.getParentFile().toPath());
     Files.write(out.toPath(), lines, StandardCharsets.UTF_8);
@@ -192,18 +231,20 @@ public class NativeViewSoakManualTest {
     private final int threads;
     private final int newThreads;
     private final long fds;
+    private final int artifactLoads;
 
-    private Sample(String label, long heap, int threads, int newThreads, long fds) {
+    private Sample(String label, long heap, int threads, int newThreads, long fds, int artifactLoads) {
       this.label = label;
       this.heap = heap;
       this.threads = threads;
       this.newThreads = newThreads;
       this.fds = fds;
+      this.artifactLoads = artifactLoads;
     }
 
     @Override
     public String toString() {
-      return label + "," + heap + "," + threads + "," + newThreads + "," + fds;
+      return label + "," + heap + "," + threads + "," + newThreads + "," + fds + "," + artifactLoads;
     }
   }
 }

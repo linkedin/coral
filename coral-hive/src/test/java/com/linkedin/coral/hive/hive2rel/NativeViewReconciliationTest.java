@@ -28,7 +28,7 @@ import static org.testng.Assert.*;
 
 /**
  * The stored top-level row contract of native views: ordinal binding to stored names, append-only base
- * evolution, the supported widening subset, nullability, and fail-closed typed nested shape changes.
+ * evolution, the supported widening subset, nullability, and Hive-compatible additive nested fields.
  */
 public class NativeViewReconciliationTest {
   private static final CoralObjectId ROOT = id("oh", "db1", "root");
@@ -175,15 +175,22 @@ public class NativeViewReconciliationTest {
     assertFalse(rel.getRowType().getFieldList().get(1).getType().isNullable());
   }
 
-  /** Runs with Java assertions enabled: a non-null child expression behind a nullable validation row type. */
+  /**
+   * The parent validates against the child's reconciled plan, so the row type the child adapter reports and the plan
+   * it returns agree, including a non-null child expression behind a nullable stored column. Runs with Java
+   * assertions enabled, because Coral skips Calcite's converted-type check.
+   */
   @Test
-  public void testNonNullChildExpressionBehindNullableValidationType() {
+  public void testChildRowTypeAndPlanAgreeIncludingNullability() {
     assertTrue(NativeViewReconciliationTest.class.desiredAssertionStatus(), "expected -ea");
     NativeViewTestCatalog provider = provider("r:int not null");
     provider.add(CHILD, localView(CHILD, "SELECT r FROM base", struct("a:int")));
     NativeCoralView root = localView(ROOT, "SELECT a FROM child WHERE a > 0", struct("a:int"));
 
-    assertFields(expand(provider, root), "a", "INTEGER");
+    RelNode rel = expand(provider, root);
+    assertFields(rel, "a", "INTEGER");
+    assertFalse(rel.getRowType().getFieldList().get(0).getType().isNullable(),
+        "the parent must see the child's actual expression nullability");
   }
 
   @Test
@@ -197,19 +204,122 @@ public class NativeViewReconciliationTest {
     assertEquals(infoType.getFieldNames(), Arrays.asList("a", "b"));
   }
 
-  @DataProvider(name = "typedNestedChanges")
-  public Object[][] typedNestedChanges() {
-    return new Object[][] { { "struct<a:int,b:string,c:int>", "struct<a:int,b:string>" },
+  private static final String OLD_INFO = "struct<a:int,c:double>";
+  // b is inserted between existing fields a and c, with a type distinct from c.
+  private static final String NEW_INFO = "struct<a:int,b:string,c:double>";
 
-        { "array<struct<a:int,c:int>>", "array<struct<a:int>>" },
+  @DataProvider(name = "additiveNestedFields")
+  public Object[][] additiveNestedFields() {
+    return new Object[][] { { NEW_INFO, OLD_INFO },
 
-        { "map<string,struct<a:int,c:int>>", "map<string,struct<a:int>>" } };
+        { "array<" + NEW_INFO + ">", "array<" + OLD_INFO + ">" },
+
+        { "map<string," + NEW_INFO + ">", "map<string," + OLD_INFO + ">" } };
   }
 
-  /** A physical nested field added to a typed column is not pruned or cast; the view fails closed. */
-  @Test(dataProvider = "typedNestedChanges")
-  public void testTypedNestedShapeChangeFailsClosed(String baseType, String storedType) {
+  /** A compatible added nested field passes through whole, as in Hive, including inside arrays and map values. */
+  @Test(dataProvider = "additiveNestedFields")
+  public void testAdditiveNestedFieldsPassThrough(String baseType, String storedType) {
+    NativeCoralView root = localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:" + storedType));
+    RelNode rel = expand(provider("id:int", "info:" + baseType), root);
+
+    assertEquals(structFieldNames(rel.getRowType().getFieldList().get(1).getType()), Arrays.asList("a", "b", "c"));
+    assertFalse(RelOptUtil.toString(rel).contains("CAST("), RelOptUtil.toString(rel));
+  }
+
+  private static List<String> structFieldNames(RelDataType type) {
+    RelDataType struct = type;
+    if (type.getComponentType() != null) {
+      struct = type.getComponentType();
+    } else if (type.getValueType() != null) {
+      struct = type.getValueType();
+    }
+    assertTrue(struct.isStruct(), type.toString());
+    return struct.getFieldNames();
+  }
+
+  /** Stored SELECT * keeps its top-level columns after an append while the struct keeps its added field. */
+  @Test(dataProvider = "appendOnlyEvolution")
+  public void testSelectStarWithAppendedColumnAndAdditiveStruct(boolean nested) {
+    NativeViewTestCatalog provider = provider("id:int", "info:" + NEW_INFO, "added:string");
+    NativeCoralView root;
+    if (nested) {
+      provider.add(CHILD, localView(CHILD, "SELECT * FROM base", struct("id:int", "info:" + OLD_INFO)));
+      root = localView(ROOT, "SELECT * FROM child", struct("id:int", "info:" + OLD_INFO));
+    } else {
+      root = localView(ROOT, "SELECT * FROM base", struct("id:int", "info:" + OLD_INFO));
+    }
+    RelNode rel = expand(provider, root);
+
+    assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("id", "info"));
+    assertEquals(rel.getRowType().getFieldList().get(1).getType().getFieldNames(), Arrays.asList("a", "b", "c"));
+  }
+
+  @DataProvider(name = "parentFieldReads")
+  public Object[][] parentFieldReads() {
+    return new Object[][] {
+        // A parent saved before the addition reads c, which now follows the inserted b.
+        { "c", "double", SqlTypeName.DOUBLE },
+
+        // A parent saved after the addition reads b through a child saved before it.
+        { "b", "string", SqlTypeName.VARCHAR } };
+  }
+
+  /** The parent binds nested fields against the child's current shape, so a middle insertion cannot shift them. */
+  @Test(dataProvider = "parentFieldReads")
+  public void testParentBindsNestedFieldsAgainstTheExpandedChild(String field, String storedType,
+      SqlTypeName expected) {
+    assertTrue(NativeViewReconciliationTest.class.desiredAssertionStatus(), "expected -ea");
+    NativeViewTestCatalog provider = provider("id:int", "info:" + NEW_INFO);
+    provider.add(CHILD, localView(CHILD, "SELECT * FROM base", struct("id:int", "info:" + OLD_INFO)));
+    NativeCoralView root =
+        localView(ROOT, "SELECT info." + field + " AS " + field + " FROM child", struct(field + ":" + storedType));
+
+    RelNode rel = expand(provider, root);
+    assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), expected);
+  }
+
+  /** A struct the query constructs explicitly keeps its authored shape. */
+  @Test
+  public void testAuthoredOldShapeStructIsKept() {
+    NativeCoralView root =
+        localView(ROOT, "SELECT named_struct('a', info.a, 'c', info.c) AS info FROM base", struct("info:" + OLD_INFO));
+    RelNode rel = expand(provider("info:" + NEW_INFO), root);
+    assertEquals(rel.getRowType().getFieldList().get(0).getType().getFieldNames(), Arrays.asList("a", "c"));
+  }
+
+  @DataProvider(name = "incompatibleNestedChanges")
+  public Object[][] incompatibleNestedChanges() {
+    return new Object[][] {
+        // removed existing field
+        { "struct<a:int>", OLD_INFO },
+
+        // leaf type change of an existing field
+        { "struct<a:int,b:string,c:string>", OLD_INFO },
+
+        // reordered existing fields
+        { "struct<c:double,a:int>", OLD_INFO },
+
+        // removal inside an array element
+        { "array<struct<a:int>>", "array<" + OLD_INFO + ">" } };
+  }
+
+  @Test(dataProvider = "incompatibleNestedChanges")
+  public void testIncompatibleNestedChangesFailClosed(String baseType, String storedType) {
     NativeCoralView root = localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:" + storedType));
     assertFailure(expandFailure(provider("id:int", "info:" + baseType), root), UNSUPPORTED, RECONCILE, ROOT);
+  }
+
+  /**
+   * The child is resolved when the parent's validator first asks for its row type. Its reconciliation failure must
+   * surface unwrapped from the validator with its own category, stage and the root-to-child path.
+   */
+  @Test
+  public void testChildFailureDuringParentValidationKeepsItsIdentity() {
+    NativeViewTestCatalog provider = provider("id:int", "info:struct<a:int>");
+    provider.add(CHILD, localView(CHILD, "SELECT id, info FROM base", struct("id:int", "info:" + OLD_INFO)));
+    NativeCoralView root = localView(ROOT, "SELECT info.c AS c FROM child", struct("c:double"));
+
+    assertFailure(expandFailure(provider, root), UNSUPPORTED, RECONCILE, ROOT, CHILD);
   }
 }

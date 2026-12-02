@@ -14,4 +14,5 @@ dependencies {
   testImplementation deps.'hadoop'.'hadoop-mapreduce-client-common'
   testImplementation deps.'kryo'
   testImplementation deps.'jetbrains'
+  testImplementation testFixtures(project(':coral-hive'))
 }

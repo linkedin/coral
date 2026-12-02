@@ -23,9 +23,10 @@ import org.testng.annotations.Test;
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
+import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
 import com.linkedin.coral.schema.avro.ViewToAvroSchemaConverter;
 
-import static com.linkedin.coral.spark.NativeViewTestCatalog.*;
+import static com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog.*;
 import static org.testng.Assert.*;
 
 
@@ -52,6 +53,10 @@ public class NativeViewSparkExecutionTest {
     spark.sql("CREATE TABLE db.events (id INT, payload STRING) USING parquet");
     spark.sql("INSERT INTO db.events VALUES (1, '" + PAYLOAD + "')");
     spark.sql("ALTER TABLE db.events ADD COLUMNS (added STRING)");
+    // The current physical shape: field b was inserted into the struct after the child view was saved.
+    spark.sql(
+        "CREATE TABLE db.profiles (id INT, info STRUCT<a: INT, b: STRING, c: DOUBLE>, added STRING) USING parquet");
+    spark.sql("INSERT INTO db.profiles VALUES (1, named_struct('a', 1, 'b', 'bee', 'c', 2.5D), 'extra')");
   }
 
   @AfterClass(alwaysRun = true)
@@ -93,5 +98,43 @@ public class NativeViewSparkExecutionTest {
       payload = payload.getTypes().get(payload.getTypes().get(0).getType() == Schema.Type.NULL ? 1 : 0);
     }
     assertEquals(payload.getType(), Schema.Type.STRING, avro.toString());
+  }
+
+  private static final CoralObjectId PROFILES = id("oh", "db", "profiles");
+  private static final CoralObjectId CHILD = id("oh", "db", "child");
+  private static final String OLD_INFO = "struct<a:int,c:double>";
+
+  private List<Row> runNested(String rootSql, String rootStoredColumn) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(PROFILES,
+        table(PROFILES, "id:int", "info:struct<a:int,b:string,c:double>", "added:string"));
+    provider.add(CHILD, localView(CHILD, "SELECT * FROM profiles", struct("id:int", "info:" + OLD_INFO)));
+    NativeCoralView root = localView(ROOT, rootSql, struct(rootStoredColumn.split(";")));
+    String sql;
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      sql = CoralSpark.expandNativeView(request, source -> Optional.of(id("spark_catalog", "db", source.getName())),
+          Optional.empty()).getSql();
+    }
+    return spark.sql(sql).collectAsList();
+  }
+
+  /** The child's stored SELECT * keeps (id, info) and the struct value carries the inserted field b. */
+  @Test
+  public void testAdditiveStructValuePassesThroughOlderChild() {
+    List<Row> rows = runNested("SELECT * FROM child", "id:int;info:" + OLD_INFO);
+
+    assertEquals(rows.size(), 1);
+    assertEquals(rows.get(0).length(), 2);
+    Row info = rows.get(0).getStruct(1);
+    assertEquals(Arrays.asList(info.schema().fieldNames()), Arrays.asList("a", "b", "c"));
+    assertEquals(info.getInt(0), 1);
+    assertEquals(info.getString(1), "bee");
+    assertEquals(info.getDouble(2), 2.5);
+  }
+
+  /** Field reads through the older child bind by name: c is not shifted by the inserted b, and b is readable. */
+  @Test
+  public void testParentFieldReadsThroughOlderChildReturnTheRightValues() {
+    assertEquals(runNested("SELECT info.c AS c FROM child", "c:double").get(0).getDouble(0), 2.5);
+    assertEquals(runNested("SELECT info.b AS b FROM child", "b:string").get(0).getString(0), "bee");
   }
 }

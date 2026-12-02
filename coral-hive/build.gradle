@@ -1,5 +1,7 @@
 apply plugin: 'antlr'
 apply plugin: 'java-library'
+// Native-view fixtures shared with the coral-trino, coral-schema and coral-spark tests
+apply plugin: 'java-test-fixtures'
 
 dependencies {
   antlr deps.'antlr'
@@ -22,7 +24,13 @@ dependencies {
 
   // Mockito for mocking in tests
   testImplementation 'org.mockito:mockito-core:2.28.2'
+
+  testFixturesImplementation deps.'testing'
 }
+
+// Test fixtures are for this repository's tests only; keep them out of the published component.
+components.java.withVariantsFromConfiguration(configurations.testFixturesApiElements) { skip() }
+components.java.withVariantsFromConfiguration(configurations.testFixturesRuntimeElements) { skip() }
 
 sourceSets.main.antlr.srcDirs = ['src/main/antlr/roots']
 
@@ -37,7 +45,7 @@ generateGrammarSource {
 // Without the test grammar dependency, CI fails on `:coral-hive:spotlessJava` reading from
 // `:coral-hive:generateTestGrammarSource` output without a declared dependency.
 tasks.named('spotlessJava').configure {
-  mustRunAfter('generateGrammarSource', 'generateTestGrammarSource')
+  mustRunAfter('generateGrammarSource', 'generateTestGrammarSource', 'generateTestFixturesGrammarSource')
 }
 
 // Native-view planner tests that must observe process-wide Calcite state from a fresh JVM. Each class
