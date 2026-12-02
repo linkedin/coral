@@ -39,3 +39,28 @@ generateGrammarSource {
 tasks.named('spotlessJava').configure {
   mustRunAfter('generateGrammarSource', 'generateTestGrammarSource')
 }
+
+// Native-view planner tests that must observe process-wide Calcite state from a fresh JVM. Each class
+// gets its own JVM; they are excluded from the ordinary test task and run as part of `check`.
+def freshJvmTestPattern = '**/*FreshJvmTest*'
+
+test {
+  exclude freshJvmTestPattern
+}
+
+def nativeViewPlannerTest = tasks.register('nativeViewPlannerTest', Test) {
+  description = 'Runs native-view planner tests that each require a fresh JVM.'
+  group = 'verification'
+  testClassesDirs = sourceSets.test.output.classesDirs
+  classpath = sourceSets.test.runtimeClasspath
+  useTestNG()
+  include freshJvmTestPattern
+  forkEvery = 1
+  enableAssertions = true
+  jvmArgs = test.jvmArgs
+  systemProperties = test.systemProperties
+}
+
+tasks.named('check') {
+  dependsOn nativeViewPlannerTest
+}

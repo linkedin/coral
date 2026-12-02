@@ -1,0 +1,263 @@
+/**
+ * Copyright 2026 LinkedIn Corporation. All rights reserved.
+ * Licensed under the BSD-2 Clause license.
+ * See LICENSE in the project root for license information.
+ */
+package com.linkedin.coral.trino.rel2trino;
+
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Function;
+
+import org.apache.calcite.sql.type.OperandTypes;
+import org.apache.calcite.sql.type.ReturnTypes;
+import org.apache.calcite.sql.type.SqlTypeFamily;
+import org.testng.annotations.Test;
+
+import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.CoralViewUdf;
+import com.linkedin.coral.common.catalog.NativeCoralView;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
+import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
+
+import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
+import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
+import static com.linkedin.coral.trino.rel2trino.NativeViewTestCatalog.*;
+import static org.testng.Assert.*;
+
+
+/**
+ * Trino translation of expanded native OpenHouse views: late mapping of base-table scans to caller-supplied
+ * target identities, and UDF requirements captured from the emitted calls.
+ */
+public class NativeViewTrinoTranslationTest {
+  private static final String UDF_CLASS = "com.linkedin.coral.trino.rel2trino.NativeViewTestUdf";
+  private static final String OTHER_UDF_CLASS = "com.linkedin.coral.trino.rel2trino.OtherNativeViewTestUdf";
+  private static final List<String> UDF_ARTIFACTS = Collections.singletonList("ivy://com.example:native-udf:1.0");
+  private static final List<String> OTHER_ARTIFACTS = Collections.singletonList("ivy://com.example:other-udf:2.0");
+
+  private static final CoralObjectId ROOT = id("oh", "db1", "root");
+  private static final CoralObjectId CHILD = id("oh", "db1", "child");
+  private static final CoralObjectId BASE = id("oh", "db1", "base");
+
+  static {
+    // Statically registered so no artifact is resolved; registered once per JVM.
+    StaticHiveFunctionRegistry.createAddUserDefinedFunction(UDF_CLASS, ReturnTypes.INTEGER,
+        OperandTypes.family(SqlTypeFamily.INTEGER));
+    StaticHiveFunctionRegistry.createAddUserDefinedFunction(OTHER_UDF_CLASS, ReturnTypes.INTEGER,
+        OperandTypes.family(SqlTypeFamily.INTEGER));
+  }
+
+  private static TrinoViewTranslation translate(NativeViewTestCatalog provider, NativeCoralView root,
+      Function<CoralObjectId, Optional<CoralObjectId>> mapper) {
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      return RelToTrinoConverter.convert(request, mapper);
+    }
+  }
+
+  private static Function<CoralObjectId, Optional<CoralObjectId>> mapping(CoralObjectId... sourceTargetPairs) {
+    Map<CoralObjectId, CoralObjectId> targets = new HashMap<>();
+    for (int i = 0; i < sourceTargetPairs.length; i += 2) {
+      targets.put(sourceTargetPairs[i], sourceTargetPairs[i + 1]);
+    }
+    return source -> Optional.ofNullable(targets.get(source));
+  }
+
+  @Test
+  public void testTwoLayerViewWithFilterJoinAndAliasesNamesOnlyMappedBaseTables() {
+    CoralObjectId orders = id("oh", "db1", "orders");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int", "y:string"));
+    provider.put(orders, table(orders, "user_id:int", "amount:double"));
+    provider.add(CHILD,
+        localView(CHILD, "SELECT x AS id, y AS name FROM base WHERE x > 10", struct("id:int", "name:string")));
+    NativeCoralView root = localView(ROOT,
+        "SELECT c.id AS user_id, c.name AS user_name, o.amount AS amount FROM child c JOIN orders o ON c.id = o.user_id",
+        struct("user_id:int", "user_name:string", "amount:double"));
+
+    TrinoViewTranslation translation = translate(provider, root,
+        mapping(BASE, id("trino_cat", "tschema", "base_v2"), orders, id("trino_cat", "tschema", "orders")));
+
+    assertEquals(translation.getSql(),
+        "SELECT \"t0\".\"id\" AS \"user_id\", \"t0\".\"name\" AS \"user_name\", \"orders\".\"amount\" AS \"amount\"\n"
+            + "FROM (SELECT \"base\".\"x\" AS \"id\", \"base\".\"y\" AS \"name\"\n"
+            + "FROM \"trino_cat\".\"tschema\".\"base_v2\" AS \"base\"\n" + "WHERE \"base\".\"x\" > 10) AS \"t0\"\n"
+            + "INNER JOIN \"trino_cat\".\"tschema\".\"orders\" AS \"orders\" ON \"t0\".\"id\" = \"orders\".\"user_id\"");
+    assertTrue(translation.getUdfs().isEmpty());
+    // Type derivation and rewrites use the request captures, not new provider reads.
+    assertEquals(provider.reads(CHILD), 1);
+    assertEquals(provider.reads(BASE), 1);
+    assertEquals(provider.reads(orders), 1);
+  }
+
+  /**
+   * The target name of t1 equals another source object (t2, whose x is a string). Type derivation must
+   * still see t1's integer x, so concat casts it, and references keep binding to the original alias.
+   */
+  @Test
+  public void testTypeDependentRewriteUsesSourceTypeWhenTargetNameCollides() {
+    CoralObjectId t1 = id("oh", "db1", "t1");
+    CoralObjectId t2 = id("oh", "db1", "t2");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(t1, table(t1, "x:int"));
+    provider.put(t2, table(t2, "x:string"));
+    NativeCoralView root = localView(ROOT, "SELECT concat(x, 'k') AS k FROM t1", struct("k:string"));
+
+    TrinoViewTranslation translation = translate(provider, root, mapping(t1, t2, t2, id("tc", "ts", "t2_other")));
+
+    assertEquals(translation.getSql(), "SELECT \"concat\"(CAST(\"t1\".\"x\" AS VARCHAR(65535)), 'k') AS \"k\"\n"
+        + "FROM \"oh\".\"db1\".\"t2\" AS \"t1\"");
+  }
+
+  @Test
+  public void testRepeatedScansAreEachMappedWithDistinctAliases() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int", "y:string"));
+    NativeCoralView root = localView(ROOT, "SELECT l.x AS lx, r.y AS ry FROM base l JOIN base r ON l.x = r.x",
+        struct("lx:int", "ry:string"));
+
+    TrinoViewTranslation translation = translate(provider, root, mapping(BASE, id("tc", "ts", "base_v2")));
+
+    assertEquals(translation.getSql(),
+        "SELECT \"base\".\"x\" AS \"lx\", \"base0\".\"y\" AS \"ry\"\n" + "FROM \"tc\".\"ts\".\"base_v2\" AS \"base\"\n"
+            + "INNER JOIN \"tc\".\"ts\".\"base_v2\" AS \"base0\" ON \"base\".\"x\" = \"base0\".\"x\"");
+  }
+
+  @Test
+  public void testColumnsAndAliasesNamedLikeTheScanAreNotRewritten() {
+    CoralObjectId tt = id("oh", "db1", "tt");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(tt, table(tt, "tt:int", "y:int"));
+    NativeCoralView root = localView(ROOT, "SELECT y, tt FROM tt WHERE tt > 1", struct("y:int", "tt:int"));
+
+    TrinoViewTranslation translation = translate(provider, root, mapping(tt, id("tc", "ts", "renamed")));
+
+    assertEquals(translation.getSql(), "SELECT \"tt\".\"y\" AS \"y\", \"tt\".\"tt\" AS \"tt\"\n"
+        + "FROM \"tc\".\"ts\".\"renamed\" AS \"tt\"\n" + "WHERE \"tt\".\"tt\" > 1");
+  }
+
+  @Test
+  public void testUnmappedBaseTableFailsInsteadOfFallingBack() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> translate(provider, root, source -> Optional.<CoralObjectId> empty()));
+    assertFailure(e, TRANSLATION, TRANSLATE, ROOT, BASE);
+    assertNull(e.getCause());
+  }
+
+  @Test
+  public void testTargetWithoutExactlyOneTrinoSchemaIsRejected() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> translate(provider, root, mapping(BASE, id("tc", "s1", "s2", "base"))));
+    assertFailure(e, TRANSLATION, TRANSLATE, ROOT, BASE);
+  }
+
+  @Test
+  public void testDistinctSourcesMappedToOneTargetAreRejected() {
+    CoralObjectId other = id("oh", "db1", "other");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    provider.put(other, table(other, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT a.x FROM base a JOIN other b ON a.x = b.x", struct("x:int"));
+    CoralObjectId target = id("tc", "ts", "same");
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> translate(provider, root, mapping(BASE, target, other, target)));
+    assertEquals(e.getCategory(), TRANSLATION);
+    assertEquals(e.getStage(), TRANSLATE);
+    assertEquals(e.getIdentityPath().get(0), ROOT);
+  }
+
+  @Test
+  public void testMapperFailureKeepsExactCause() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+    IllegalStateException mapperFailure = new IllegalStateException("target configuration unavailable");
+
+    NativeViewResolutionException e = expectNativeFailure(() -> translate(provider, root, source -> {
+      throw mapperFailure;
+    }));
+    assertEquals(e.getCategory(), TRANSLATION);
+    assertEquals(e.getStage(), TRANSLATE);
+    assertSame(e.getCause(), mapperFailure);
+  }
+
+  /** One requirement per emitted UDF across nested references; built-ins and unused declarations add none. */
+  @Test
+  public void testUdfRequirementsAreDeduplicatedAcrossNestedReferences() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    provider.add(CHILD,
+        localView(CHILD, "SELECT my_fn(x) AS v, abs(x) AS x FROM base", struct("v:int", "x:int"),
+            CoralViewUdf.of("my_fn", UDF_CLASS, UDF_ARTIFACTS),
+            CoralViewUdf.of("unused_fn", "com.example.UnusedUdf", OTHER_ARTIFACTS)));
+    NativeCoralView root =
+        localView(ROOT, "SELECT a.v, b.x FROM child a JOIN child b ON a.x = b.x", struct("v:int", "x:int"));
+
+    TrinoViewTranslation translation = translate(provider, root, mapping(BASE, id("tc", "ts", "base")));
+
+    assertTrue(translation.getSql().contains("\"native_view_test_udf\"("), translation.getSql());
+    assertEquals(translation.getUdfs().size(), 1);
+    assertEquals(translation.getUdfs().get(0).getFunctionName(), "native_view_test_udf");
+    assertEquals(translation.getUdfs().get(0).getImplementationClass(), UDF_CLASS);
+    assertEquals(translation.getUdfs().get(0).getArtifactCoordinates(), UDF_ARTIFACTS);
+  }
+
+  /** The same authored name binds to each defining view's own declaration. */
+  @Test
+  public void testUdfDeclarationsBindPerDefiningView() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    provider.add(CHILD, localView(CHILD, "SELECT fn(x) AS v FROM base", struct("v:int"),
+        CoralViewUdf.of("fn", UDF_CLASS, UDF_ARTIFACTS)));
+    NativeCoralView root = localView(ROOT, "SELECT fn(v) AS w FROM child", struct("w:int"),
+        CoralViewUdf.of("fn", OTHER_UDF_CLASS, OTHER_ARTIFACTS));
+
+    TrinoViewTranslation translation = translate(provider, root, mapping(BASE, id("tc", "ts", "base")));
+
+    Map<String, List<String>> artifactsByFunction = new HashMap<>();
+    Map<String, String> classByFunction = new HashMap<>();
+    for (int i = 0; i < translation.getUdfs().size(); i++) {
+      artifactsByFunction.put(translation.getUdfs().get(i).getFunctionName(),
+          translation.getUdfs().get(i).getArtifactCoordinates());
+      classByFunction.put(translation.getUdfs().get(i).getFunctionName(),
+          translation.getUdfs().get(i).getImplementationClass());
+    }
+    assertEquals(translation.getUdfs().size(), 2);
+    assertEquals(classByFunction.get("native_view_test_udf"), UDF_CLASS);
+    assertEquals(artifactsByFunction.get("native_view_test_udf"), UDF_ARTIFACTS);
+    assertEquals(classByFunction.get("other_native_view_test_udf"), OTHER_UDF_CLASS);
+    assertEquals(artifactsByFunction.get("other_native_view_test_udf"), OTHER_ARTIFACTS);
+    assertTrue(translation.getSql().contains("\"native_view_test_udf\"("), translation.getSql());
+    assertTrue(translation.getSql().contains("\"other_native_view_test_udf\"("), translation.getSql());
+  }
+
+  /** Two declarations that emit the same Trino function with different artifacts cannot both be satisfied. */
+  @Test
+  public void testIncompatibleRequirementsForOneEmittedFunctionFail() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    provider.add(CHILD, localView(CHILD, "SELECT fn(x) AS v FROM base", struct("v:int"),
+        CoralViewUdf.of("fn", UDF_CLASS, UDF_ARTIFACTS)));
+    NativeCoralView root = localView(ROOT, "SELECT g(v) AS w FROM child", struct("w:int"),
+        CoralViewUdf.of("g", UDF_CLASS, OTHER_ARTIFACTS));
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> translate(provider, root, mapping(BASE, id("tc", "ts", "base"))));
+    assertEquals(e.getCategory(), TRANSLATION);
+    assertEquals(e.getStage(), TRANSLATE);
+    assertEquals(e.getIdentityPath().get(0), ROOT);
+  }
+}

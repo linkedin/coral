@@ -1,0 +1,277 @@
+/**
+ * Copyright 2026 LinkedIn Corporation. All rights reserved.
+ * Licensed under the BSD-2 Clause license.
+ * See LICENSE in the project root for license information.
+ */
+package com.linkedin.coral.hive.hive2rel;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.type.RelDataTypeField;
+import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.types.Types;
+import org.testng.annotations.DataProvider;
+import org.testng.annotations.Test;
+
+import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.IcebergTable;
+import com.linkedin.coral.common.catalog.NativeCoralView;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.hive.hive2rel.parsetree.parser.ParseException;
+
+import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
+import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
+import static com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog.*;
+import static org.mockito.Mockito.*;
+import static org.testng.Assert.*;
+
+
+/**
+ * Expansion tests for native OpenHouse views: per-definition name context, qualified references,
+ * request-scoped capture, cycles, and the legacy parse surface. Stored schemas in this class match
+ * each definition's query output so these cases do not depend on row-contract reconciliation.
+ */
+public class NativeViewExpansionTest {
+  private static final List<String> DB1 = Collections.singletonList("db1");
+  private static final List<String> DB2 = Collections.singletonList("db2");
+
+  @Test
+  public void testEachDefinitionResolvesNamesWithItsOwnDefaults() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    CoralObjectId base = id("oh", "db2", "base");
+    CoralObjectId decoyBase = id("oh", "db1", "base");
+    CoralObjectId child = id("oh", "db1", "child");
+    CoralObjectId root = id("oh", "db1", "root");
+    provider.put(base, table(base, "x:int"));
+    provider.put(decoyBase, table(decoyBase, "x:string"));
+    // The child lives in db1 but was authored with db2 as its default namespace.
+    provider.add(child, view(child, "SELECT x FROM base", "oh", DB2, struct("x:int")));
+    NativeCoralView rootView = provider.add(root, localView(root, "SELECT x FROM child", struct("x:int")));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
+      RelNode rel = request.expand();
+
+      assertEquals(scanIds(request, rel), Collections.singletonList(base));
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
+      assertEquals(request.getRootId(), root);
+    }
+    assertEquals(provider.reads(root), 0, "the captured root must be seeded, not reread");
+    assertEquals(provider.reads(child), 1);
+    assertEquals(provider.reads(base), 1);
+    assertEquals(provider.reads(decoyBase), 0);
+    assertEquals(provider.unqualifiedCalls(), 0);
+  }
+
+  @DataProvider(name = "qualifiedReferences")
+  public Object[][] qualifiedReferences() {
+    return new Object[][] {
+        // Unqualified: the definition's recorded catalog and namespace.
+        { "SELECT x FROM t", id("oh", "db1", "t") },
+        // Namespace-qualified: the definition's recorded catalog.
+        { "SELECT x FROM db2.t", id("oh", "db2", "t") },
+        // Catalog-qualified: a recognized explicit catalog.
+        { "SELECT x FROM other.db3.t", id("other", "db3", "t") },
+        // Catalog-qualified with a multi-level namespace.
+        { "SELECT x FROM oh.ns1.ns2.deep", id("oh", "ns1", "ns2", "deep") } };
+  }
+
+  @Test(dataProvider = "qualifiedReferences")
+  public void testQualifiedRelationReferences(String sql, CoralObjectId expected) throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    for (CoralObjectId id : Arrays.asList(id("oh", "db1", "t"), id("oh", "db2", "t"), id("other", "db3", "t"),
+        id("oh", "ns1", "ns2", "deep"))) {
+      provider.put(id, table(id, "x:int"));
+    }
+    CoralObjectId root = id("oh", "db1", "root");
+    NativeCoralView rootView = localView(root, sql, struct("x:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(expected));
+    }
+  }
+
+  @Test
+  public void testEmptyDefaultNamespaceAllowsQualifiedReferencesOnly() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    CoralObjectId base = id("oh", "db2", "base");
+    provider.put(base, table(base, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+    List<String> noNamespace = Collections.emptyList();
+
+    NativeCoralView qualified = view(root, "SELECT x FROM oh.db2.base", "oh", noNamespace, struct("x:int"));
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, qualified)) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(base));
+    }
+
+    // No usable default namespace: the unqualified name must not fall back to a legacy Hive default.
+    NativeCoralView unqualified = view(root, "SELECT x FROM base", "oh", noNamespace, struct("x:int"));
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, unqualified)) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, NOT_FOUND, LOOKUP, root, id("oh", "base"));
+      assertNull(e.getCause());
+    }
+    assertEquals(provider.unqualifiedCalls(), 0);
+  }
+
+  /** Iceberg tables remain physical tables under a native view. */
+  @Test
+  public void testIcebergBaseTableIsAPhysicalScan() throws Exception {
+    org.apache.iceberg.Table iceberg = mock(org.apache.iceberg.Table.class);
+    when(iceberg.schema()).thenReturn(new Schema(Types.NestedField.optional(1, "x", Types.LongType.get())));
+    when(iceberg.properties()).thenReturn(Collections.<String, String> emptyMap());
+    when(iceberg.name()).thenReturn("db1.ice");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    CoralObjectId ice = id("oh", "db1", "ice");
+    provider.put(ice, new IcebergTable(iceberg));
+    CoralObjectId root = id("oh", "db1", "root");
+    NativeCoralView rootView = localView(root, "SELECT x FROM ice", struct("x:bigint"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Collections.singletonList(ice));
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.BIGINT);
+    }
+  }
+
+  @Test
+  public void testCteShadowsSameNamedCatalogObject() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    CoralObjectId shadowed = id("oh", "db1", "base");
+    CoralObjectId source = id("oh", "db1", "src");
+    provider.put(shadowed, table(shadowed, "x:int"));
+    provider.put(source, table(source, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+    NativeCoralView rootView = localView(root, "WITH base AS (SELECT x FROM src) SELECT x FROM base", struct("x:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(source));
+    }
+    assertEquals(provider.reads(shadowed), 0);
+  }
+
+  @Test
+  public void testRepeatedAndDiamondReferencesCaptureEachIdentityOnce() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    CoralObjectId base = id("oh", "db1", "base");
+    CoralObjectId left = id("oh", "db1", "left_v");
+    CoralObjectId right = id("oh", "db1", "right_v");
+    CoralObjectId root = id("oh", "db1", "root");
+    provider.put(base, table(base, "x:int", "y:string"));
+    provider.add(left, localView(left, "SELECT x, y FROM base", struct("x:int", "y:string")));
+    provider.add(right, localView(right, "SELECT x, y FROM base WHERE x > 1", struct("x:int", "y:string")));
+    NativeCoralView rootView = provider.add(root,
+        localView(root, "SELECT l.x, r.y FROM left_v l JOIN right_v r ON l.x = r.x JOIN left_v l2 ON l.x = l2.x",
+            struct("x:int", "y:string")));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
+      RelNode rel = request.expand();
+
+      assertEquals(scanIds(request, rel), Arrays.asList(base, base, base), "only base-table scans may remain");
+      List<RelDataTypeField> fields = rel.getRowType().getFieldList();
+      assertEquals(fields.size(), 2);
+      assertEquals(fields.get(0).getName(), "x");
+      assertEquals(fields.get(1).getName(), "y");
+    }
+    assertEquals(provider.reads(root), 0);
+    assertEquals(provider.reads(left), 1);
+    assertEquals(provider.reads(right), 1);
+    assertEquals(provider.reads(base), 1);
+  }
+
+  @Test
+  public void testExpandIsCachedAndCatalogServesCaptures() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    CoralObjectId base = id("oh", "db1", "base");
+    provider.put(base, table(base, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+    NativeCoralView rootView = localView(root, "SELECT x FROM base", struct("x:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
+      RelNode first = request.expand();
+      assertSame(request.expand(), first);
+      assertNotNull(request.getCatalog().getTable(base));
+      assertSame(request.getCatalog().getTable(root), rootView);
+    }
+    assertEquals(provider.reads(base), 1);
+    assertEquals(provider.reads(root), 0);
+  }
+
+  @Test
+  public void testOpenRequestKeepsCapturesAndNextRequestSeesChanges() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    CoralObjectId oldBase = id("oh", "db1", "old_base");
+    CoralObjectId newBase = id("oh", "db1", "new_base");
+    CoralObjectId child = id("oh", "db1", "child");
+    CoralObjectId root = id("oh", "db1", "root");
+    provider.put(oldBase, table(oldBase, "x:int"));
+    provider.put(newBase, table(newBase, "x:int"));
+    NativeCoralView childV1 = provider.add(child, localView(child, "SELECT x FROM old_base", struct("x:int")));
+    NativeCoralView rootView = localView(root, "SELECT x FROM child", struct("x:int"));
+
+    try (NativeViewResolution first = NativeViewResolution.open(provider, root, rootView)) {
+      assertEquals(scanIds(first, first.expand()), Collections.singletonList(oldBase));
+      provider.add(child, localView(child, "SELECT x FROM new_base", struct("x:int")));
+
+      assertSame(first.getCatalog().getTable(child), childV1);
+      assertEquals(scanIds(first, first.expand()), Collections.singletonList(oldBase));
+
+      try (NativeViewResolution second = NativeViewResolution.open(provider, root, rootView)) {
+        assertEquals(scanIds(second, second.expand()), Collections.singletonList(newBase));
+      }
+    }
+    assertEquals(provider.reads(child), 2, "one capture per request");
+  }
+
+  @Test
+  public void testDirectCycleFailsWithOrderedPath() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    CoralObjectId a = id("oh", "db1", "a");
+    NativeCoralView aView = provider.add(a, localView(a, "SELECT x FROM a", struct("x:int")));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, a, aView)) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, CYCLE, EXPAND, a, a);
+      assertNull(e.getCause());
+    }
+  }
+
+  @Test
+  public void testIndirectCycleFailsWithOrderedPath() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    CoralObjectId a = id("oh", "db1", "a");
+    CoralObjectId b = id("oh", "db1", "b");
+    NativeCoralView aView = provider.add(a, localView(a, "SELECT x FROM b", struct("x:int")));
+    provider.add(b, localView(b, "SELECT x FROM a", struct("x:int")));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, a, aView)) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, CYCLE, EXPAND, a, b, a);
+      assertNull(e.getCause());
+    }
+  }
+
+  @DataProvider(name = "legacyMultipartRelations")
+  public Object[][] legacyMultipartRelations() {
+    return new Object[][] { { "SELECT * FROM hive.db.t" }, { "SELECT hive.db.t.* FROM db.t" } };
+  }
+
+  /** Multipart relation names are a native-only extension; the legacy Hive/DALI parse surface is unchanged. */
+  @Test(dataProvider = "legacyMultipartRelations")
+  public void testLegacyParserStillRejectsThreePartRelations(String sql) {
+    Map<String, Map<String, List<String>>> metastore =
+        Collections.singletonMap("db", Collections.singletonMap("t", Collections.singletonList("a|int")));
+    HiveToRelConverter legacy = new HiveToRelConverter(metastore);
+
+    Throwable failure = expectThrowable(() -> legacy.convertSql(sql));
+    boolean parseFailure = false;
+    for (Throwable t = failure; t != null; t = t.getCause()) {
+      parseFailure |= t instanceof ParseException;
+    }
+    assertTrue(parseFailure, "expected a parse failure but got " + failure);
+  }
+}
