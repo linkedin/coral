@@ -8,6 +8,7 @@ package com.linkedin.coral.hive.hive2rel;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import org.apache.calcite.rel.metadata.DefaultRelMetadataProvider;
 import org.apache.calcite.rel.metadata.JaninoRelMetadataProvider;
@@ -17,15 +18,21 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.CoralTable;
+import com.linkedin.coral.common.catalog.CoralViewDefinition;
 import com.linkedin.coral.common.catalog.CoralViewUdf;
+import com.linkedin.coral.common.catalog.IcebergTable;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.common.catalog.TableType;
+import com.linkedin.coral.common.types.CoralDataType;
 import com.linkedin.coral.common.types.CoralTypeKind;
 import com.linkedin.coral.common.types.PrimitiveType;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
 import static com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog.*;
+import static org.mockito.Mockito.*;
 import static org.testng.Assert.*;
 
 
@@ -141,6 +148,47 @@ public class NativeViewFailureTest {
     }
   }
 
+  @DataProvider(name = "failingAccessors")
+  public Object[][] failingAccessors() {
+    return new Object[][] { { "schema" }, { "properties" }, { "tableType" }, { "nativeViewDefinition" } };
+  }
+
+  /**
+   * A provider object may load its metadata lazily. A failure raised by an accessor while the object is captured is a
+   * provider failure of that object, with the exact cause, not an untyped error.
+   */
+  @Test(dataProvider = "failingAccessors")
+  public void testLazyAccessorFailureIsAProviderFailure(String accessor) throws Exception {
+    NativeViewTestCatalog provider = chain();
+    NativeCoralView root = rootOf(provider);
+    IllegalStateException lazyFailure = new IllegalStateException("lazy metadata load failed");
+    provider.put(BASE, new FailingAccessorTable(accessor, lazyFailure));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, PROVIDER_FAILURE, LOOKUP, ROOT, CHILD, BASE);
+      assertSame(e.getCause(), lazyFailure);
+    }
+  }
+
+  @Test
+  public void testIcebergLazySchemaFailureIsAProviderFailure() throws Exception {
+    NativeViewTestCatalog provider = chain();
+    NativeCoralView root = rootOf(provider);
+    RuntimeException metadataReadFailure = new RuntimeException("cannot read Iceberg metadata file");
+    org.apache.iceberg.Table iceberg = mock(org.apache.iceberg.Table.class);
+    when(iceberg.schema()).thenThrow(metadataReadFailure);
+    when(iceberg.properties()).thenReturn(Collections.<String, String> emptyMap());
+    when(iceberg.name()).thenReturn("db1.base");
+    provider.put(BASE, new IcebergTable(iceberg));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, PROVIDER_FAILURE, LOOKUP, ROOT, CHILD, BASE);
+      assertSame(e.getCause(), metadataReadFailure);
+    }
+  }
+
   @Test
   public void testInvalidCapturedMetadataIsTyped() throws Exception {
     NativeViewTestCatalog provider = chain();
@@ -189,6 +237,66 @@ public class NativeViewFailureTest {
       NativeViewResolutionException e = expectNativeFailure(request::expand);
       assertNotEquals(e.getCategory(), NOT_FOUND);
       assertEquals(e.getIdentityPath(), Collections.singletonList(ROOT));
+    }
+  }
+
+  /**
+   * Unresolved names that are not relations are typed failures of the view and never reported as a missing table,
+   * whatever kind of identifier Calcite fails on.
+   */
+  @DataProvider(name = "unresolvedNonRelations")
+  public Object[][] unresolvedNonRelations() {
+    return new Object[][] { { "SELECT base.no_such_column AS x FROM base" },
+
+        { "SELECT no_such_alias.x AS x FROM base" },
+
+        { "SELECT x FROM base WHERE no_such_column > 0" } };
+  }
+
+  @Test(dataProvider = "unresolvedNonRelations")
+  public void testUnresolvedNonRelationIsNotAMissingTable(String sql) throws Exception {
+    NativeViewTestCatalog provider = chain();
+    NativeCoralView root = localView(ROOT, sql, struct("x:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertNotEquals(e.getCategory(), NOT_FOUND, sql);
+      assertEquals(e.getIdentityPath(), Collections.singletonList(ROOT), sql);
+    }
+  }
+
+  /** A provider discovery failure while binding a relation is a provider failure, never a missing relation. */
+  @Test
+  public void testDiscoveryFailureFailsClosed() throws Exception {
+    NativeViewTestCatalog provider = chain();
+    NativeCoralView root = rootOf(provider);
+    IllegalStateException discoveryFailure = new IllegalStateException("namespace listing unavailable");
+    provider.failDiscoveryWith(discoveryFailure);
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertEquals(e.getCategory(), PROVIDER_FAILURE);
+      assertEquals(e.getStage(), LOOKUP);
+      assertEquals(e.getIdentityPath().get(0), ROOT);
+      assertSame(e.getCause(), discoveryFailure);
+    }
+  }
+
+  /** A missing relation inside a CTE body or a subquery is still classified as the missing qualified identity. */
+  @DataProvider(name = "nestedMissingRelations")
+  public Object[][] nestedMissingRelations() {
+    return new Object[][] { { "WITH c AS (SELECT x FROM missing) SELECT x FROM c" },
+
+        { "SELECT x FROM base WHERE x IN (SELECT x FROM missing)" } };
+  }
+
+  @Test(dataProvider = "nestedMissingRelations")
+  public void testMissingRelationInNestedScopeIsNotFound(String sql) throws Exception {
+    NativeViewTestCatalog provider = chain();
+    NativeCoralView root = localView(ROOT, sql, struct("x:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      assertFailure(expectNativeFailure(request::expand), NOT_FOUND, LOOKUP, ROOT, id("oh", "db1", "missing"));
     }
   }
 
@@ -267,5 +375,51 @@ public class NativeViewFailureTest {
   }
 
   private static final class FatalTestError extends Error {
+  }
+
+  /** A provider object whose named accessor fails, as a lazily loading catalog handle can. */
+  private static final class FailingAccessorTable implements CoralTable {
+    private final String failing;
+    private final RuntimeException failure;
+
+    private FailingAccessorTable(String failing, RuntimeException failure) {
+      this.failing = failing;
+      this.failure = failure;
+    }
+
+    private void maybeFail(String accessor) {
+      if (failing.equals(accessor)) {
+        throw failure;
+      }
+    }
+
+    @Override
+    public String name() {
+      return "db1.base";
+    }
+
+    @Override
+    public Map<String, String> properties() {
+      maybeFail("properties");
+      return Collections.emptyMap();
+    }
+
+    @Override
+    public TableType tableType() {
+      maybeFail("tableType");
+      return TableType.TABLE;
+    }
+
+    @Override
+    public CoralDataType getSchema() {
+      maybeFail("schema");
+      return struct("x:int");
+    }
+
+    @Override
+    public Optional<CoralViewDefinition> getNativeViewDefinition() {
+      maybeFail("nativeViewDefinition");
+      return Optional.empty();
+    }
   }
 }

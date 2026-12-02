@@ -200,6 +200,40 @@ public class NativeViewAvroSchemaTest {
     assertNotNull(e.getCause());
   }
 
+  /** Both join inputs have a column named id; the stored names define the record, with each field's own type. */
+  @Test
+  public void testJoinWithSameNamedKeys() {
+    CoralObjectId right = id("oh", "db1", "right_t");
+    NativeViewTestCatalog provider = provider("id:int", "v:string");
+    provider.put(right, table(right, "id:int", "w:double"));
+    NativeCoralView root =
+        localView(ROOT, "SELECT l.id, l.v, r.id AS rid, r.w FROM base l JOIN right_t r ON l.id = r.id",
+            struct("id:int", "v:string", "rid:int", "w:double"));
+
+    Schema schema = infer(provider, root);
+
+    assertEquals(fieldNames(schema), Arrays.asList("id", "v", "rid", "w"));
+    assertEquals(fieldType(schema, "id").getType(), Schema.Type.INT);
+    assertEquals(fieldType(schema, "rid").getType(), Schema.Type.INT);
+    assertEquals(fieldType(schema, "w").getType(), Schema.Type.DOUBLE);
+  }
+
+  /** A required column from the right side of a LEFT JOIN is nullable in the result. */
+  @Test
+  public void testLeftJoinMakesRightRequiredColumnNullable() {
+    CoralObjectId right = id("oh", "db1", "right_t");
+    NativeViewTestCatalog provider = provider("id:int not null");
+    provider.put(right, table(right, "id:int not null", "w:double not null"));
+    NativeCoralView root = localView(ROOT, "SELECT l.id, r.w FROM base l LEFT JOIN right_t r ON l.id = r.id",
+        struct("id:int", "w:double"));
+
+    Schema schema = infer(provider, root);
+
+    assertFalse(isNullable(schema.getField("id").schema()), schema.toString());
+    assertTrue(isNullable(schema.getField("w").schema()), schema.toString());
+    assertEquals(fieldType(schema, "w").getType(), Schema.Type.DOUBLE);
+  }
+
   @Test
   public void testInferenceUsesCapturesOnly() {
     NativeViewTestCatalog provider = provider("x:int");

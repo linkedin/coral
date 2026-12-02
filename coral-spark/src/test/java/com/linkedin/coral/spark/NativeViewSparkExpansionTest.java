@@ -371,6 +371,33 @@ public class NativeViewSparkExpansionTest {
     assertEquals(e.getIdentityPath().get(0), ROOT);
   }
 
+  /** Spark function names are case-insensitive, so Duck and duck bound to different classes conflict. */
+  @Test
+  public void testCaseInsensitiveConflictingRequirementsFail() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    provider.add(CHILD, localView(CHILD, "SELECT duck(x) AS v FROM base", struct("v:int"),
+        CoralViewUdf.of("duck", CUSTOM_CLASS, CUSTOM_ARTIFACTS)));
+    NativeCoralView root = localView(ROOT, "SELECT Duck(v) AS w FROM child", struct("w:int"),
+        CoralViewUdf.of("Duck", OTHER_CUSTOM_CLASS, CUSTOM_ARTIFACTS));
+
+    NativeViewResolutionException e = expectNativeFailure(() -> expand(provider, root, baseToSparkCatalog()));
+    assertEquals(e.getCategory(), EMISSION);
+    assertEquals(e.getStage(), EMIT_SPARK);
+    assertEquals(e.getIdentityPath().get(0), ROOT);
+  }
+
+  @Test
+  public void testTargetWithEmptyNamespaceComponentFailsEmission() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> expand(provider, root, mapping(BASE, id("spark_catalog", "", "base"))));
+    assertFailure(e, EMISSION, EMIT_SPARK, ROOT, BASE);
+  }
+
   /** Without a Spark session, a matched transport UDF needs an explicit runtime line with an artifact mapping. */
   @Test
   public void testTransportUdfWithoutUsableScalaRuntimeIsUnsupported() {

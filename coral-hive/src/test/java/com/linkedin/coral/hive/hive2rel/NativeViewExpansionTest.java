@@ -5,6 +5,7 @@
  */
 package com.linkedin.coral.hive.hive2rel;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -31,6 +32,8 @@ import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.catalog.TableType;
 import com.linkedin.coral.common.types.CoralDataType;
+import com.linkedin.coral.common.types.StructField;
+import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.hive.hive2rel.parsetree.parser.ParseException;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
@@ -101,6 +104,74 @@ public class NativeViewExpansionTest {
 
     try (NativeViewResolution request = NativeViewResolution.open(provider, root, rootView)) {
       assertEquals(scanIds(request, request.expand()), Collections.singletonList(expected));
+    }
+  }
+
+  /**
+   * Each reference is resolved with exactly its own qualification, never by also prefixing the definition's
+   * defaults. Every case has a decoy, with a different column type, at a spelling that default-prefixing would hit.
+   */
+  @DataProvider(name = "contextualQualification")
+  public Object[][] contextualQualification() {
+    return new Object[][] {
+        // Catalog-qualified: decoys under the default namespace and under the default catalog.
+        { "SELECT x FROM other.db.t", id("other", "db",
+            "t"), new CoralObjectId[] { id("oh", "db1", "other", "db", "t"), id("oh", "other", "db", "t") } },
+
+        // Namespace-qualified: decoy under the default namespace.
+        { "SELECT x FROM db2.t", id("oh", "db2", "t"), new CoralObjectId[] { id("oh", "db1", "db2", "t") } } };
+  }
+
+  @Test(dataProvider = "contextualQualification")
+  public void testReferencesUseExactlyTheirOwnQualification(String sql, CoralObjectId expected, CoralObjectId[] decoys)
+      throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(expected, table(expected, "x:int"));
+    for (CoralObjectId decoy : decoys) {
+      provider.put(decoy, table(decoy, "x:string"));
+    }
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Collections.singletonList(expected));
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
+    }
+  }
+
+  /** An unqualified name absent from the default namespace is missing, even if the catalog root has that name. */
+  @Test
+  public void testUnqualifiedNameDoesNotFallBackToTheCatalogRoot() throws Exception {
+    CoralObjectId atCatalogRoot = id("oh", "t");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(atCatalogRoot, table(atCatalogRoot, "x:int"));
+    CoralObjectId other = id("oh", "db1", "other");
+    provider.put(other, table(other, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, "SELECT x FROM t", struct("x:int")))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, NOT_FOUND, LOOKUP, root, id("oh", "db1", "t"));
+    }
+  }
+
+  /** CTE and table-alias scopes still bind before catalog lookup, even when the catalog root has the same name. */
+  @Test
+  public void testCteAndAliasScopesBindBeforeCatalogNames() throws Exception {
+    CoralObjectId atCatalogRoot = id("oh", "t");
+    CoralObjectId source = id("oh", "db1", "src");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(atCatalogRoot, table(atCatalogRoot, "x:string"));
+    provider.put(source, table(source, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    for (String sql : Arrays.asList("WITH t AS (SELECT x FROM src) SELECT t.x FROM t",
+        "SELECT t.x FROM src t WHERE t.x > 0")) {
+      try (NativeViewResolution request =
+          NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+        RelNode rel = request.expand();
+        assertEquals(scanIds(request, rel), Collections.singletonList(source), sql);
+        assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+      }
     }
   }
 
@@ -363,6 +434,43 @@ public class NativeViewExpansionTest {
       assertEquals(fresh.properties(), Collections.singletonMap("version", "2"));
     }
     assertEquals(provider.reads(base), 2, "one capture per request");
+  }
+
+  /**
+   * The provider's schema objects are built over mutable field lists, at the top level and in a nested struct, for a
+   * base table and for a child view's stored schema. Mutating those lists after capture must not change what the
+   * open request sees, while a fresh request sees the new shape.
+   */
+  @Test
+  public void testCaptureDeepCopiesMutableSchemaFieldLists() throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    CoralObjectId child = id("oh", "db1", "child");
+    CoralObjectId root = id("oh", "db1", "root");
+    List<StructField> nestedFields = new ArrayList<>(Collections.singletonList(StructField.of("a", type("int"))));
+    List<StructField> baseFields = new ArrayList<>(
+        Arrays.asList(StructField.of("x", type("int")), StructField.of("info", StructType.of(nestedFields, true))));
+    List<StructField> childStoredFields = new ArrayList<>(struct("x:int", "info:struct<a:int>").getFields());
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(base, new MetadataTable(base, StructType.of(baseFields, true)));
+    provider.add(child, localView(child, "SELECT * FROM base", StructType.of(childStoredFields, true)));
+    NativeCoralView rootView = localView(root, "SELECT * FROM child", struct("x:int", "info:struct<a:int>"));
+
+    try (NativeViewResolution first = NativeViewResolution.open(provider, root, rootView)) {
+      first.expand();
+      nestedFields.add(StructField.of("b", type("string")));
+      baseFields.add(StructField.of("added", type("string")));
+      childStoredFields.add(StructField.of("extra", type("int")));
+
+      assertEquals(first.getCatalog().getTable(base).getSchema(), struct("x:int", "info:struct<a:int>"));
+      assertEquals(first.getCatalog().getTable(child).getSchema(), struct("x:int", "info:struct<a:int>"));
+    }
+
+    try (NativeViewResolution second = NativeViewResolution.open(provider, root, rootView)) {
+      RelNode rel = second.expand();
+      assertEquals(second.getCatalog().getTable(base).getSchema(),
+          struct("x:int", "info:struct<a:int,b:string>", "added:string"));
+      assertEquals(rel.getRowType().getFieldList().get(1).getType().getFieldNames(), Arrays.asList("a", "b"));
+    }
   }
 
   @Test

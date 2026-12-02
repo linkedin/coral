@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import org.apache.avro.Schema;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
 import org.testng.annotations.Test;
@@ -106,6 +107,39 @@ public class NativeViewThreeStageTest {
       assertEquals(provider.reads(CHILD), 1);
       assertEquals(provider.reads(BASE), 1);
       assertEquals(provider.reads(ORDERS), 1);
+    }
+  }
+
+  /**
+   * A view ordered by a hidden sort column with a limit and a stored alias: both emitters keep the order and limit
+   * and expose only the stored column, and Avro inference infers the stored alias through the sort.
+   */
+  @Test
+  public void testOrderedViewWithHiddenSortKeyInAllStages() {
+    CoralObjectId ordered = id("oh", "db1", "ordered");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(ordered, table(ordered, "x:int", "sort_key:string"));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM ordered ORDER BY sort_key DESC LIMIT 2", struct("a:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      String spark = CoralSpark.expandNativeView(request,
+          source -> Optional.of(id("spark_catalog", "db", source.getName())), Optional.empty()).getSql();
+      String trino =
+          RelToTrinoConverter.convert(request, source -> Optional.of(id("trino", "db", source.getName()))).getSql();
+      Schema avro = ViewToAvroSchemaConverter.inferNativeView(request, false, false);
+
+      assertEquals(spark, "SELECT t1.x a\n" + "FROM (SELECT ordered.x, ordered.sort_key\n"
+          + "FROM spark_catalog.db.ordered ordered\n" + "ORDER BY ordered.sort_key DESC NULLS LAST\n" + "LIMIT 2) t1");
+      assertEquals(trino,
+          "SELECT \"t1\".\"x\" AS \"a\"\n" + "FROM (SELECT \"ordered\".\"x\" AS \"x\", "
+              + "\"ordered\".\"sort_key\" AS \"sort_key\"\n" + "FROM \"trino\".\"db\".\"ordered\" AS \"ordered\"\n"
+              + "ORDER BY \"ordered\".\"sort_key\" DESC\n" + "LIMIT 2) AS \"t1\"");
+      assertEquals(avro.getFields().size(), 1, avro.toString());
+      Schema a = avro.getField("a").schema();
+      if (a.getType() == Schema.Type.UNION) {
+        a = a.getTypes().get(a.getTypes().get(0).getType() == Schema.Type.NULL ? 1 : 0);
+      }
+      assertEquals(a.getType(), Schema.Type.INT, avro.toString());
     }
   }
 }

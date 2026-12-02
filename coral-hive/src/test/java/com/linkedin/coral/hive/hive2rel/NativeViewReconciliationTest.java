@@ -19,6 +19,7 @@ import org.testng.annotations.Test;
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.common.types.StructType;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
@@ -95,6 +96,33 @@ public class NativeViewReconciliationTest {
       root = localView(ROOT, "SELECT * FROM base", struct("id:int", "payload:string"));
     }
     assertFields(expand(provider, root), "id", "INTEGER", "payload", "VARCHAR");
+  }
+
+  @DataProvider(name = "sortedQueries")
+  public Object[][] sortedQueries() {
+    return new Object[][] {
+        // y is a hidden sort column, not a visible output column
+        { "SELECT x FROM base ORDER BY y DESC LIMIT 1", struct("a:int"), new String[] { "a", "INTEGER" } },
+
+        // sort key referenced through its output alias; stored names differ from the aliases
+        { "SELECT x AS k, y FROM base ORDER BY k LIMIT 2", struct("p:int",
+            "q:string"), new String[] { "p", "INTEGER", "q", "VARCHAR" } },
+
+        // hidden sort column and a visible trailing column beyond the stored ones
+        { "SELECT y, x FROM base ORDER BY x + 1 LIMIT 3", struct("q:string"), new String[] { "q", "VARCHAR" } } };
+  }
+
+  /**
+   * Reconciliation binds stored columns to the query's visible output only. Hidden sort columns never shift the
+   * ordinal binding or leak into the row type, and the ordering and limit are kept.
+   */
+  @Test(dataProvider = "sortedQueries")
+  public void testHiddenSortColumnsDoNotShiftTheStoredContract(String sql, StructType stored, String[] expected) {
+    RelNode rel = expand(provider("x:int", "y:string"), localView(ROOT, sql, stored));
+
+    assertFields(rel, expected);
+    String plan = RelOptUtil.toString(rel);
+    assertTrue(plan.contains("LogicalSort(") && plan.contains("fetch="), plan);
   }
 
   @Test

@@ -58,6 +58,7 @@ public class NativeViewTestCatalog implements CoralCatalog, Closeable {
   private volatile Consumer<CoralObjectId> onRead = id -> {
   };
   private volatile Function<CoralObjectId, CoralObjectId> canonicalizer = Function.identity();
+  private volatile RuntimeException discoveryFailure;
 
   public NativeViewTestCatalog put(CoralObjectId id, CoralTable table) {
     objects.put(id, table);
@@ -73,6 +74,18 @@ public class NativeViewTestCatalog implements CoralCatalog, Closeable {
   public NativeViewTestCatalog failOn(CoralObjectId id, Throwable failure) {
     failures.put(id, failure);
     return this;
+  }
+
+  /** Makes every discovery call (catalogs, namespaces, table names) throw {@code failure}. */
+  public NativeViewTestCatalog failDiscoveryWith(RuntimeException failure) {
+    this.discoveryFailure = failure;
+    return this;
+  }
+
+  private void maybeFailDiscovery() {
+    if (discoveryFailure != null) {
+      throw discoveryFailure;
+    }
   }
 
   public NativeViewTestCatalog clearFailures() {
@@ -135,6 +148,7 @@ public class NativeViewTestCatalog implements CoralCatalog, Closeable {
 
   @Override
   public List<String> getCatalogNames() {
+    maybeFailDiscovery();
     Set<String> catalogs = new LinkedHashSet<>();
     for (CoralObjectId id : allIds()) {
       catalogs.add(id.getCatalog());
@@ -144,6 +158,7 @@ public class NativeViewTestCatalog implements CoralCatalog, Closeable {
 
   @Override
   public List<List<String>> getNamespaces(String catalog) {
+    maybeFailDiscovery();
     Set<List<String>> namespaces = new LinkedHashSet<>();
     for (CoralObjectId id : allIds()) {
       if (id.getCatalog().equals(catalog)) {
@@ -155,11 +170,13 @@ public class NativeViewTestCatalog implements CoralCatalog, Closeable {
 
   @Override
   public boolean namespaceExists(String catalog, List<String> namespace) {
+    maybeFailDiscovery();
     return getNamespaces(catalog).contains(namespace);
   }
 
   @Override
   public List<String> getTableNames(String catalog, List<String> namespace) {
+    maybeFailDiscovery();
     List<String> names = new ArrayList<>();
     for (CoralObjectId id : allIds()) {
       if (id.getCatalog().equals(catalog) && id.getNamespace().equals(namespace)) {

@@ -174,8 +174,7 @@ public class NativeViewSoakManualTest {
   }
 
   private static Sample sample(String label, Set<Long> baselineThreads) throws InterruptedException {
-    int artifactLoads = UdfLoaderRecorder.loaders().size();
-    // Do not keep loaders reachable across samples; only the count is reported.
+    int artifactLoads = UdfLoaderRecorder.recordedCount();
     UdfLoaderRecorder.clear();
     for (int i = 0; i < 3; i++) {
       System.gc();

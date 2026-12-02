@@ -65,7 +65,7 @@ public final class NativeUdfArtifactFixture {
     String rootPath = System.getProperty(ROOT_PROPERTY);
     if (rootPath == null || System.getenv("IVY_SETTINGS_LOCATION") == null) {
       throw new IllegalStateException(
-          "run through a task that sets the Ivy environment (nativeUdfLoaderTest, nativeViewSoakTest), which sets the Ivy environment");
+          "run through a task that sets the Ivy environment (nativeUdfLoaderTest or nativeViewSoakTest)");
     }
     File root = new File(rootPath);
     FileUtils.deleteDirectory(root);

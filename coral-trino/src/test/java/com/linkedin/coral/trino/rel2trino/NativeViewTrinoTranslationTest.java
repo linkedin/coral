@@ -232,6 +232,33 @@ public class NativeViewTrinoTranslationTest {
   }
 
   @Test
+  public void testTargetWithEmptySchemaComponentIsRejected() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> translate(provider, root, mapping(BASE, id("tc", "", "base"))));
+    assertFailure(e, TRANSLATION, TRANSLATE, ROOT, BASE);
+  }
+
+  /** Trino identifiers are case-insensitive, so targets Same and same name one table. */
+  @Test
+  public void testCaseInsensitiveTargetCollisionIsRejected() {
+    CoralObjectId other = id("oh", "db1", "other");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    provider.put(other, table(other, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT a.x FROM base a JOIN other b ON a.x = b.x", struct("x:int"));
+
+    NativeViewResolutionException e = expectNativeFailure(
+        () -> translate(provider, root, mapping(BASE, id("tc", "ts", "Same"), other, id("tc", "ts", "same"))));
+    assertEquals(e.getCategory(), TRANSLATION);
+    assertEquals(e.getStage(), TRANSLATE);
+    assertEquals(e.getIdentityPath().get(0), ROOT);
+  }
+
+  @Test
   public void testMapperFailureKeepsExactCause() {
     NativeViewTestCatalog provider = new NativeViewTestCatalog();
     provider.put(BASE, table(BASE, "x:int"));
@@ -357,6 +384,20 @@ public class NativeViewTrinoTranslationTest {
       assertEquals(sql, expected, "base columns " + Arrays.toString(columns));
       assertFalse(sql.toLowerCase().contains("json"), sql);
     }
+  }
+
+  /** Hidden sort columns stay out of the output; stored aliases, ordering and the limit are all emitted. */
+  @Test
+  public void testHiddenSortColumnStaysOutOfTheOutput() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int", "y:string"));
+    NativeCoralView root = localView(ROOT, "SELECT x AS k FROM base ORDER BY y DESC LIMIT 1", struct("a:int"));
+
+    String sql = translate(provider, root, mapping(BASE, id("tc", "ts", "base"))).getSql();
+
+    assertEquals(outputColumns(sql), Collections.singletonList("a"), sql);
+    assertTrue(sql.contains("ORDER BY \"base\".\"y\" DESC") || sql.contains("ORDER BY \"y\" DESC"), sql);
+    assertTrue(sql.contains("LIMIT 1"), sql);
   }
 
   @Test
