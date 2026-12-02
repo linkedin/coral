@@ -48,16 +48,16 @@ public class CoralSparkTest {
     TestUtils.initializeViews(conf);
 
     // add the following 3 test UDF to StaticHiveFunctionRegistry for testing purpose.
-    StaticHiveFunctionRegistry.createAddUserDefinedFunction("com.linkedin.coral.hive.hive2rel.CoralTestUDF",
-        ReturnTypes.BOOLEAN, family(SqlTypeFamily.INTEGER));
+    TestUtils.registerTestUdfOnce("com.linkedin.coral.hive.hive2rel.CoralTestUDF", ReturnTypes.BOOLEAN,
+        family(SqlTypeFamily.INTEGER));
     StaticHiveFunctionRegistry.createAddUserDefinedFunction("com.linkedin.coral.hive.hive2rel.CoralTestVersionedUDF",
         ReturnTypes.BOOLEAN, family(SqlTypeFamily.INTEGER));
     StaticHiveFunctionRegistry.createAddUserDefinedFunction("com.linkedin.coral.hive.hive2rel.CoralTestUDF2",
         ReturnTypes.BOOLEAN, family(SqlTypeFamily.INTEGER));
     StaticHiveFunctionRegistry.createAddUserDefinedFunction("com.linkedin.coral.hive.hive2rel.CoralTestUdfSquare",
         ReturnTypes.INTEGER, family(SqlTypeFamily.INTEGER));
-    StaticHiveFunctionRegistry.createAddUserDefinedFunction("com.linkedin.coral.hive.hive2rel.CoralTestUnsupportedUDF",
-        ReturnTypes.INTEGER, family(SqlTypeFamily.INTEGER));
+    TestUtils.registerTestUdfOnce("com.linkedin.coral.hive.hive2rel.CoralTestUnsupportedUDF", ReturnTypes.INTEGER,
+        family(SqlTypeFamily.INTEGER));
     StaticHiveFunctionRegistry.createAddUserDefinedTableFunction("com.linkedin.coral.hive.hive2rel.CoralTestUDTF",
         ImmutableList.of("col1"), ImmutableList.of(SqlTypeName.INTEGER), family(SqlTypeFamily.INTEGER));
   }

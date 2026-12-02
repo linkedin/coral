@@ -21,6 +21,8 @@ for (String itest : itests) {
     classpath = project.sourceSets.getByName("${itest}test").runtimeClasspath
     shouldRunAfter test
     useTestNG()
+    // JDK 17 module access needed by Spark (same flags as the default test task)
+    jvmArgs = test.jvmArgs
   }
 
   tasks.named('check').configure { dependsOn(tasks.named("${itest}Test")) }
@@ -29,4 +31,10 @@ for (String itest : itests) {
 dependencies {
   sparktestImplementation(deps.'spark'.'hive')
   spark3testImplementation(deps.'spark3'.'hive')
+}
+
+// calcite-druid (a shared testRuntimeOnly dependency) brings avatica 1.8.0, which bundles an old unshaded
+// Jackson ObjectMapper that breaks Spark 3 job execution. Exclude it for local Spark 3 execution tests.
+configurations.named('spark3testRuntimeClasspath') {
+  exclude group: 'org.apache.calcite.avatica', module: 'avatica'
 }

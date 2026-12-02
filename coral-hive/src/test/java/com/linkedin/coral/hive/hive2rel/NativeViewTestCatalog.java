@@ -29,9 +29,11 @@ import com.linkedin.coral.common.catalog.CoralViewUdf;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.catalog.TableType;
+import com.linkedin.coral.common.types.ArrayType;
 import com.linkedin.coral.common.types.CoralDataType;
 import com.linkedin.coral.common.types.CoralTypeKind;
 import com.linkedin.coral.common.types.DecimalType;
+import com.linkedin.coral.common.types.MapType;
 import com.linkedin.coral.common.types.PrimitiveType;
 import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.common.types.StructType;
@@ -190,24 +192,50 @@ public class NativeViewTestCatalog implements CoralCatalog, Closeable {
     return CoralObjectId.of(catalog, parts.subList(0, parts.size() - 1), parts.get(parts.size() - 1));
   }
 
-  /** Builds a nullable struct from {@code name:type} pairs, e.g. {@code struct("x:int", "y:string")}. */
+  /**
+   * Builds a nullable struct from {@code name:type} pairs, e.g. {@code struct("x:int", "y:string")}. Types may be
+   * nested: {@code struct<a:int,b:string>}, {@code array<int>}, {@code map<string,int>}; a trailing
+   * {@code " not null"} makes the top-level column required.
+   */
   public static StructType struct(String... columns) {
     List<StructField> fields = new ArrayList<>();
     for (String column : columns) {
-      String[] parts = column.split(":", 2);
-      fields.add(StructField.of(parts[0], type(parts[1])));
+      int colon = column.indexOf(':');
+      fields.add(StructField.of(column.substring(0, colon), type(column.substring(colon + 1))));
     }
     return StructType.of(fields, true);
   }
 
   public static CoralDataType type(String spec) {
-    boolean nullable = !spec.endsWith(" not null");
-    String base = spec.replace(" not null", "").trim().toLowerCase();
-    if (base.startsWith("decimal(")) {
-      String[] ps = base.substring("decimal(".length(), base.length() - 1).split(",");
+    String trimmed = spec.trim();
+    boolean nullable = !trimmed.toLowerCase().endsWith(" not null");
+    String base = nullable ? trimmed : trimmed.substring(0, trimmed.length() - " not null".length()).trim();
+    return parseType(base, nullable);
+  }
+
+  private static CoralDataType parseType(String spec, boolean nullable) {
+    String lower = spec.toLowerCase();
+    if (lower.startsWith("struct<")) {
+      List<StructField> fields = new ArrayList<>();
+      for (String field : splitTopLevel(inner(spec))) {
+        int colon = field.indexOf(':');
+        fields
+            .add(StructField.of(field.substring(0, colon).trim(), parseType(field.substring(colon + 1).trim(), true)));
+      }
+      return StructType.of(fields, nullable);
+    }
+    if (lower.startsWith("array<")) {
+      return ArrayType.of(parseType(inner(spec), true), nullable);
+    }
+    if (lower.startsWith("map<")) {
+      List<String> kv = splitTopLevel(inner(spec));
+      return MapType.of(parseType(kv.get(0), false), parseType(kv.get(1), true), nullable);
+    }
+    if (lower.startsWith("decimal(")) {
+      String[] ps = lower.substring("decimal(".length(), lower.length() - 1).split(",");
       return DecimalType.of(Integer.parseInt(ps[0].trim()), Integer.parseInt(ps[1].trim()), nullable);
     }
-    switch (base) {
+    switch (lower) {
       case "boolean":
         return PrimitiveType.of(CoralTypeKind.BOOLEAN, nullable);
       case "int":
@@ -223,6 +251,29 @@ public class NativeViewTestCatalog implements CoralCatalog, Closeable {
       default:
         throw new IllegalArgumentException("Unsupported fixture type: " + spec);
     }
+  }
+
+  private static String inner(String spec) {
+    return spec.substring(spec.indexOf('<') + 1, spec.lastIndexOf('>'));
+  }
+
+  private static List<String> splitTopLevel(String spec) {
+    List<String> parts = new ArrayList<>();
+    int depth = 0;
+    int start = 0;
+    for (int i = 0; i < spec.length(); i++) {
+      char c = spec.charAt(i);
+      if (c == '<' || c == '(') {
+        depth++;
+      } else if (c == '>' || c == ')') {
+        depth--;
+      } else if (c == ',' && depth == 0) {
+        parts.add(spec.substring(start, i).trim());
+        start = i + 1;
+      }
+    }
+    parts.add(spec.substring(start).trim());
+    return parts;
   }
 
   public static CoralTable table(CoralObjectId id, String... columns) {

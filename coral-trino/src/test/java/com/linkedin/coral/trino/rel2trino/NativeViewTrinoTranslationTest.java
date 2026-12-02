@@ -5,11 +5,14 @@
  */
 package com.linkedin.coral.trino.rel2trino;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.function.Function;
 
 import org.apache.calcite.sql.type.OperandTypes;
@@ -23,11 +26,18 @@ import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
+import com.linkedin.coral.trino.trino2rel.parsetree.TrinoParserDriver;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
 import static com.linkedin.coral.trino.rel2trino.NativeViewTestCatalog.*;
 import static org.testng.Assert.*;
+
+import coral.shading.io.trino.sql.tree.DereferenceExpression;
+import coral.shading.io.trino.sql.tree.Query;
+import coral.shading.io.trino.sql.tree.QuerySpecification;
+import coral.shading.io.trino.sql.tree.SelectItem;
+import coral.shading.io.trino.sql.tree.SingleColumn;
 
 
 /**
@@ -259,5 +269,106 @@ public class NativeViewTrinoTranslationTest {
     assertEquals(e.getCategory(), TRANSLATION);
     assertEquals(e.getStage(), TRANSLATE);
     assertEquals(e.getIdentityPath().get(0), ROOT);
+  }
+
+  @Test
+  public void testRootStoredAliasesAreEmittedWithCase() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int", "y:string"));
+    NativeCoralView root = localView(ROOT, "SELECT x, y FROM base", struct("userId:int", "UserName:string"));
+
+    TrinoViewTranslation translation = translate(provider, root, mapping(BASE, id("tc", "ts", "base")));
+
+    assertEquals(translation.getSql(), "SELECT \"base\".\"x\" AS \"userId\", \"base\".\"y\" AS \"UserName\"\n"
+        + "FROM \"tc\".\"ts\".\"base\" AS \"base\"");
+  }
+
+  /** The child's stored names (a, b) are what the parent's references and the output expose. */
+  @Test
+  public void testNestedStoredAliasesSurviveToTheOutput() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int", "y:string"));
+    provider.add(CHILD, localView(CHILD, "SELECT y, x FROM base", struct("a:string", "b:int")));
+    NativeCoralView root = localView(ROOT, "SELECT b, a FROM child WHERE b > 1", struct("b:int", "a:string"));
+
+    String sql = translate(provider, root, mapping(BASE, id("tc", "ts", "base"))).getSql();
+
+    assertEquals(outputColumns(sql), Arrays.asList("b", "a"), sql);
+    assertTrue(sql.contains("\"tc\".\"ts\".\"base\""), sql);
+  }
+
+  /**
+   * A stored SELECT * over (id, payload) keeps an explicit two-column projection, before and after the base
+   * gains a trailing column. The payload is opaque JSON text and is passed through without JSON rewrites.
+   */
+  @Test
+  public void testStoredStarKeepsExplicitProjectionAcrossTrailingAppend() {
+    CoralObjectId events = id("oh", "db1", "events");
+    NativeCoralView root = localView(ROOT, "SELECT * FROM events", struct("id:int", "payload:string"));
+    String expected = "SELECT \"events\".\"id\" AS \"id\", \"events\".\"payload\" AS \"payload\"\n"
+        + "FROM \"tc\".\"ts\".\"events\" AS \"events\"";
+
+    for (String[] columns : Arrays.asList(new String[] { "id:int", "payload:string" },
+        new String[] { "id:int", "payload:string", "added:string" })) {
+      NativeViewTestCatalog provider = new NativeViewTestCatalog().put(events, table(events, columns));
+      String sql = translate(provider, root, mapping(events, id("tc", "ts", "events"))).getSql();
+      assertEquals(sql, expected, "base columns " + Arrays.toString(columns));
+      assertFalse(sql.toLowerCase().contains("json"), sql);
+    }
+  }
+
+  @Test
+  public void testSupportedWideningEmitsCast() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("a:bigint"));
+
+    assertEquals(translate(provider, root, mapping(BASE, id("tc", "ts", "base"))).getSql(),
+        "SELECT CAST(\"base\".\"x\" AS BIGINT) AS \"a\"\n" + "FROM \"tc\".\"ts\".\"base\" AS \"base\"");
+  }
+
+  @Test
+  public void testTypedNestedShapeChangeFailsTranslation() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "id:int", "info:struct<a:int,c:int>"));
+    NativeCoralView root = localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:struct<a:int>"));
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> translate(provider, root, mapping(BASE, id("tc", "ts", "base"))));
+    assertFailure(e, UNSUPPORTED, RECONCILE, ROOT);
+  }
+
+  /** Cancellation raised by caller code during translation is an interruption, not a translation error. */
+  @Test
+  public void testCancellationDuringTranslationIsInterrupted() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+    CancellationException cancelled = new CancellationException("request cancelled");
+    cancelled.initCause(new InterruptedException());
+
+    try {
+      NativeViewResolutionException e = expectNativeFailure(() -> translate(provider, root, source -> {
+        throw cancelled;
+      }));
+      assertFailure(e, INTERRUPTED, TRANSLATE, ROOT, BASE);
+      assertSame(e.getCause(), cancelled);
+      assertTrue(Thread.currentThread().isInterrupted(), "the interrupt flag must be restored");
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  /** Top-level output column names of a Trino query, failing on a star. */
+  private static List<String> outputColumns(String sql) {
+    Query query = (Query) TrinoParserDriver.parse(sql);
+    List<String> names = new ArrayList<>();
+    for (SelectItem item : ((QuerySpecification) query.getQueryBody()).getSelect().getSelectItems()) {
+      assertTrue(item instanceof SingleColumn, "unexpected star in " + sql);
+      SingleColumn column = (SingleColumn) item;
+      names.add(column.getAlias().isPresent() ? column.getAlias().get().getValue()
+          : ((DereferenceExpression) column.getExpression()).getField().getValue());
+    }
+    return names;
   }
 }

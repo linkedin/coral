@@ -16,6 +16,8 @@ dependencies {
   }
   testImplementation deps.'hadoop'.'hadoop-mapreduce-client-core'
   testImplementation deps.'kryo'
+  // Shared native-view fixture that runs Spark, Trino and Avro on one request
+  testImplementation project(':coral-trino')
 }
 
 // Needs to enforce using Avro 1.11.4 because Coral-Spark depends on Coral-Schema which uses Avro 1.11.4
@@ -23,4 +25,24 @@ configurations.all {
   resolutionStrategy {
     force 'org.apache.avro:avro:1.11.4'
   }
+}
+
+// Opt-in resource soak for native view resolution. Not part of `check`; run explicitly with
+// `./gradlew :coral-spark:nativeViewSoakTest` and read build/reports/native-view-soak.csv.
+def soakTestPattern = '**/*SoakManualTest*'
+
+test {
+  exclude soakTestPattern
+}
+
+tasks.register('nativeViewSoakTest', Test) {
+  description = 'Runs the opt-in native view resource soak in a dedicated JVM.'
+  group = 'verification'
+  testClassesDirs = sourceSets.test.output.classesDirs
+  classpath = sourceSets.test.runtimeClasspath
+  useTestNG()
+  include soakTestPattern
+  forkEvery = 1
+  jvmArgs = test.jvmArgs
+  systemProperties = test.systemProperties
 }

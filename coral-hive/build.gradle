@@ -64,3 +64,31 @@ def nativeViewPlannerTest = tasks.register('nativeViewPlannerTest', Test) {
 tasks.named('check') {
   dependsOn nativeViewPlannerTest
 }
+
+// Native-view UDF loader tests resolve a fixture UDF JAR from a filesystem-only Ivy repository. The Ivy
+// settings are read from the environment, so these run in their own forked JVMs with that environment.
+def udfLoaderTestPattern = '**/*UdfLoaderIsolatedTest*'
+
+test {
+  exclude udfLoaderTestPattern
+}
+
+def nativeUdfLoaderTest = tasks.register('nativeUdfLoaderTest', Test) {
+  description = 'Runs native-view UDF loader tests against a local Ivy fixture repository.'
+  group = 'verification'
+  testClassesDirs = sourceSets.test.output.classesDirs
+  classpath = sourceSets.test.runtimeClasspath
+  useTestNG()
+  include udfLoaderTestPattern
+  forkEvery = 1
+  jvmArgs = test.jvmArgs
+  systemProperties = test.systemProperties
+  def ivyRoot = layout.buildDirectory.dir('native-udf-ivy').get().asFile
+  environment 'IVY_SETTINGS_LOCATION', new File(ivyRoot, 'ivysettings.xml').absolutePath
+  environment 'IVY_CACHE_DIR', new File(ivyRoot, 'cache').absolutePath
+  systemProperty 'native.udf.ivy.root', ivyRoot.absolutePath
+}
+
+tasks.named('check') {
+  dependsOn nativeUdfLoaderTest
+}

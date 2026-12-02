@@ -12,6 +12,8 @@ import java.util.stream.Collectors;
 
 import org.apache.avro.Schema;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.sql.type.SqlOperandTypeChecker;
+import org.apache.calcite.sql.type.SqlReturnTypeInference;
 import org.apache.commons.io.FileUtils;
 import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.hadoop.hive.metastore.api.MetaException;
@@ -28,6 +30,7 @@ import com.linkedin.coral.common.catalog.CoralCatalog;
 import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
+import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
 import com.linkedin.coral.schema.avro.ViewToAvroSchemaConverter;
 
 
@@ -336,6 +339,17 @@ public class TestUtils {
     @Override
     public List<String> getAllNamespaces() {
       return msc.getAllDatabases();
+    }
+  }
+
+  /**
+   * Registers a test UDF unless it is already registered. The static registry keeps duplicates, and a duplicate
+   * makes the function resolve as overloaded, so test classes that share a UDF must register it this way.
+   */
+  public static synchronized void registerTestUdfOnce(String className, SqlReturnTypeInference returnType,
+      SqlOperandTypeChecker operandTypes) {
+    if (new StaticHiveFunctionRegistry().lookup(className).isEmpty()) {
+      StaticHiveFunctionRegistry.createAddUserDefinedFunction(className, returnType, operandTypes);
     }
   }
 }

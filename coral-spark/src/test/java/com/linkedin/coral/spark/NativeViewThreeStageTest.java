@@ -1,0 +1,110 @@
+/**
+ * Copyright 2026 LinkedIn Corporation. All rights reserved.
+ * Licensed under the BSD-2 Clause license.
+ * See LICENSE in the project root for license information.
+ */
+package com.linkedin.coral.spark;
+
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import org.apache.calcite.plan.RelOptUtil;
+import org.apache.calcite.rel.RelNode;
+import org.testng.annotations.Test;
+
+import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.NativeCoralView;
+import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
+import com.linkedin.coral.schema.avro.ViewToAvroSchemaConverter;
+import com.linkedin.coral.trino.rel2trino.RelToTrinoConverter;
+
+import static com.linkedin.coral.spark.NativeViewTestCatalog.*;
+import static org.testng.Assert.*;
+
+
+/**
+ * One native request serves Spark emission, Trino translation and Avro inference from a single expansion and
+ * one provider read per canonical identity, in either stage order, without any stage changing the shared plan.
+ */
+public class NativeViewThreeStageTest {
+  private static final CoralObjectId ROOT = id("oh", "db1", "root");
+  private static final CoralObjectId CHILD = id("oh", "db1", "child");
+  private static final CoralObjectId BASE = id("oh", "db1", "base");
+  private static final CoralObjectId ORDERS = id("oh", "db1", "orders");
+
+  private enum Stage {
+    SPARK,
+    TRINO,
+    AVRO
+  }
+
+  private static NativeViewTestCatalog provider() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int", "y:string"));
+    provider.put(ORDERS, table(ORDERS, "user_id:int", "amount:double"));
+    provider.add(CHILD,
+        localView(CHILD, "SELECT x AS id, y AS name FROM base WHERE x > 10", struct("id:int", "name:string")));
+    return provider;
+  }
+
+  private static NativeCoralView root() {
+    return localView(ROOT,
+        "SELECT c.id AS user_id, c.name AS user_name, o.amount AS amount FROM child c JOIN orders o ON c.id = o.user_id",
+        struct("user_id:int", "user_name:string", "amount:double"));
+  }
+
+  /** Runs the stages in order on one request; after the first stage the provider changes to expose rereads. */
+  private static Map<Stage, String> run(NativeViewTestCatalog provider, List<Stage> order) {
+    Map<Stage, String> outputs = new LinkedHashMap<>();
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root())) {
+      RelNode plan = request.expand();
+      String planText = RelOptUtil.toString(plan);
+      for (Stage stage : order) {
+        switch (stage) {
+          case SPARK:
+            outputs.put(stage, CoralSpark.expandNativeView(request,
+                source -> Optional.of(id("spark_catalog", "db", source.getName())), Optional.empty()).getSql());
+            break;
+          case TRINO:
+            outputs.put(stage, RelToTrinoConverter
+                .convert(request, source -> Optional.of(id("trino", "db", source.getName()))).getSql());
+            break;
+          default:
+            outputs.put(stage, ViewToAvroSchemaConverter.inferNativeView(request, false, false).toString());
+        }
+        assertSame(request.expand(), plan, "stages must share one expansion");
+        assertEquals(RelOptUtil.toString(plan), planText, "a stage changed the shared plan");
+        if (outputs.size() == 1) {
+          provider.put(BASE, table(BASE, "x:string", "y:string", "z:int"));
+          provider.add(CHILD, localView(CHILD, "SELECT user_id AS id, CAST(amount AS STRING) AS name FROM orders",
+              struct("id:int", "name:string")));
+        }
+      }
+    }
+    return outputs;
+  }
+
+  @Test
+  public void testAllStagesShareOneCaptureInEitherOrder() {
+    NativeViewTestCatalog forwardProvider = provider();
+    NativeViewTestCatalog reverseProvider = provider();
+
+    Map<Stage, String> forward = run(forwardProvider, Arrays.asList(Stage.SPARK, Stage.TRINO, Stage.AVRO));
+    Map<Stage, String> reverse = run(reverseProvider, Arrays.asList(Stage.AVRO, Stage.TRINO, Stage.SPARK));
+
+    for (Stage stage : Stage.values()) {
+      assertEquals(reverse.get(stage), forward.get(stage), stage.name());
+    }
+    assertTrue(forward.get(Stage.SPARK).contains("spark_catalog.db.base base"), forward.get(Stage.SPARK));
+    assertTrue(forward.get(Stage.TRINO).contains("\"trino\".\"db\".\"base\" AS \"base\""), forward.get(Stage.TRINO));
+    for (NativeViewTestCatalog provider : Arrays.asList(forwardProvider, reverseProvider)) {
+      assertEquals(provider.reads(ROOT), 0);
+      assertEquals(provider.reads(CHILD), 1);
+      assertEquals(provider.reads(BASE), 1);
+      assertEquals(provider.reads(ORDERS), 1);
+    }
+  }
+}

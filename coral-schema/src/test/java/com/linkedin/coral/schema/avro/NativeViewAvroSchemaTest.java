@@ -1,0 +1,179 @@
+/**
+ * Copyright 2026 LinkedIn Corporation. All rights reserved.
+ * Licensed under the BSD-2 Clause license.
+ * See LICENSE in the project root for license information.
+ */
+package com.linkedin.coral.schema.avro;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+import org.apache.avro.Schema;
+import org.testng.annotations.Test;
+
+import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.NativeCoralView;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
+
+import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
+import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
+import static com.linkedin.coral.schema.avro.NativeViewTestCatalog.*;
+import static org.testng.Assert.*;
+
+
+/**
+ * Avro inference for expanded native views: names and order come from the stored aliases, types and
+ * nullability from the reconciled expressions, opaque JSON text stays one string field, and typed nested
+ * shape changes fail closed instead of producing a stale record.
+ */
+public class NativeViewAvroSchemaTest {
+  private static final CoralObjectId ROOT = id("oh", "db1", "root");
+  private static final CoralObjectId CHILD = id("oh", "db1", "child");
+  private static final CoralObjectId BASE = id("oh", "db1", "base");
+
+  private static NativeViewTestCatalog provider(String... baseColumns) {
+    return new NativeViewTestCatalog().put(BASE, table(BASE, baseColumns));
+  }
+
+  private static Schema infer(NativeViewTestCatalog provider, NativeCoralView root, boolean strict, boolean lowercase) {
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      return ViewToAvroSchemaConverter.inferNativeView(request, strict, lowercase);
+    }
+  }
+
+  private static Schema infer(NativeViewTestCatalog provider, NativeCoralView root) {
+    return infer(provider, root, false, false);
+  }
+
+  private static List<String> fieldNames(Schema record) {
+    List<String> names = new ArrayList<>();
+    for (Schema.Field field : record.getFields()) {
+      names.add(field.name());
+    }
+    return names;
+  }
+
+  private static boolean isNullable(Schema schema) {
+    if (schema.getType() != Schema.Type.UNION) {
+      return false;
+    }
+    for (Schema branch : schema.getTypes()) {
+      if (branch.getType() == Schema.Type.NULL) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static Schema nonNull(Schema schema) {
+    if (schema.getType() != Schema.Type.UNION) {
+      return schema;
+    }
+    for (Schema branch : schema.getTypes()) {
+      if (branch.getType() != Schema.Type.NULL) {
+        return branch;
+      }
+    }
+    throw new AssertionError("only null in " + schema);
+  }
+
+  private static Schema fieldType(Schema record, String name) {
+    Schema.Field field = record.getField(name);
+    assertNotNull(field, name + " in " + record);
+    return nonNull(field.schema());
+  }
+
+  @Test
+  public void testStoredAliasesDefineNamesOrderAndCase() {
+    NativeViewTestCatalog provider = provider("x:int", "y:string");
+    provider.add(CHILD, localView(CHILD, "SELECT y, x FROM base", struct("a:string", "b:int")));
+    NativeCoralView root = localView(ROOT, "SELECT b, a FROM child", struct("userId:int", "UserName:string"));
+
+    Schema schema = infer(provider, root);
+
+    assertEquals(fieldNames(schema), Arrays.asList("userId", "UserName"));
+    assertEquals(fieldType(schema, "userId").getType(), Schema.Type.INT);
+    assertEquals(fieldType(schema, "UserName").getType(), Schema.Type.STRING);
+  }
+
+  @Test
+  public void testLowercasingIsOptIn() {
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("UserId:int"));
+    assertEquals(fieldNames(infer(provider("x:int"), root, false, true)), Collections.singletonList("userid"));
+  }
+
+  /**
+   * A stored SELECT * over (id, payload) keeps exactly two fields after the base gains a trailing column, and the
+   * JSON text payload stays a single string field rather than a record inferred from its keys.
+   */
+  @Test
+  public void testAppendOnlyEvolutionAndOpaqueJsonPayload() {
+    NativeCoralView root = localView(ROOT, "SELECT * FROM base", struct("id:int", "payload:string"));
+
+    Schema schema = infer(provider("id:int", "payload:string", "added:string"), root);
+
+    assertEquals(fieldNames(schema), Arrays.asList("id", "payload"));
+    assertEquals(fieldType(schema, "payload").getType(), Schema.Type.STRING);
+  }
+
+  @Test
+  public void testWideningCastDeterminesTheType() {
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("a:bigint"));
+    assertEquals(fieldType(infer(provider("x:int"), root), "a").getType(), Schema.Type.LONG);
+  }
+
+  /** Nullability follows the reconciled expression in both directions, not the stored field. */
+  @Test
+  public void testNullabilityFollowsTheExpression() {
+    NativeCoralView root = localView(ROOT, "SELECT n, r FROM base", struct("a:int not null", "b:int"));
+
+    Schema schema = infer(provider("r:int not null", "n:int"), root);
+
+    assertTrue(isNullable(schema.getField("a").schema()), schema.toString());
+    assertFalse(isNullable(schema.getField("b").schema()), schema.toString());
+  }
+
+  @Test
+  public void testUnchangedTypedStructStaysARecord() {
+    String info = "struct<a:int,b:string>";
+    NativeCoralView root = localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:" + info));
+
+    Schema infoSchema = fieldType(infer(provider("id:int", "info:" + info), root), "info");
+
+    assertEquals(infoSchema.getType(), Schema.Type.RECORD);
+    assertEquals(fieldNames(infoSchema), Arrays.asList("a", "b"));
+  }
+
+  @Test
+  public void testTypedNestedShapeChangeFailsInference() {
+    NativeCoralView root = localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:struct<a:int>"));
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> infer(provider("id:int", "info:struct<a:int,c:int>"), root));
+    assertFailure(e, UNSUPPORTED, RECONCILE, ROOT);
+  }
+
+  /** Strict mode without partner Avro on the base table is an inference failure attributed to that table. */
+  @Test
+  public void testStrictModeWithoutPartnerAvroFailsInference() {
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+    NativeViewResolutionException e = expectNativeFailure(() -> infer(provider("x:int"), root, true, false));
+    assertFailure(e, INFERENCE, INFER, ROOT, BASE);
+    assertNotNull(e.getCause());
+  }
+
+  @Test
+  public void testInferenceUsesCapturesOnly() {
+    NativeViewTestCatalog provider = provider("x:int");
+    provider.add(CHILD, localView(CHILD, "SELECT x FROM base", struct("x:int")));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM child", struct("x:int"));
+
+    infer(provider, root);
+
+    assertEquals(provider.reads(ROOT), 0);
+    assertEquals(provider.reads(CHILD), 1);
+    assertEquals(provider.reads(BASE), 1);
+  }
+}
