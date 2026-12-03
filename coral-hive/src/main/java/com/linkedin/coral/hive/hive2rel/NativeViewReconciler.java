@@ -33,7 +33,9 @@ import com.linkedin.coral.common.types.StructType;
  * {@code SELECT *} view keeps its stored columns when a trailing column is appended to a base table. Columns beyond
  * the stored ones are dropped. The stored type constrains each column but does not replace it:
  * <ul>
- *   <li>a column of the same type passes through unchanged, and its nullability is the expression's;</li>
+ *   <li>a column of a compatible leaf type passes through as computed, without a cast, and its nullability is the
+ *       expression's; an explicit TIMESTAMP precision is compatible unless it is higher than the stored one, and map
+ *       keys are never coerced;</li>
  *   <li>a scalar widening in the fail-closed subset below is made explicit with a cast;</li>
  *   <li>a structured column keeps the whole computed value, so fields added to a nested struct appear as they do for
  *       Hive views. Every stored field must remain, in its relative order, with the same shape;</li>
@@ -233,6 +235,15 @@ final class NativeViewReconciler {
     if (storedName == SqlTypeName.BINARY) {
       // A fixed width is part of the type, and is not equal to an unbounded one.
       return stored.getPrecision() == actual.getPrecision();
+    }
+    if (storedName == SqlTypeName.TIMESTAMP) {
+      // Only an explicit narrowing is rejected: an explicit computed precision above an explicit stored one would need
+      // a coercion that is not supported. An equal or lower precision, or an unspecified one on either side, passes
+      // through as computed, without a cast.
+      int storedPrecision = stored.getPrecision();
+      int actualPrecision = actual.getPrecision();
+      return storedPrecision == RelDataType.PRECISION_NOT_SPECIFIED
+          || actualPrecision == RelDataType.PRECISION_NOT_SPECIFIED || actualPrecision <= storedPrecision;
     }
     return true;
   }
