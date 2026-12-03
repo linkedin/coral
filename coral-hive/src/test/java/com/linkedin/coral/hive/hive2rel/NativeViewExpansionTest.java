@@ -1976,6 +1976,77 @@ public class NativeViewExpansionTest {
     assertEquals(provider.totalReads(), provider.reads(MEMBER) + provider.reads(CONNECTIONS));
   }
 
+  private static final String SHADOWED_OUTER = "SELECT a.id AS v FROM db1.member AS a WHERE EXISTS ";
+
+  @DataProvider(name = "shadowedOuterAliases")
+  public Object[][] shadowedOuterAliases() {
+    String outerStruct = "(?s).*=\\(\\$cor\\d+\\.s\\.f, 1\\).*";
+    String localOwner = "(?s).*=\\(\\$0, 1\\).*";
+    return new Object[][] {
+        // the inner alias a hides the outer alias a, but only the outer input has s: s.f is the outer field
+        { SHADOWED_OUTER
+            + "(SELECT 1 FROM db1.connections AS a WHERE s.f = 1)", "member:struct<urn:string>", outerStruct },
+
+        { SHADOWED_OUTER
+            + "(SELECT 1 FROM db1.connections AS a WHERE s.F = 1)", "member:struct<urn:string>", outerStruct },
+
+        // an authored inner a.owner_id stays local beside the outer s.f
+        { SHADOWED_OUTER
+            + "(SELECT 1 FROM db1.connections AS a WHERE s.f = 1 AND a.owner_id = 1)", "member:struct<urn:string>", outerStruct },
+
+        // controls: an inner alias that does not shadow the outer one
+        { SHADOWED_OUTER
+            + "(SELECT 1 FROM db1.connections AS q WHERE s.f = 1)", "member:struct<urn:string>", outerStruct },
+
+        { SHADOWED_OUTER
+            + "(SELECT 1 FROM db1.connections AS q WHERE s.F = 1)", "member:struct<urn:string>", outerStruct },
+
+        // when the inner a has its own s, s.f is local and nothing is correlated
+        { SHADOWED_OUTER + "(SELECT 1 FROM db1.connections AS a WHERE s.f = 1)", "s:struct<f:bigint>", null } };
+  }
+
+  /**
+   * An unqualified struct field whose only owner is an outer input stays bound to that input even when an inner input
+   * reuses its alias: the comparison correlates the outer s, an inner alias reference stays local, and both tables are
+   * read once. When the inner input has its own s, the field is local.
+   */
+  @Test(dataProvider = "shadowedOuterAliases")
+  public void testFieldOfAShadowedOuterAliasKeepsItsOwner(String sql, String innerColumn, String correlation)
+      throws Exception {
+    NativeViewTestCatalog provider = memberAndConnections(innerColumn);
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:bigint")))) {
+      RelNode rel = request.expand();
+      String plan = RelOptUtil.toString(rel);
+      assertEquals(scanIds(request, rel), Arrays.asList(MEMBER, CONNECTIONS), plan);
+      if (correlation != null) {
+        assertTrue(plan.matches(correlation), plan);
+        assertFalse(plan.contains(".owner_id"), plan);
+      } else {
+        assertFalse(plan.contains("$cor"), plan);
+      }
+    }
+    assertEquals(provider.reads(MEMBER), 1, sql);
+    assertEquals(provider.reads(CONNECTIONS), 1, sql);
+    assertEquals(provider.totalReads(), 2, sql);
+  }
+
+  /** An authored inner a.s.f names the inner a, which has no s; it does not fall back to the outer a. */
+  @Test
+  public void testQualifiedFieldOfAShadowingInnerAliasDoesNotFallBackToOuter() {
+    NativeViewTestCatalog provider = memberAndConnections("member:struct<urn:string>");
+    CoralObjectId root = id("oh", "db1", "root");
+    String sql = SHADOWED_OUTER + "(SELECT 1 FROM db1.connections AS a WHERE a.s.f = 1)";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:bigint")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+    assertEquals(provider.totalReads(), provider.reads(MEMBER) + provider.reads(CONNECTIONS));
+  }
+
   private static final CoralObjectId ADAPTER_ROOT = id("oh", "db1", "root");
   private static final CoralObjectId ADAPTER_CHILD = id("oh", "db1", "child");
   private static final CoralObjectId ADAPTER_BASE = id("oh", "db2", "base");

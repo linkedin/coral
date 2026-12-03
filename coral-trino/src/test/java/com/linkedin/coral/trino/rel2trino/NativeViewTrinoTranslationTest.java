@@ -1384,6 +1384,70 @@ public class NativeViewTrinoTranslationTest {
     assertFalse(trino.contains("base_syn"), trino);
   }
 
+  @DataProvider(name = "shadowedOuterAliases")
+  public Object[][] shadowedOuterAliases() {
+    String outer = "SELECT a.id AS v FROM db1.member AS a WHERE EXISTS (SELECT 1 FROM db1.connections AS ";
+    return new Object[][] {
+        // the inner alias a hides the outer a, but only the outer input has s
+        { outer + "a WHERE s.f = 1)", "member:struct<urn:string>", true, false },
+
+        { outer + "a WHERE s.F = 1)", "member:struct<urn:string>", true, false },
+
+        // an authored inner a.owner_id stays local beside the outer s.f
+        { outer + "a WHERE s.f = 1 AND a.owner_id = 1)", "member:struct<urn:string>", true, true },
+
+        // control: an inner alias that does not shadow the outer one
+        { outer + "q WHERE s.f = 1)", "member:struct<urn:string>", true, false },
+
+        // the inner a has its own s, so s.f is local
+        { outer + "a WHERE s.f = 1)", "s:struct<f:bigint>", false, false } };
+  }
+
+  /**
+   * An unqualified struct field owned only by an outer input whose alias an inner input reuses is translated against
+   * the outer member scan, and the inner connections scan keeps its own references. The in-memory engine cannot run a
+   * correlated struct field, so the binding is checked on the emitted SQL: no generated name reaches the provider, and
+   * the mapper sees only the two canonical tables.
+   */
+  @Test(dataProvider = "shadowedOuterAliases")
+  public void testFieldOfAShadowedOuterAliasTranslatesAgainstItsOwner(String sql, String innerColumn,
+      boolean outerField, boolean innerOwner) {
+    CoralObjectId member = id("oh", "db1", "member");
+    CoralObjectId connections = id("oh", "db1", "connections");
+    LabelRejectingCatalog provider = new LabelRejectingCatalog();
+    provider.put(member, table(member, "id:bigint", "s:struct<f:bigint>")).put(connections,
+        table(connections, "owner_id:bigint", innerColumn));
+    List<CoralObjectId> mapped = new ArrayList<>();
+    String trino = translate(provider, localView(ROOT, sql, struct("v:bigint")), source -> {
+      mapped.add(source);
+      return Optional.of(id("trino", source.getNamespace().get(0), source.getName()));
+    }).getSql();
+
+    assertEquals(provider.generatedNames, Collections.emptyList(), trino);
+    assertEquals(new HashSet<>(mapped), new HashSet<>(Arrays.asList(member, connections)), trino);
+    assertEquals(provider.reads(member), 1, trino);
+    assertEquals(provider.reads(connections), 1, trino);
+    assertEquals(provider.totalReads(), 2, trino);
+    String outerAlias = scanAlias(trino, "member");
+    String innerAlias = scanAlias(trino, "connections");
+    assertNotEquals(outerAlias, innerAlias, trino);
+    String owner = outerField ? outerAlias : innerAlias;
+    assertEquals(count(trino, Pattern.quote(owner + ".\"s\".\"f\" = 1")), 1, trino);
+    assertEquals(count(trino, "\\.\"s\"\\.\"f\""), 1, trino);
+    if (innerOwner) {
+      assertEquals(count(trino, Pattern.quote(innerAlias + ".\"owner_id\" = 1")), 1, trino);
+    }
+  }
+
+  /** The alias of the single scan of trino.db1.<name> in emitted SQL. */
+  private static String scanAlias(String trino, String name) {
+    Matcher scan = Pattern.compile("\"trino\"\\.\"db1\"\\.\"" + name + "\" AS (\"[^\"]+\")").matcher(trino);
+    assertTrue(scan.find(), trino);
+    String alias = scan.group(1);
+    assertFalse(scan.find(), trino);
+    return alias;
+  }
+
   /** A struct value with only urn. */
   public static final class UrnOnly {
     public final String urn;
