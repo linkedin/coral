@@ -30,6 +30,7 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.HiveMetastoreClient;
+import com.linkedin.coral.schema.avro.exceptions.SchemaNotFoundException;
 
 
 public class ViewToAvroSchemaConverterTests {
@@ -1404,6 +1405,23 @@ public class ViewToAvroSchemaConverterTests {
     }
     Assert.assertNotEquals(fieldNames(named), Arrays.asList("out", "sort_key"), "the hidden sort key leaked");
     Assert.assertTrue(namedFailure instanceof NullPointerException, String.valueOf(named) + " / " + namedFailure);
+  }
+
+  /**
+   * Legacy inference still reads the input of a sort: in strict mode the base table's missing Avro schema is reported,
+   * rather than the sort ending inference before its input is reached.
+   */
+  @Test
+  public void testLegacySortStillInfersItsInput() throws Exception {
+    createSortParityFixtures();
+    ViewToAvroSchemaConverter converter = ViewToAvroSchemaConverter.create(hiveMetastoreClient);
+
+    try {
+      Schema schema = converter.toAvroSchema(SORTED_SQL, true, false);
+      Assert.fail("the input of the sort was not inferred: " + schema);
+    } catch (SchemaNotFoundException e) {
+      Assert.assertTrue(e.getMessage().contains(SORT_DB + ".base"), e.getMessage());
+    }
   }
 
   /** Control: the same view without ordering or limit infers exactly its selected column through both entry points. */
