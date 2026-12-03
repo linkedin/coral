@@ -37,6 +37,8 @@ public final class NativeUdfArtifactFixture {
   public static final String ERROR_UDF = "nativeudf.ErrorInitUdf";
   public static final String INTERRUPTED_UDF = "nativeudf.InterruptedInitUdf";
   public static final String WORKING_RESOURCE = "nativeudf/PlusOneUdf.class";
+  /** Records its class loader when the class is initialized, so even loading it without type inference is visible. */
+  public static final String STATIC_MARKED_UDF = "nativeudf.StaticMarkedUdf";
   /**
    * Extends a base class that only the fallback artifact {@link #FALLBACK_COORDINATE} provides. Loading it from its own
    * artifact fails with a NoClassDefFoundError naming a GenericUDF class, which triggers the Hive fallback retry.
@@ -88,6 +90,17 @@ public final class NativeUdfArtifactFixture {
           "    " + RECORDER + ".<RuntimeException> sneakyThrow(" + RECORDER + ".FIXTURE_INTERRUPTION);",
           "    return null;", "  }", "  public Object evaluate(DeferredObject[] arguments) { return null; }",
           "  public String getDisplayString(String[] children) { return \"interrupted\"; }", "}");
+
+  private static final String STATIC_MARKED_SOURCE =
+      String.join("\n", "package nativeudf;", "import org.apache.hadoop.hive.ql.udf.generic.GenericUDF;",
+          "import org.apache.hadoop.hive.serde2.objectinspector.ObjectInspector;",
+          "import org.apache.hadoop.hive.serde2.objectinspector.primitive.PrimitiveObjectInspectorFactory;",
+          "public class StaticMarkedUdf extends GenericUDF {",
+          "  static { " + RECORDER + ".record(StaticMarkedUdf.class.getClassLoader()); }",
+          "  public ObjectInspector initialize(ObjectInspector[] arguments) {",
+          "    return PrimitiveObjectInspectorFactory.javaIntObjectInspector;", "  }",
+          "  public Object evaluate(DeferredObject[] arguments) { return null; }",
+          "  public String getDisplayString(String[] children) { return \"static_marked\"; }", "}");
 
   private static final String FALLBACK_BASE_SOURCE =
       String.join("\n", "package nativeudf.base;", "import org.apache.hadoop.hive.ql.udf.generic.GenericUDF;",
@@ -141,6 +154,7 @@ public final class NativeUdfArtifactFixture {
       sourceFiles.add(writeSource(sources, "nativeudf/InterruptedInitUdf.java", INTERRUPTED_SOURCE));
       sourceFiles.add(writeSource(sources, "nativeudf/base/FallbackGenericUDFBase.java", FALLBACK_BASE_SOURCE));
       sourceFiles.add(writeSource(sources, "nativeudf/FallbackUdf.java", FALLBACK_SOURCE));
+      sourceFiles.add(writeSource(sources, "nativeudf/StaticMarkedUdf.java", STATIC_MARKED_SOURCE));
       List<String> arguments =
           new ArrayList<>(Arrays.asList("-classpath", System.getProperty("java.class.path"), "-d", classes.toString()));
       arguments.addAll(sourceFiles);
@@ -149,8 +163,9 @@ public final class NativeUdfArtifactFixture {
         throw new IllegalStateException("could not compile the fixture UDFs");
       }
       // The UDF artifact deliberately omits the fallback base class, which only the fallback artifact provides.
-      writeJar(jar, classes, Arrays.asList(WORKING_RESOURCE, "nativeudf/FailingInitUdf.class",
-          "nativeudf/ErrorInitUdf.class", "nativeudf/InterruptedInitUdf.class", "nativeudf/FallbackUdf.class"));
+      writeJar(jar, classes,
+          Arrays.asList(WORKING_RESOURCE, "nativeudf/FailingInitUdf.class", "nativeudf/ErrorInitUdf.class",
+              "nativeudf/InterruptedInitUdf.class", "nativeudf/FallbackUdf.class", "nativeudf/StaticMarkedUdf.class"));
       writeJar(fallbackJar, classes, Collections.singletonList(FALLBACK_BASE_RESOURCE));
     } finally {
       FileUtils.deleteDirectory(sources.toFile());

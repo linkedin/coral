@@ -1175,6 +1175,14 @@ public class NativeViewTrinoTranslationTest {
     }
 
     @Override
+    public boolean namespaceExists(String catalog, List<String> namespace) {
+      List<String> path = new ArrayList<>(namespace);
+      path.add(0, catalog);
+      check("namespaceExists", path);
+      return super.namespaceExists(catalog, namespace);
+    }
+
+    @Override
     public List<String> getTableNames(String catalog, List<String> namespace) {
       List<String> path = new ArrayList<>(namespace);
       path.add(0, catalog);
@@ -1332,6 +1340,10 @@ public class NativeViewTrinoTranslationTest {
     assertFailure(e, INVALID_SQL, EXPAND, ROOT);
   }
 
+  private static final List<String> BOTH_ARTIFACTS = Arrays.asList(UDF_ARTIFACTS.get(0), OTHER_ARTIFACTS.get(0));
+  private static final List<String> BOTH_ARTIFACTS_REVERSED =
+      Arrays.asList(OTHER_ARTIFACTS.get(0), UDF_ARTIFACTS.get(0));
+
   @DataProvider(name = "conflictingUdfDeclarations")
   public Object[][] conflictingUdfDeclarations() {
     CoralViewUdf upper = CoralViewUdf.of("Fn", UDF_CLASS, UDF_ARTIFACTS);
@@ -1344,7 +1356,11 @@ public class NativeViewTrinoTranslationTest {
         // the same class with different artifacts, in both orders
         { new CoralViewUdf[] { upper, sameClassOtherArtifacts } },
 
-        { new CoralViewUdf[] { sameClassOtherArtifacts, upper } } };
+        { new CoralViewUdf[] { sameClassOtherArtifacts, upper } },
+
+        // the same class with the same two artifacts in a different order
+        { new CoralViewUdf[] { CoralViewUdf.of("Fn", UDF_CLASS, BOTH_ARTIFACTS), CoralViewUdf.of("fn", UDF_CLASS,
+            BOTH_ARTIFACTS_REVERSED) } } };
   }
 
   /**

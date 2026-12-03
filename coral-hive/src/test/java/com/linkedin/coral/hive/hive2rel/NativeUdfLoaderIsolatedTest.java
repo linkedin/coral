@@ -26,6 +26,7 @@ import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
 import org.apache.hadoop.hive.metastore.api.Table;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralCatalog;
@@ -85,6 +86,42 @@ public class NativeUdfLoaderIsolatedTest {
       assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
     }
     assertRecordedLoadersClosed();
+  }
+
+  @DataProvider(name = "conflictingFixtureDeclarations")
+  public Object[][] conflictingFixtureDeclarations() {
+    List<String> coordinate = Collections.singletonList(NativeUdfArtifactFixture.COORDINATE);
+    CoralViewUdf lower = CoralViewUdf.of("fixture_fn", NativeUdfArtifactFixture.WORKING_UDF, coordinate);
+    CoralViewUdf upper = CoralViewUdf.of("Fixture_Fn", NativeUdfArtifactFixture.STATIC_MARKED_UDF, coordinate);
+    return new Object[][] { { new CoralViewUdf[] { lower, upper } }, { new CoralViewUdf[] { upper, lower } } };
+  }
+
+  /**
+   * Case-conflicting declarations of artifact-backed UDFs are rejected as invalid metadata before either UDF is loaded:
+   * no fixture class is initialized or inferred.
+   */
+  @Test(dataProvider = "conflictingFixtureDeclarations")
+  public void testConflictingDeclarationsLoadNoUdf(CoralViewUdf[] declarations) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT fixture_fn(x) AS y FROM base", struct("y:int"), declarations);
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_METADATA, EXPAND, ROOT);
+    }
+    assertEquals(UdfLoaderRecorder.recordedCount(), 0, "a conflicting fixture UDF was loaded");
+  }
+
+  /** Control: a single declaration of the statically marked UDF loads it, so the marker observes class loading. */
+  @Test
+  public void testStaticMarkerObservesLoading() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, rootCalling(NativeUdfArtifactFixture.STATIC_MARKED_UDF))) {
+      RelNode rel = request.expand();
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
+    }
+    assertTrue(UdfLoaderRecorder.recordedCount() > 0, "the static marker did not observe loading");
   }
 
   @Test
