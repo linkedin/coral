@@ -46,37 +46,10 @@ tasks.register('nativeViewSoakTest', Test) {
   forkEvery = 1
   jvmArgs = test.jvmArgs
   systemProperties = test.systemProperties
-  // The soak loads a fixture UDF from a filesystem-only Ivy repository (see NativeUdfArtifactFixture).
+  // The soak declares a fixture UDF from a filesystem-only Ivy repository (see NativeUdfArtifactFixture), which native
+  // views must never load.
   def ivyRoot = layout.buildDirectory.dir('native-udf-ivy').get().asFile
   environment 'IVY_SETTINGS_LOCATION', new File(ivyRoot, 'ivysettings.xml').absolutePath
   environment 'IVY_CACHE_DIR', new File(ivyRoot, 'cache').absolutePath
   systemProperty 'native.udf.ivy.root', ivyRoot.absolutePath
-}
-
-// Native-view UDF tests that resolve a fixture UDF JAR from a filesystem-only Ivy repository and check the Spark,
-// Trino and Avro outputs. The Ivy settings are read from the environment, so these run in their own forked JVMs.
-def udfLoaderTestPattern = '**/*UdfLoaderIsolatedTest*'
-
-test {
-  exclude udfLoaderTestPattern
-}
-
-def nativeUdfLoaderTest = tasks.register('nativeUdfLoaderTest', Test) {
-  description = 'Runs native-view UDF emission tests against a local Ivy fixture repository.'
-  group = 'verification'
-  testClassesDirs = sourceSets.test.output.classesDirs
-  classpath = sourceSets.test.runtimeClasspath
-  useTestNG()
-  include udfLoaderTestPattern
-  forkEvery = 1
-  jvmArgs = test.jvmArgs
-  systemProperties = test.systemProperties
-  def ivyRoot = layout.buildDirectory.dir('native-udf-ivy').get().asFile
-  environment 'IVY_SETTINGS_LOCATION', new File(ivyRoot, 'ivysettings.xml').absolutePath
-  environment 'IVY_CACHE_DIR', new File(ivyRoot, 'cache').absolutePath
-  systemProperty 'native.udf.ivy.root', ivyRoot.absolutePath
-}
-
-tasks.named('check') {
-  dependsOn nativeUdfLoaderTest
 }

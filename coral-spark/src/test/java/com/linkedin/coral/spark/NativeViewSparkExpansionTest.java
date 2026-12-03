@@ -17,10 +17,6 @@ import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.function.Function;
 
-import org.apache.calcite.sql.type.OperandTypes;
-import org.apache.calcite.sql.type.ReturnTypes;
-import org.apache.calcite.sql.type.SqlTypeFamily;
-import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -31,7 +27,6 @@ import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
 import com.linkedin.coral.spark.containers.SparkUDFInfo;
-import com.linkedin.coral.spark.transformers.TransportUDFTransformer.ScalaVersion;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
@@ -45,40 +40,15 @@ import static org.testng.Assert.*;
  * Spark session exists on this classpath, so nothing may depend on one.
  */
 public class NativeViewSparkExpansionTest {
-  // Mapped by CoralToSparkSqlCallConverter to a transport UDF with only a Scala 2.11 artifact.
-  private static final String TRANSPORT_HIVE_CLASS = "com.linkedin.coral.hive.hive2rel.CoralTestUDF";
-  private static final String TRANSPORT_SPARK_CLASS = "com.linkedin.coral.spark.CoralTestUDF";
-  private static final String TRANSPORT_ARTIFACT_2_11 =
-      "ivy://com.linkedin.coral.spark.CoralTestUDF?classifier=spark_2.11";
-  private static final String CUSTOM_CLASS = "com.linkedin.coral.spark.NativeViewSparkTestUdf";
-  private static final String OTHER_CUSTOM_CLASS = "com.linkedin.coral.spark.OtherNativeViewSparkTestUdf";
-  private static final String UNSUPPORTED_CLASS = "com.linkedin.coral.hive.hive2rel.CoralTestUnsupportedUDF";
-  private static final List<String> CUSTOM_ARTIFACTS =
-      Collections.singletonList("ivy://com.example:native-spark-udf:1.0");
-
   private static final CoralObjectId ROOT = id("oh", "db1", "root");
   private static final CoralObjectId CHILD = id("oh", "db1", "child");
   private static final CoralObjectId BASE = id("oh", "db1", "base");
 
-  @BeforeClass
-  public void registerUdfs() {
-    TestUtils.registerTestUdfOnce(TRANSPORT_HIVE_CLASS, ReturnTypes.BOOLEAN,
-        OperandTypes.family(SqlTypeFamily.INTEGER));
-    TestUtils.registerTestUdfOnce(CUSTOM_CLASS, ReturnTypes.INTEGER, OperandTypes.family(SqlTypeFamily.INTEGER));
-    TestUtils.registerTestUdfOnce(OTHER_CUSTOM_CLASS, ReturnTypes.INTEGER, OperandTypes.family(SqlTypeFamily.INTEGER));
-    TestUtils.registerTestUdfOnce(UNSUPPORTED_CLASS, ReturnTypes.INTEGER, OperandTypes.family(SqlTypeFamily.INTEGER));
-  }
-
-  private static SparkViewExpansion expand(NativeViewTestCatalog provider, NativeCoralView root,
-      Function<CoralObjectId, Optional<CoralObjectId>> mapper, Optional<ScalaVersion> scalaVersion) {
-    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
-      return CoralSpark.expandNativeView(request, mapper, scalaVersion);
-    }
-  }
-
   private static SparkViewExpansion expand(NativeViewTestCatalog provider, NativeCoralView root,
       Function<CoralObjectId, Optional<CoralObjectId>> mapper) {
-    return expand(provider, root, mapper, Optional.<ScalaVersion> empty());
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      return CoralSpark.expandNativeView(request, mapper, Optional.empty());
+    }
   }
 
   private static Function<CoralObjectId, Optional<CoralObjectId>> mapping(CoralObjectId... sourceTargetPairs) {
@@ -346,13 +316,13 @@ public class NativeViewSparkExpansionTest {
     }
   }
 
-  /** Built-ins need neither a Scala runtime line nor registration metadata; unused declarations are omitted. */
+  /** Built-ins need neither a Scala runtime line nor registration metadata. */
   @Test
   public void testBuiltinsNeedNoRuntimeOrUdfMetadata() {
     NativeViewTestCatalog provider = new NativeViewTestCatalog();
     provider.put(BASE, table(BASE, "x:int", "y:string"));
-    NativeCoralView root = localView(ROOT, "SELECT lower(y) AS ly, abs(x) AS ax FROM base",
-        struct("ly:string", "ax:int"), CoralViewUdf.of("unused_fn", CUSTOM_CLASS, CUSTOM_ARTIFACTS));
+    NativeCoralView root =
+        localView(ROOT, "SELECT lower(y) AS ly, abs(x) AS ax FROM base", struct("ly:string", "ax:int"));
 
     SparkViewExpansion expansion = expand(provider, root, baseToSparkCatalog());
 
@@ -360,73 +330,57 @@ public class NativeViewSparkExpansionTest {
     assertTrue(expansion.getUdfs().isEmpty());
   }
 
-  /** A custom Hive UDF used twice in a child that the root reads twice yields one registration requirement. */
+  /**
+   * The coalesce_struct UDF that Spark's extract_union rewrite needs, used twice in a child that the root reads twice,
+   * is required once.
+   */
   @Test
-  public void testCustomUdfRequirementIsDeduplicatedAcrossNestedCalls() {
+  public void testGeneratedUdfRequirementIsDeduplicatedAcrossNestedCalls() {
     NativeViewTestCatalog provider = new NativeViewTestCatalog();
     provider.put(BASE, table(BASE, "x:int"));
-    provider.add(CHILD, localView(CHILD, "SELECT my_fn(x) AS v, my_fn(x + 1) AS w, x FROM base",
-        struct("v:int", "w:int", "x:int"), CoralViewUdf.of("my_fn", CUSTOM_CLASS, CUSTOM_ARTIFACTS)));
-    NativeCoralView root =
-        localView(ROOT, "SELECT a.v, b.w FROM child a JOIN child b ON a.x = b.x", struct("v:int", "w:int"));
+    provider.add(CHILD,
+        localView(CHILD,
+            "SELECT extract_union(named_struct('tag', 0, 'field0', x)) AS v, "
+                + "extract_union(named_struct('tag', 0, 'field0', x + 1)) AS w, x FROM base",
+            struct("v:struct<tag_0:int>", "w:struct<tag_0:int>", "x:int")));
+    NativeCoralView root = localView(ROOT, "SELECT a.v, b.w FROM child a JOIN child b ON a.x = b.x",
+        struct("v:struct<tag_0:int>", "w:struct<tag_0:int>"));
 
     SparkViewExpansion expansion = expand(provider, root, baseToSparkCatalog());
 
     assertEquals(expansion.getUdfs().size(), 1, expansion.getUdfs().toString());
     SparkUDFInfo udf = expansion.getUdfs().get(0);
-    assertEquals(udf.getClassName(), CUSTOM_CLASS);
+    assertEquals(udf.getClassName(), "com.linkedin.coalescestruct.GenericUDFCoalesceStruct");
+    assertEquals(udf.getFunctionName(), "coalesce_struct");
     assertEquals(udf.getUdfType(), SparkUDFInfo.UDFTYPE.HIVE_CUSTOM_UDF);
-    assertEquals(udf.getArtifactoryUrls(), Collections.singletonList(URI.create(CUSTOM_ARTIFACTS.get(0))));
-    assertTrue(expansion.getSql().contains(udf.getFunctionName() + "("), expansion.getSql());
+    assertEquals(udf.getArtifactoryUrls(),
+        Collections.singletonList(URI.create("ivy://com.linkedin.coalesce-struct:coalesce-struct-impl:+")));
+    assertTrue(expansion.getSql().contains("coalesce_struct(named_struct("), expansion.getSql());
   }
 
-  @Test
-  public void testTransportUdfUsesTheExplicitScalaRuntime() {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog();
-    provider.put(BASE, table(BASE, "x:int"));
-    NativeCoralView root = localView(ROOT, "SELECT lt(x) AS flag FROM base", struct("flag:boolean"),
-        CoralViewUdf.of("lt", TRANSPORT_HIVE_CLASS, CUSTOM_ARTIFACTS));
-
-    SparkViewExpansion expansion = expand(provider, root, baseToSparkCatalog(), Optional.of(ScalaVersion.SCALA_2_11));
-
-    assertEquals(expansion.getUdfs().size(), 1);
-    SparkUDFInfo udf = expansion.getUdfs().get(0);
-    assertEquals(udf.getClassName(), TRANSPORT_SPARK_CLASS);
-    assertEquals(udf.getUdfType(), SparkUDFInfo.UDFTYPE.TRANSPORTABLE_UDF);
-    assertEquals(udf.getArtifactoryUrls(), Collections.singletonList(URI.create(TRANSPORT_ARTIFACT_2_11)));
-    assertTrue(expansion.getSql().contains(udf.getFunctionName() + "(base.x)"), expansion.getSql());
+  @DataProvider(name = "declaringViews")
+  public Object[][] declaringViews() {
+    return new Object[][] { { false, new CoralObjectId[] { ROOT } }, { true, new CoralObjectId[] { ROOT, CHILD } } };
   }
 
-  /** Two views bind the same authored name to different custom classes, which Spark would emit under one name. */
-  @Test
-  public void testConflictingRequirementsForOneEmittedNameFail() {
+  /** A root or child that declares a function is unsupported before any base table is mapped. */
+  @Test(dataProvider = "declaringViews")
+  public void testFunctionDeclarationsAreUnsupported(boolean inChild, CoralObjectId[] path) {
+    CoralViewUdf declared = CoralViewUdf.of("abs", "com.example.DeclaredUdf",
+        Collections.singletonList("ivy://com.example:declared-udf:1.0"));
     NativeViewTestCatalog provider = new NativeViewTestCatalog();
     provider.put(BASE, table(BASE, "x:int"));
-    provider.add(CHILD, localView(CHILD, "SELECT fn(x) AS v FROM base", struct("v:int"),
-        CoralViewUdf.of("fn", CUSTOM_CLASS, CUSTOM_ARTIFACTS)));
-    NativeCoralView root = localView(ROOT, "SELECT fn(v) AS w FROM child", struct("w:int"),
-        CoralViewUdf.of("fn", OTHER_CUSTOM_CLASS, CUSTOM_ARTIFACTS));
+    provider.add(CHILD, inChild ? localView(CHILD, "SELECT abs(x) AS x FROM base", struct("x:int"), declared)
+        : localView(CHILD, "SELECT x FROM base", struct("x:int")));
+    NativeCoralView root = inChild ? localView(ROOT, "SELECT x FROM child", struct("x:int"))
+        : localView(ROOT, "SELECT abs(x) AS x FROM child", struct("x:int"), declared);
+    List<CoralObjectId> mapped = new ArrayList<>();
 
-    NativeViewResolutionException e = expectNativeFailure(() -> expand(provider, root, baseToSparkCatalog()));
-    assertEquals(e.getCategory(), EMISSION);
-    assertEquals(e.getStage(), EMIT_SPARK);
-    assertEquals(e.getIdentityPath().get(0), ROOT);
-  }
-
-  /** Spark function names are case-insensitive, so Duck and duck bound to different classes conflict. */
-  @Test
-  public void testCaseInsensitiveConflictingRequirementsFail() {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog();
-    provider.put(BASE, table(BASE, "x:int"));
-    provider.add(CHILD, localView(CHILD, "SELECT duck(x) AS v FROM base", struct("v:int"),
-        CoralViewUdf.of("duck", CUSTOM_CLASS, CUSTOM_ARTIFACTS)));
-    NativeCoralView root = localView(ROOT, "SELECT Duck(v) AS w FROM child", struct("w:int"),
-        CoralViewUdf.of("Duck", OTHER_CUSTOM_CLASS, CUSTOM_ARTIFACTS));
-
-    NativeViewResolutionException e = expectNativeFailure(() -> expand(provider, root, baseToSparkCatalog()));
-    assertEquals(e.getCategory(), EMISSION);
-    assertEquals(e.getStage(), EMIT_SPARK);
-    assertEquals(e.getIdentityPath().get(0), ROOT);
+    assertFailure(expectNativeFailure(() -> expand(provider, root, source -> {
+      mapped.add(source);
+      return Optional.of(id("spark_catalog", "db", "base"));
+    })), UNSUPPORTED, EXPAND, path);
+    assertEquals(mapped, Collections.emptyList());
   }
 
   /** The invalid target is built inside the mapper, so a carrier that rejects it is also an emission failure. */
@@ -439,38 +393,6 @@ public class NativeViewSparkExpansionTest {
     NativeViewResolutionException e = expectNativeFailure(() -> expand(provider, root,
         source -> Optional.of(CoralObjectId.of("spark_catalog", Collections.singletonList(""), "base"))));
     assertEquals(e.getCategory(), EMISSION);
-    assertEquals(e.getStage(), EMIT_SPARK);
-    assertEquals(e.getIdentityPath().get(0), ROOT);
-  }
-
-  /** Without a Spark session, a matched transport UDF needs an explicit runtime line with an artifact mapping. */
-  @Test
-  public void testTransportUdfWithoutUsableScalaRuntimeIsUnsupported() {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog();
-    provider.put(BASE, table(BASE, "x:int"));
-    NativeCoralView root = localView(ROOT, "SELECT lt(x) AS flag FROM base", struct("flag:boolean"),
-        CoralViewUdf.of("lt", TRANSPORT_HIVE_CLASS, CUSTOM_ARTIFACTS));
-
-    // No runtime line supplied, and a runtime line with no artifact for this transport UDF.
-    for (Optional<ScalaVersion> scalaVersion : Arrays.asList(Optional.<ScalaVersion> empty(),
-        Optional.of(ScalaVersion.SCALA_2_12))) {
-      NativeViewResolutionException e =
-          expectNativeFailure(() -> expand(provider, root, baseToSparkCatalog(), scalaVersion));
-      assertEquals(e.getCategory(), UNSUPPORTED, "scala " + scalaVersion);
-      assertEquals(e.getStage(), EMIT_SPARK, "scala " + scalaVersion);
-      assertEquals(e.getIdentityPath().get(0), ROOT);
-    }
-  }
-
-  @Test
-  public void testUnsupportedHiveUdfFailsEmission() {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog();
-    provider.put(BASE, table(BASE, "x:int"));
-    NativeCoralView root = localView(ROOT, "SELECT bad(x) AS v FROM base", struct("v:int"),
-        CoralViewUdf.of("bad", UNSUPPORTED_CLASS, CUSTOM_ARTIFACTS));
-
-    NativeViewResolutionException e = expectNativeFailure(() -> expand(provider, root, baseToSparkCatalog()));
-    assertEquals(e.getCategory(), UNSUPPORTED);
     assertEquals(e.getStage(), EMIT_SPARK);
     assertEquals(e.getIdentityPath().get(0), ROOT);
   }

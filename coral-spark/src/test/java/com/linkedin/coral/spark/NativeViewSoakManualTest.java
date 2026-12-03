@@ -44,7 +44,9 @@ import static org.testng.Assert.*;
 /**
  * Opt-in resource soak for native view resolution, run only by {@code :coral-spark:nativeViewSoakTest} (not by
  * {@code check}). In one warmed JVM it records idle noise, then equal batches of successful Spark/Trino/Avro
- * requests (including a UDF loaded from a local artifact) and every failure kind, sampling post-GC heap, live threads, threads started since the warmed baseline and open file
+ * requests (including type-dependent rewrites and a target-generated UDF requirement) and every failure kind, including
+ * declared and unknown functions, which load no UDF from the local artifact repository, sampling post-GC heap, live
+ * threads, threads started since the warmed baseline and open file
  * descriptors after each batch. The raw series is written to {@code build/reports/native-view-soak.csv}. A
  * missing counter or a trend that does not settle within the idle noise fails the run.
  */
@@ -87,7 +89,7 @@ public class NativeViewSoakManualTest {
     Sample last = batches.get(BATCHES - 1);
     assertTrue(finalRequestSucceeded, "a valid request must succeed after the failure batches");
     for (Sample batch : batches) {
-      assertTrue(batch.artifactLoads > 0, "the local UDF artifact path was not exercised: " + batch);
+      assertEquals(batch.artifactLoads, 0, "a native view loaded a UDF from its artifact: " + batch);
     }
     assertTrue(last.heap - secondHalfStart.heap <= tolerance, "post-GC heap kept growing: " + batches);
     assertTrue(last.threads <= idle.get(0).threads, "live threads grew: " + batches);
@@ -98,12 +100,14 @@ public class NativeViewSoakManualTest {
   private static void runBatch() {
     for (int i = 0; i < REQUESTS_PER_KIND; i++) {
       assertTrue(successfulRequest());
-      assertEquals(resolveAll(provider(), udfRoot(NativeUdfArtifactFixture.WORKING_UDF)), 3);
+      assertEquals(
+          resolveAll(provider(), localView(ROOT, TYPE_DEPENDENT_SQL, struct("u:struct<tag_0:int>", "s:string"))), 3);
       expectTyped(INVALID_METADATA, LOOKUP,
           () -> resolveAll(provider().put(BASE, new MetadataTable(BASE, PrimitiveType.of(CoralTypeKind.INT, true))),
               root("SELECT x FROM child")));
       expectTyped(INVALID_SQL, PARSE, () -> resolveAll(provider(), root("SELECT FROM WHERE")));
-      expectTyped(TRANSLATION, EXPAND, () -> resolveAll(provider(), udfRoot(NativeUdfArtifactFixture.FAILING_UDF)));
+      expectTyped(UNSUPPORTED, EXPAND, () -> resolveAll(provider(), declaringRoot()));
+      expectTyped(UNSUPPORTED, EXPAND, () -> resolveAll(provider(), root("SELECT fixture_fn(x) AS x FROM child")));
       expectTyped(EMISSION, EMIT_SPARK, () -> {
         try (NativeViewResolution request = NativeViewResolution.open(provider(), ROOT, root("SELECT x FROM child"))) {
           CoralSpark.expandNativeView(request, source -> Optional.<CoralObjectId> empty(), Optional.empty());
@@ -133,9 +137,14 @@ public class NativeViewSoakManualTest {
     assertEquals(e.getStage(), stage, String.valueOf(e));
   }
 
-  private static NativeCoralView udfRoot(String udfClass) {
-    return localView(ROOT, "SELECT fixture_fn(x) AS x FROM child", struct("x:int"),
-        CoralViewUdf.of("fixture_fn", udfClass, Collections.singletonList(NativeUdfArtifactFixture.COORDINATE)));
+  /** Spark's extract_union rewrite requires coalesce_struct; Trino's concat casts its integer operand. */
+  private static final String TYPE_DEPENDENT_SQL =
+      "SELECT extract_union(named_struct('tag', 0, 'field0', x)) AS u, " + "concat(x, 'k') AS s FROM child";
+
+  /** A root declaring the fixture UDF from its local artifact, which a native view does not support. */
+  private static NativeCoralView declaringRoot() {
+    return localView(ROOT, "SELECT fixture_fn(x) AS x FROM child", struct("x:int"), CoralViewUdf.of("fixture_fn",
+        NativeUdfArtifactFixture.WORKING_UDF, Collections.singletonList(NativeUdfArtifactFixture.COORDINATE)));
   }
 
   private static boolean successfulRequest() {

@@ -7,6 +7,7 @@ package com.linkedin.coral.hive.hive2rel;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -30,6 +31,7 @@ import com.linkedin.coral.common.catalog.TableType;
 import com.linkedin.coral.common.types.CoralDataType;
 import com.linkedin.coral.common.types.CoralTypeKind;
 import com.linkedin.coral.common.types.PrimitiveType;
+import com.linkedin.coral.common.types.StructType;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
@@ -226,6 +228,7 @@ public class NativeViewFailureTest {
     try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
       NativeViewResolutionException e = expectNativeFailure(request::expand);
       assertFailure(e, UNSUPPORTED, EXPAND, ROOT, CHILD);
+      assertTrue(e.getMessage().contains("dialect"), e.getMessage());
     }
   }
 
@@ -302,30 +305,120 @@ public class NativeViewFailureTest {
     }
   }
 
-  @Test
-  public void testUndeclaredFunctionIsUnsupported() throws Exception {
-    NativeViewTestCatalog provider = chain();
-    NativeCoralView root = localView(ROOT, "SELECT no_such_native_fn(x) AS x FROM base", struct("x:int"));
+  private static final String SECRET_COORDINATE = "ivy://com.example.coral_secret_9k2w:declared-udf:1.0";
+  private static final String SECRET_CLASS = "com.example.coral_secret_9k2w.DeclaredUdf";
 
-    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
-      NativeViewResolutionException e = expectNativeFailure(request::expand);
-      assertFailure(e, UNSUPPORTED, EXPAND, ROOT);
+  /** A native definition of {@code id} with opaque view properties of the shape a legacy DALI view carries. */
+  private static NativeCoralView withLegacyShapedProperties(CoralObjectId id, String sql, StructType stored) {
+    Map<String, String> properties = new HashMap<>();
+    properties.put("functions", "no_such_native_fn:" + SECRET_CLASS);
+    properties.put("dependencies", SECRET_COORDINATE);
+    return NativeCoralView.of(id, stored, properties,
+        CoralViewDefinition.of(sql, SPARK, id.getCatalog(), id.getNamespace(), Collections.<CoralViewUdf> emptyList()));
+  }
+
+  /** Asserts neither the message of {@code e} nor of any of its causes names the declared class or coordinates. */
+  private static void assertNoDeclarationDetails(Throwable e) {
+    for (Throwable t = e; t != null; t = t.getCause()) {
+      String message = String.valueOf(t.getMessage());
+      assertFalse(message.contains("coral_secret_9k2w"), message);
+      assertFalse(message.contains("ivy://"), message);
     }
   }
 
-  /** A declared UDF whose implementation cannot be loaded (no artifacts, so no network resolution). */
-  @Test
-  public void testUdfLoadingFailureIsTypedAndPreservesCause() throws Exception {
+  @DataProvider(name = "unknownFunctions")
+  public Object[][] unknownFunctions() {
+    return new Object[][] {
+        // in the root, and in a child
+        { false, false, new CoralObjectId[] { ROOT } }, { true, false, new CoralObjectId[] { ROOT, CHILD } },
+
+        // also when the definition carries opaque properties naming the function as a legacy view would
+        { false, true, new CoralObjectId[] { ROOT } }, { true, true, new CoralObjectId[] { ROOT, CHILD } } };
+  }
+
+  /**
+   * A function that is neither built in nor statically registered is unsupported in the view that calls it, without
+   * suggesting that a view can declare one, even when its opaque properties name the function and its artifact.
+   */
+  @Test(dataProvider = "unknownFunctions")
+  public void testUnknownFunctionIsUnsupported(boolean inChild, boolean legacyShapedProperties, CoralObjectId[] path)
+      throws Exception {
     NativeViewTestCatalog provider = chain();
-    NativeCoralView root = localView(ROOT, "SELECT missing_fn(x) AS x FROM base", struct("x:int"), CoralViewUdf
-        .of("missing_fn", "com.linkedin.coral.hive.hive2rel.NoSuchNativeViewUdf", Collections.<String> emptyList()));
+    CoralObjectId owner = inChild ? CHILD : ROOT;
+    String sql = "SELECT no_such_native_fn(x) AS x FROM " + (inChild ? "base" : "child");
+    NativeCoralView view = legacyShapedProperties ? withLegacyShapedProperties(owner, sql, struct("x:int"))
+        : localView(owner, sql, struct("x:int"));
+    provider.add(owner, view);
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, rootOf(provider))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, UNSUPPORTED, EXPAND, path);
+      assertFalse(e.getMessage().contains("declared"), e.getMessage());
+      assertNoDeclarationDetails(e);
+    }
+  }
+
+  private static final CoralViewUdf DECLARED =
+      CoralViewUdf.of("declared_fn", SECRET_CLASS, Collections.singletonList(SECRET_COORDINATE));
+
+  @DataProvider(name = "nativeDeclarations")
+  public Object[][] nativeDeclarations() {
+    return new Object[][] {
+        // a declared function called by the root, and by a child
+        { false, "SELECT declared_fn(x) AS x FROM child", null, new CoralObjectId[] { ROOT } },
+
+        { true, "SELECT declared_fn(x) AS x FROM base", null, new CoralObjectId[] { ROOT, CHILD } },
+
+        // a declaration does not become acceptable because only built-ins are called, or nothing at all
+        { true, "SELECT abs(x) AS x FROM base", null, new CoralObjectId[] { ROOT, CHILD } },
+
+        { true, "SELECT x FROM base", null, new CoralObjectId[] { ROOT, CHILD } },
+
+        // declarations are checked before the definition is parsed, and before its dialect
+        { true, "SELECT FROM WHERE", null, new CoralObjectId[] { ROOT, CHILD } },
+
+        { true, "SELECT x FROM base", "trino", new CoralObjectId[] { ROOT, CHILD } } };
+  }
+
+  /**
+   * A native definition that declares functions is unsupported in the view that declares them, before its dialect or
+   * SQL is examined and whatever it calls, without naming the declaration; its replay fails the same way without
+   * reading anything again.
+   */
+  @Test(dataProvider = "nativeDeclarations")
+  public void testNativeFunctionDeclarationsAreUnsupported(boolean inChild, String sql, String dialect,
+      CoralObjectId[] path) throws Exception {
+    NativeViewTestCatalog provider = chain();
+    CoralObjectId owner = inChild ? CHILD : ROOT;
+    provider.add(owner, view(owner, sql, dialect == null ? SPARK : dialect, "oh", Collections.singletonList("db1"),
+        struct("x:int"), DECLARED));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, rootOf(provider))) {
+      NativeViewResolutionException first = expectNativeFailure(request::expand);
+      assertFailure(first, UNSUPPORTED, EXPAND, path);
+      assertFalse(first.getMessage().contains("dialect"), first.getMessage());
+      assertNoDeclarationDetails(first);
+      int reads = provider.totalReads();
+
+      assertSameFailure(expectNativeFailure(request::expand), first);
+      assertEquals(provider.totalReads(), reads);
+    }
+  }
+
+  /** A child that declares functions is unsupported also when it is read by a correlated subquery. */
+  @Test
+  public void testNativeFunctionDeclarationsAreUnsupportedInACorrelatedChild() throws Exception {
+    NativeViewTestCatalog provider = chain();
+    provider.add(CHILD, localView(CHILD, "SELECT x FROM base", struct("x:int"), DECLARED));
+    NativeCoralView root =
+        localView(ROOT, "SELECT x FROM base b WHERE EXISTS (SELECT 1 FROM child c WHERE c.x = b.x)", struct("x:int"));
+    provider.add(ROOT, root);
 
     try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
       NativeViewResolutionException e = expectNativeFailure(request::expand);
-      assertFailure(e, TRANSLATION, EXPAND, ROOT);
-      assertNotNull(e.getCause());
+      assertFailure(e, UNSUPPORTED, EXPAND, ROOT, CHILD);
+      assertNoDeclarationDetails(e);
     }
-    assertCleanRequest(provider, rootOf(provider));
   }
 
   @Test

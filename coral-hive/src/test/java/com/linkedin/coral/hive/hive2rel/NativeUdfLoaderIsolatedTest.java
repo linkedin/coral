@@ -5,7 +5,6 @@
  */
 package com.linkedin.coral.hive.hive2rel;
 
-import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -35,7 +34,6 @@ import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.CoralViewUdf;
 import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.NativeCoralView;
-import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunction;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
@@ -45,9 +43,9 @@ import static org.testng.Assert.*;
 
 
 /**
- * Runs in a forked JVM through the {@code nativeUdfLoaderTest} task. A declared UDF that is not statically
- * registered is resolved from a local Ivy repository and loaded in a request-owned class loader, which must be
- * closed when the request ends, whether type inference succeeded or the UDF failed to initialize.
+ * Runs in a forked JVM through the {@code nativeUdfLoaderTest} task, against a local Ivy repository. Legacy Hive views
+ * resolve the UDFs their table properties name from their artifacts as before; a native view resolves no artifact
+ * and loads no UDF class, whether it declares one or calls a name a legacy view resolved.
  */
 public class NativeUdfLoaderIsolatedTest {
   private static final CoralObjectId ROOT = id("oh", "db1", "root");
@@ -63,134 +61,59 @@ public class NativeUdfLoaderIsolatedTest {
     UdfLoaderRecorder.clear();
   }
 
-  private static NativeCoralView rootCalling(String udfClass) {
-    return localView(ROOT, "SELECT fixture_fn(x) AS y FROM base", struct("y:int"),
-        CoralViewUdf.of("fixture_fn", udfClass, Collections.singletonList(NativeUdfArtifactFixture.COORDINATE)));
-  }
+  @DataProvider(name = "nativeDeclarations")
+  public Object[][] nativeDeclarations() {
+    return new Object[][] {
+        // a class whose loading the fixture records, from its artifact
+        { NativeUdfArtifactFixture.STATIC_MARKED_UDF, NativeUdfArtifactFixture.COORDINATE },
 
-  private static void assertRecordedLoadersClosed() {
-    assertTrue(UdfLoaderRecorder.recordedCount() > 0, "the fixture UDF was never loaded from its artifact");
-    for (ClassLoader loader : UdfLoaderRecorder.loaders()) {
-      assertTrue(loader instanceof URLClassLoader, String.valueOf(loader));
-      assertNull(loader.getResource(NativeUdfArtifactFixture.WORKING_RESOURCE), "loader still open: " + loader);
-    }
-  }
-
-  @Test
-  public void testLoaderIsClosedAfterSuccessfulInference() {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
-
-    try (NativeViewResolution request =
-        NativeViewResolution.open(provider, ROOT, rootCalling(NativeUdfArtifactFixture.WORKING_UDF))) {
-      RelNode rel = request.expand();
-      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
-    }
-    assertRecordedLoadersClosed();
-  }
-
-  @DataProvider(name = "conflictingFixtureDeclarations")
-  public Object[][] conflictingFixtureDeclarations() {
-    List<String> coordinate = Collections.singletonList(NativeUdfArtifactFixture.COORDINATE);
-    CoralViewUdf lower = CoralViewUdf.of("fixture_fn", NativeUdfArtifactFixture.WORKING_UDF, coordinate);
-    CoralViewUdf upper = CoralViewUdf.of("Fixture_Fn", NativeUdfArtifactFixture.STATIC_MARKED_UDF, coordinate);
-    return new Object[][] { { new CoralViewUdf[] { lower, upper } }, { new CoralViewUdf[] { upper, lower } } };
+        // an artifact that cannot be resolved, whose coordinates must not be logged
+        { "nativeudf.MissingUdf", "ivy://com.example.coral_secret_artifact_5q2:missing-udf:1.0" } };
   }
 
   /**
-   * Case-conflicting declarations of artifact-backed UDFs are rejected as invalid metadata before either UDF is loaded:
-   * no fixture class is initialized or inferred.
+   * A native definition that declares a function is unsupported before any artifact is resolved or class loaded, and
+   * its coordinates are not logged. The same artifact failure through a legacy view still logs as before, which proves
+   * the capture sees the resolver's diagnostics.
    */
-  @Test(dataProvider = "conflictingFixtureDeclarations")
-  public void testConflictingDeclarationsLoadNoUdf(CoralViewUdf[] declarations) {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
-    NativeCoralView root = localView(ROOT, "SELECT fixture_fn(x) AS y FROM base", struct("y:int"), declarations);
-
-    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
-      assertFailure(expectNativeFailure(request::expand), INVALID_METADATA, EXPAND, ROOT);
-    }
-    assertEquals(UdfLoaderRecorder.recordedCount(), 0, "a conflicting fixture UDF was loaded");
-  }
-
-  /** Control: a single declaration of the statically marked UDF loads it, so the marker observes class loading. */
-  @Test
-  public void testStaticMarkerObservesLoading() {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
-
-    try (NativeViewResolution request =
-        NativeViewResolution.open(provider, ROOT, rootCalling(NativeUdfArtifactFixture.STATIC_MARKED_UDF))) {
-      RelNode rel = request.expand();
-      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
-    }
-    assertTrue(UdfLoaderRecorder.recordedCount() > 0, "the static marker did not observe loading");
-  }
-
-  @Test
-  public void testLoaderIsClosedAfterInitializeFailure() {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
-
-    try (NativeViewResolution request =
-        NativeViewResolution.open(provider, ROOT, rootCalling(NativeUdfArtifactFixture.FAILING_UDF))) {
-      NativeViewResolutionException e = expectNativeFailure(request::expand);
-      assertFailure(e, TRANSLATION, EXPAND, ROOT);
-      assertNotNull(e.getCause());
-    }
-    assertRecordedLoadersClosed();
-  }
-
-  /** An {@link Error} raised by the UDF's initializer, which Coral invokes reflectively, escapes as itself. */
-  @Test
-  public void testUdfInitializerErrorEscapesUnchanged() {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
-
-    try (NativeViewResolution request =
-        NativeViewResolution.open(provider, ROOT, rootCalling(NativeUdfArtifactFixture.ERROR_UDF))) {
-      assertSame(expectThrowable(request::expand), UdfLoaderRecorder.FIXTURE_ERROR);
-    }
-    assertRecordedLoadersClosed();
-  }
-
-  /** An interruption surfacing from the reflectively invoked initializer is terminal and restores the flag. */
-  @Test
-  public void testUdfInitializerInterruptionIsInterrupted() {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
-
-    try (NativeViewResolution request =
-        NativeViewResolution.open(provider, ROOT, rootCalling(NativeUdfArtifactFixture.INTERRUPTED_UDF))) {
-      NativeViewResolutionException e = expectNativeFailure(request::expand);
-      assertEquals(e.getCategory(), INTERRUPTED);
-      assertEquals(e.getStage(), EXPAND);
-      assertEquals(e.getIdentityPath().get(0), ROOT);
-      assertSame(e.getCause(), UdfLoaderRecorder.FIXTURE_INTERRUPTION);
-      assertTrue(Thread.currentThread().isInterrupted(), "the interrupt flag must be restored");
-    } finally {
-      Thread.interrupted();
-    }
-    assertRecordedLoadersClosed();
-  }
-
-  /**
-   * Artifact coordinates can carry credentials, so a native artifact resolution failure must not log them. The same
-   * failure through a legacy view still logs as before, which proves the capture sees the resolver's diagnostics.
-   */
-  @Test
-  public void testNativeArtifactFailureDoesNotLogCoordinates() {
-    String secret = "coral_secret_artifact_5q2";
-    String coordinate = "ivy://com.example." + secret + ":missing-udf:1.0";
-    String udfClass = "nativeudf.MissingUdf";
+  @Test(dataProvider = "nativeDeclarations")
+  public void testNativeDeclarationsLoadNothingAndLogNoCoordinates(String udfClass, String coordinate) {
     NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
     NativeCoralView root = localView(ROOT, "SELECT fixture_fn(x) AS y FROM base", struct("y:int"),
         CoralViewUdf.of("fixture_fn", udfClass, Collections.singletonList(coordinate)));
 
     try (LogCapture logs = new LogCapture()) {
       try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
-        expectNativeFailure(request::expand);
+        assertFailure(expectNativeFailure(request::expand), UNSUPPORTED, EXPAND, ROOT);
       }
-      assertFalse(logs.contains(secret), "native resolution logged an artifact coordinate");
+      assertEquals(UdfLoaderRecorder.recordedCount(), 0, "a declared UDF was loaded");
+      assertFalse(logs.contains(coordinate), "native resolution logged an artifact coordinate");
 
-      expectThrowable(
-          () -> new HiveToRelConverter(legacyCatalogWithDynamicUdf(udfClass, coordinate)).convertView("db", "v"));
-      assertTrue(logs.contains(secret), "control: legacy artifact diagnostics were not captured");
+      expectThrowable(() -> new HiveToRelConverter(legacyCatalogWithDynamicUdf("nativeudf.MissingUdf",
+          "ivy://com.example.coral_secret_artifact_5q2:missing:1.0")).convertView("db", "v"));
+      assertTrue(logs.contains("coral_secret_artifact_5q2"), "control: legacy artifact diagnostics were not captured");
     }
+  }
+
+  /**
+   * An alias that a legacy view resolved dynamically in the same JVM, by its own name or with the view's prefix, stays
+   * unknown to a native view that declares nothing, and loads nothing more.
+   */
+  @Test
+  public void testLegacyDynamicAliasDoesNotLeakIntoNativeViews() {
+    RelNode legacy = new HiveToRelConverter(legacyCatalogWithDynamicUdf()).convertView("db", "v");
+    assertEquals(daliOperators(legacy).size(), 1, RelOptUtil.toString(legacy));
+    int loaded = UdfLoaderRecorder.recordedCount();
+    assertTrue(loaded > 0, "control: the legacy view did not load its UDF");
+
+    for (String name : new String[] { "fixture_fn", "db_v_fixture_fn" }) {
+      NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+      NativeCoralView root = localView(ROOT, "SELECT " + name + "(x) AS y FROM base", struct("y:int"));
+      try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+        assertFailure(expectNativeFailure(request::expand), UNSUPPORTED, EXPAND, ROOT);
+      }
+    }
+    assertEquals(UdfLoaderRecorder.recordedCount(), loaded, "a native view loaded a UDF");
   }
 
   /** A legacy Hive view whose function property names the fixture UDF, loaded dynamically from its artifact. */
@@ -315,125 +238,5 @@ public class NativeUdfLoaderIsolatedTest {
     List<VersionedSqlUserDefinedFunction> operators = daliOperators(rel);
     assertEquals(operators.size(), 1, RelOptUtil.toString(rel));
     assertEquals(operators.get(0).getIvyDependencies(), Collections.singletonList(NativeUdfArtifactFixture.COORDINATE));
-  }
-
-  /** The UDF call that output {@code ordinal} of {@code rel} computes, following projections and casts. */
-  private static RexCall udfCallOf(RelNode rel, int ordinal) {
-    RelNode node = rel;
-    int index = ordinal;
-    while (node instanceof org.apache.calcite.rel.core.Project) {
-      RexNode expression = ((org.apache.calcite.rel.core.Project) node).getProjects().get(index);
-      while (expression instanceof RexCall
-          && !(((RexCall) expression).getOperator() instanceof VersionedSqlUserDefinedFunction)
-          && ((RexCall) expression).getOperands().size() == 1) {
-        expression = ((RexCall) expression).getOperands().get(0);
-      }
-      if (expression instanceof RexCall) {
-        return (RexCall) expression;
-      }
-      index = ((org.apache.calcite.rex.RexInputRef) expression).getIndex();
-      node = node.getInput(0);
-    }
-    throw new AssertionError("no UDF call for output " + ordinal + " in " + RelOptUtil.toString(rel));
-  }
-
-  /** Asserts output {@code ordinal} is a call of {@code name}'s declaration with its arity, artifact and type. */
-  private static void assertUdfCall(RelNode rel, int ordinal, String name, int arity, String coordinate,
-      SqlTypeName type) {
-    String plan = RelOptUtil.toString(rel);
-    RexCall call = udfCallOf(rel, ordinal);
-    assertTrue(call.getOperator() instanceof VersionedSqlUserDefinedFunction, plan);
-    VersionedSqlUserDefinedFunction udf = (VersionedSqlUserDefinedFunction) call.getOperator();
-    assertEquals(call.getOperands().size(), arity, plan);
-    assertEquals(call.getType().getSqlTypeName(), type, plan);
-    assertEquals(udf.getFunctionClassName(), NativeUdfArtifactFixture.WORKING_UDF, plan);
-    assertEquals(udf.getIvyDependencies(), Collections.singletonList(coordinate), plan);
-    assertEquals(udf.getOriginalViewTextFunctionName(), name, plan);
-    assertEquals(rel.getRowType().getFieldList().get(ordinal).getType().getSqlTypeName(), type, plan);
-  }
-
-  @DataProvider(name = "udfArities")
-  public Object[][] udfArities() {
-    return new Object[][] {
-        // each arity alone
-        { "SELECT fn(x) AS a FROM base", new int[] { 1 } }, { "SELECT fn(x, x) AS a FROM base", new int[] { 2 } },
-
-        // both arities of one declaration, in either order
-        { "SELECT fn(x) AS a, fn(x, x) AS b FROM base", new int[] { 1, 2 } },
-
-        { "SELECT fn(x, x) AS a, fn(x) AS b FROM base", new int[] { 2, 1 } } };
-  }
-
-  /**
-   * Calls of one declared artifact UDF with different numbers of operands are each bound with their own arity, alone
-   * or together in either order: every output is the fixture class's INT under its stored name, and every loader
-   * closes.
-   */
-  @Test(dataProvider = "udfArities")
-  public void testCallsOfOneDeclarationWithDifferentAritiesAreBoundSeparately(String sql, int[] arities) {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
-    List<String> stored = new ArrayList<>();
-    for (int i = 0; i < arities.length; i++) {
-      stored.add((char) ('a' + i) + ":int");
-    }
-    NativeCoralView root = localView(ROOT, sql, struct(stored.toArray(new String[0])), CoralViewUdf.of("fn",
-        NativeUdfArtifactFixture.WORKING_UDF, Collections.singletonList(NativeUdfArtifactFixture.COORDINATE)));
-
-    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
-      RelNode rel = request.expand();
-      assertEquals(rel.getRowType().getFieldNames(),
-          arities.length == 1 ? Collections.singletonList("a") : Arrays.asList("a", "b"));
-      for (int i = 0; i < arities.length; i++) {
-        assertUdfCall(rel, i, "fn", arities[i], NativeUdfArtifactFixture.COORDINATE, SqlTypeName.INTEGER);
-      }
-    }
-    assertRecordedLoadersClosed();
-  }
-
-  private static final CoralViewUdf INT_DECLARATION = CoralViewUdf.of("fn_a", NativeUdfArtifactFixture.WORKING_UDF,
-      Collections.singletonList(NativeUdfArtifactFixture.COORDINATE));
-  private static final CoralViewUdf STRING_DECLARATION = CoralViewUdf.of("fn_b", NativeUdfArtifactFixture.WORKING_UDF,
-      Collections.singletonList(NativeUdfArtifactFixture.STRING_COORDINATE));
-
-  @DataProvider(name = "sameClassDeclarations")
-  public Object[][] sameClassDeclarations() {
-    return new Object[][] {
-        // each declaration alone
-        { "SELECT fn_a(x) AS a FROM base", new String[] { "fn_a" } },
-
-        { "SELECT fn_b(x) AS b FROM base", new String[] { "fn_b" } },
-
-        // both, in either order
-        { "SELECT fn_a(x) AS a, fn_b(x) AS b FROM base", new String[] { "fn_a", "fn_b" } },
-
-        { "SELECT fn_b(x) AS b, fn_a(x) AS a FROM base", new String[] { "fn_b", "fn_a" } } };
-  }
-
-  /**
-   * Two declarations of the same class with one operand each, from artifact 1.0, whose class returns INT, and 2.0,
-   * whose class returns STRING: each call is inferred by its own artifact, alone or together in either order, so the
-   * outputs reconcile with the stored INT and STRING columns, and every loader closes.
-   */
-  @Test(dataProvider = "sameClassDeclarations")
-  public void testSameClassAndArityFromDifferentArtifactsKeepTheirOwnTypes(String sql, String[] names) {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
-    List<String> stored = new ArrayList<>();
-    for (String name : names) {
-      stored.add((name.equals("fn_a") ? "a:int" : "b:string"));
-    }
-    NativeCoralView root =
-        localView(ROOT, sql, struct(stored.toArray(new String[0])), INT_DECLARATION, STRING_DECLARATION);
-
-    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
-      RelNode rel = request.expand();
-      for (int i = 0; i < names.length; i++) {
-        boolean intVersion = names[i].equals("fn_a");
-        assertEquals(rel.getRowType().getFieldNames().get(i), intVersion ? "a" : "b");
-        assertUdfCall(rel, i, names[i], 1,
-            intVersion ? NativeUdfArtifactFixture.COORDINATE : NativeUdfArtifactFixture.STRING_COORDINATE,
-            intVersion ? SqlTypeName.INTEGER : SqlTypeName.VARCHAR);
-      }
-    }
-    assertRecordedLoadersClosed();
   }
 }
