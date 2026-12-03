@@ -1732,6 +1732,32 @@ public class NativeViewTrinoTranslationTest {
     return alias;
   }
 
+  /**
+   * A translation failure after a successful expansion does not end the request: a missing target mapping fails
+   * translation, after which the same request still returns its expanded plan and translates with a corrected mapping,
+   * without reading the provider again.
+   */
+  @Test
+  public void testTranslationFailureDoesNotPoisonTheExpansion() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, "SELECT x FROM base", struct("x:int")))) {
+      org.apache.calcite.rel.RelNode plan = request.expand();
+      int reads = provider.totalReads();
+
+      NativeViewResolutionException e =
+          expectNativeFailure(() -> RelToTrinoConverter.convert(request, source -> Optional.empty()));
+      assertNotEquals(e.getStage(), EXPAND, String.valueOf(e));
+      assertNotEquals(e.getStage(), LOOKUP, String.valueOf(e));
+
+      assertSame(request.expand(), plan);
+      String trino = RelToTrinoConverter.convert(request, mapping(BASE, id("trino", "db1", "base"))).getSql();
+      assertTrue(trino.contains("\"trino\".\"db1\".\"base\""), trino);
+      assertEquals(provider.totalReads(), reads, trino);
+    }
+  }
+
   /** A struct value with only urn. */
   public static final class UrnOnly {
     public final String urn;

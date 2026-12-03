@@ -5,6 +5,7 @@
  */
 package com.linkedin.coral.hive.hive2rel;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -372,6 +373,176 @@ public class NativeViewFailureTest {
         Collections.singletonMap("db", Collections.singletonMap("t", Collections.singletonList("a|int")));
     new HiveToRelConverter(metastore).convertSql("SELECT a FROM db.t");
     assertSame(RelMetadataQuery.THREAD_PROVIDERS.get(), sentinel, "after legacy conversion");
+  }
+
+  private static final CoralObjectId LEFT = id("oh", "db1", "left_t");
+  private static final CoralObjectId RIGHT = id("oh", "db1", "right_t");
+  private static final String JOIN = "SELECT l.x AS v FROM left_t AS l JOIN right_t AS r ON l.k = r.k";
+
+  /** left_t (k, x) and right_t (k), with right_t's fetch failing with {@code failure} until failures are cleared. */
+  private static NativeViewTestCatalog joinProvider(Throwable failure) {
+    return new NativeViewTestCatalog().put(LEFT, table(LEFT, "k:int", "x:int")).put(RIGHT, table(RIGHT, "k:int"))
+        .failOn(RIGHT, failure);
+  }
+
+  private static void assertSameFailure(NativeViewResolutionException actual, NativeViewResolutionException first) {
+    assertEquals(actual.getCategory(), first.getCategory());
+    assertEquals(actual.getStage(), first.getStage());
+    assertEquals(actual.getIdentityPath(), first.getIdentityPath());
+    assertSame(actual.getCause(), first.getCause());
+  }
+
+  /**
+   * A failed expansion is final for its request: after the failing dependency would load and the other one has
+   * changed, expanding again reports the first failure with its path and cause and fetches nothing. A fresh request
+   * sees the current metadata, which no longer has x, and a fresh request over compatible metadata succeeds.
+   */
+  @Test
+  public void testFailedExpansionIsReplayedWithoutRetry() throws Exception {
+    IllegalStateException sentinel = new IllegalStateException("right_t unavailable");
+    NativeViewTestCatalog provider = joinProvider(sentinel);
+    NativeCoralView root = localView(ROOT, JOIN, struct("v:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      NativeViewResolutionException first = expectNativeFailure(request::expand);
+      assertFailure(first, PROVIDER_FAILURE, LOOKUP, ROOT, RIGHT);
+      assertSame(first.getCause(), sentinel);
+      assertEquals(provider.reads(LEFT), 1);
+      assertEquals(provider.reads(RIGHT), 1);
+
+      provider.clearFailures().put(LEFT, table(LEFT, "k:int", "different:int"));
+
+      assertSameFailure(expectNativeFailure(request::expand), first);
+      assertEquals(provider.reads(LEFT), 1);
+      assertEquals(provider.reads(RIGHT), 1);
+    }
+
+    try (NativeViewResolution fresh = NativeViewResolution.open(provider, ROOT, root)) {
+      assertFailure(expectNativeFailure(fresh::expand), INVALID_SQL, EXPAND, ROOT);
+    }
+    assertEquals(provider.reads(LEFT), 2);
+    assertEquals(provider.reads(RIGHT), 2);
+
+    provider.put(LEFT, table(LEFT, "k:int", "x:int"));
+    try (NativeViewResolution repaired = NativeViewResolution.open(provider, ROOT, root)) {
+      assertEquals(scanIds(repaired, repaired.expand()), Arrays.asList(LEFT, RIGHT));
+    }
+  }
+
+  /**
+   * A capture that failed is not fetched again through the request catalog either: looking the failed dependency up
+   * reports its first failure, and fetches nothing.
+   */
+  @Test
+  public void testFailedCaptureIsNotRefetchedThroughTheRequestCatalog() throws Exception {
+    IllegalStateException sentinel = new IllegalStateException("right_t unavailable");
+    NativeViewTestCatalog provider = joinProvider(sentinel);
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, JOIN, struct("v:int")))) {
+      NativeViewResolutionException first = expectNativeFailure(request::expand);
+      provider.clearFailures();
+
+      assertSameFailure(expectNativeFailure(() -> request.getCatalog().getTable(RIGHT)), first);
+      assertEquals(provider.reads(RIGHT), 1);
+    }
+  }
+
+  /** A lazy accessor failure is a failed capture as well: the object is not fetched or read again. */
+  @Test
+  public void testFailedLazyAccessorCaptureIsNotRetried() throws Exception {
+    IllegalStateException lazyFailure = new IllegalStateException("lazy metadata load failed");
+    CountingFailingSchemaTable failing = new CountingFailingSchemaTable(lazyFailure);
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(LEFT, table(LEFT, "k:int", "x:int")).put(RIGHT, failing);
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, JOIN, struct("v:int")))) {
+      NativeViewResolutionException first = expectNativeFailure(request::expand);
+      assertFailure(first, PROVIDER_FAILURE, LOOKUP, ROOT, RIGHT);
+      assertSame(first.getCause(), lazyFailure);
+      failing.failure = null;
+
+      assertSameFailure(expectNativeFailure(request::expand), first);
+      assertSameFailure(expectNativeFailure(() -> request.getCatalog().getTable(RIGHT)), first);
+      assertEquals(provider.reads(RIGHT), 1);
+      assertEquals(failing.schemaCalls, 1);
+    }
+  }
+
+  /** Control: a dependency that is truly absent stays a NOT_FOUND miss, not a failed capture. */
+  @Test
+  public void testMissingDependencyStaysAMissOnReexpansion() throws Exception {
+    NativeViewTestCatalog provider = joinProvider(new IllegalStateException("unused")).clearFailures().remove(RIGHT);
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, JOIN, struct("v:int")))) {
+      assertFailure(expectNativeFailure(request::expand), NOT_FOUND, LOOKUP, ROOT, RIGHT);
+      assertFailure(expectNativeFailure(request::expand), NOT_FOUND, LOOKUP, ROOT, RIGHT);
+      assertNull(request.getCatalog().getTable(RIGHT));
+      assertEquals(provider.reads(RIGHT), 1);
+    }
+  }
+
+  /** An interrupted expansion is replayed as the same interruption, restoring the interrupt flag, with no retry. */
+  @Test
+  public void testInterruptedExpansionIsReplayedWithoutRetry() throws Exception {
+    InterruptedException interruption = new InterruptedException("cancelled");
+    NativeViewTestCatalog provider = joinProvider(interruption);
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, JOIN, struct("v:int")))) {
+      NativeViewResolutionException first = expectNativeFailure(request::expand);
+      assertFailure(first, PROVIDER_FAILURE, LOOKUP, ROOT, RIGHT);
+      assertSame(first.getCause(), interruption);
+      assertTrue(Thread.interrupted(), "the interrupt flag must be restored");
+      provider.clearFailures();
+
+      assertSameFailure(expectNativeFailure(request::expand), first);
+      assertTrue(Thread.interrupted(), "the interrupt flag must be restored on replay");
+      assertEquals(provider.reads(RIGHT), 1);
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  /** A physical table whose schema accessor fails while {@code failure} is set, counting schema reads. */
+  private static final class CountingFailingSchemaTable implements CoralTable {
+    private RuntimeException failure;
+    private int schemaCalls;
+
+    private CountingFailingSchemaTable(RuntimeException failure) {
+      this.failure = failure;
+    }
+
+    @Override
+    public String name() {
+      return "db1.right_t";
+    }
+
+    @Override
+    public Map<String, String> properties() {
+      return Collections.emptyMap();
+    }
+
+    @Override
+    public TableType tableType() {
+      return TableType.TABLE;
+    }
+
+    @Override
+    public CoralDataType getSchema() {
+      schemaCalls++;
+      if (failure != null) {
+        throw failure;
+      }
+      return struct("k:int");
+    }
+
+    @Override
+    public Optional<CoralViewDefinition> getNativeViewDefinition() {
+      return Optional.empty();
+    }
   }
 
   private static final class FatalTestError extends Error {
