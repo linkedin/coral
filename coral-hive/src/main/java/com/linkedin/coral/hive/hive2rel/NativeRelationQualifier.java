@@ -69,13 +69,16 @@ final class NativeRelationQualifier {
     for (Frame frame : frames) {
       separateImplicitCollisions(frame);
       for (Occurrence occurrence : frame.occurrences) {
-        if (!occurrence.explicit && frame.descendantNames.contains(lower(occurrence.alias))) {
+        if (frame.descendantNames.contains(lower(occurrence.alias))
+            && (!occurrence.explicit || frame.nameCounts.get(lower(occurrence.alias)) == 1)) {
+          // An explicit alias is renamed only if it is the sole input of its block with that name: renaming never
+          // makes a duplicate name of one block valid.
           occurrence.needsAlias = true;
         }
       }
     }
     for (Occurrence occurrence : occurrences) {
-      if (occurrence.explicit) {
+      if (occurrence.explicit && !occurrence.needsAlias) {
         continue;
       }
       if (occurrence.needsAlias) {
@@ -112,6 +115,8 @@ final class NativeRelationQualifier {
     final Consumer<SqlNode> replacement;
     // The names as written, before the provider's naming rules were applied.
     final List<String> authored;
+    // The AS call that declares an explicit alias, or null.
+    SqlBasicCall explicitAs;
     boolean needsAlias;
     String internalAlias;
 
@@ -130,6 +135,11 @@ final class NativeRelationQualifier {
     }
 
     void wrap(String newAlias) {
+      if (explicitAs != null) {
+        // Only the registered alias changes: a list of column aliases that follows it stays as written.
+        explicitAs.setOperand(1, new SqlIdentifier(newAlias, SqlParserPos.ZERO));
+        return;
+      }
       replacement.accept(SqlStdOperatorTable.AS.createCall(SqlParserPos.ZERO, relation,
           new SqlIdentifier(newAlias, SqlParserPos.ZERO)));
     }
@@ -141,6 +151,8 @@ final class NativeRelationQualifier {
     final List<Occurrence> occurrences = new ArrayList<>();
     // Every name declared by a block nested in this one, which could hide a name of this block there.
     final Set<String> descendantNames = new HashSet<>();
+    // How many inputs of this block are visible under each lowercase name.
+    final Map<String, Integer> nameCounts = new HashMap<>();
 
     Frame(Frame parent) {
       this.parent = parent;
@@ -241,6 +253,7 @@ final class NativeRelationQualifier {
           CoralObjectId id = qualifyRelation(relation);
           if (alias != null) {
             Occurrence occurrence = new Occurrence(id, authored, alias, true, relation, null);
+            occurrence.explicitAs = as;
             occurrences.add(occurrence);
             frame.occurrences.add(occurrence);
           }
@@ -265,6 +278,7 @@ final class NativeRelationQualifier {
 
   private void show(Frame frame, String name) {
     allNames.add(lower(name));
+    frame.nameCounts.merge(lower(name), 1, Integer::sum);
     for (Frame ancestor = frame.parent; ancestor != null; ancestor = ancestor.parent) {
       ancestor.descendantNames.add(lower(name));
     }
