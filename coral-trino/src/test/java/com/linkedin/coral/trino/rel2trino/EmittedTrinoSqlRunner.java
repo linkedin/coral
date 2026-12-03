@@ -35,11 +35,11 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * tables keyed by their three-part target identity. Only standard SQL constructs shared by both engines are
  * expected in the emitted query.
  */
-final class EmittedTrinoSqlRunner {
+public final class EmittedTrinoSqlRunner {
   private EmittedTrinoSqlRunner() {
   }
 
-  static List<List<Object>> run(String sql, Map<List<String>, List<Integer>> tables) throws SQLException {
+  public static List<List<Object>> run(String sql, Map<List<String>, List<Integer>> tables) throws SQLException {
     Map<List<String>, Table> typed = new HashMap<>();
     for (Map.Entry<List<String>, List<Integer>> table : tables.entrySet()) {
       List<Object[]> rows = new ArrayList<>();
@@ -52,7 +52,7 @@ final class EmittedTrinoSqlRunner {
   }
 
   /** Runs {@code sql} over tables with caller-defined row types; a struct value is an {@code Object[]}. */
-  static List<List<Object>> runTyped(String sql, Map<List<String>, Table> tables) throws SQLException {
+  public static List<List<Object>> runTyped(String sql, Map<List<String>, Table> tables) throws SQLException {
     Properties info = new Properties();
     info.setProperty("lex", "JAVA");
     info.setProperty("quoting", "DOUBLE_QUOTE");
@@ -86,7 +86,7 @@ final class EmittedTrinoSqlRunner {
    * Rewrites each two-argument Trino {@code "concat"(a, b)} as the equivalent {@code (a || b)}, which this in-memory
    * engine can execute; the emitted SQL is otherwise unchanged.
    */
-  static String withConcatAsOperator(String sql) {
+  public static String withConcatAsOperator(String sql) {
     String call = "\"concat\"(";
     StringBuilder out = new StringBuilder();
     int from = 0;
@@ -114,11 +114,11 @@ final class EmittedTrinoSqlRunner {
     return out.append(sql.substring(from)).toString();
   }
 
-  static final class Table extends AbstractTable implements ScannableTable {
+  public static final class Table extends AbstractTable implements ScannableTable {
     private final Function<RelDataTypeFactory, RelDataType> rowType;
     private final List<Object[]> rows;
 
-    Table(Function<RelDataTypeFactory, RelDataType> rowType, List<Object[]> rows) {
+    public Table(Function<RelDataTypeFactory, RelDataType> rowType, List<Object[]> rows) {
       this.rowType = rowType;
       this.rows = rows;
     }
