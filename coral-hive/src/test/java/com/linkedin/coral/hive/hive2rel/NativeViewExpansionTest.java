@@ -1826,6 +1826,110 @@ public class NativeViewExpansionTest {
     }
   }
 
+  private static final CoralObjectId EVENTS_LOWER = id("oh", "db1", "events");
+  private static final CoralObjectId EVENTS_UPPER = id("OH", "db1", "events");
+  private static final CoralObjectId EVENTS_IN_NAMESPACE = id("oh", "oH", "db1", "events");
+  private static final CoralObjectId STRUCT_OH = id("oh", "db1", "t");
+  private static final CoralObjectId RELATIVE = id("oh", "relns", "tbl");
+
+  /**
+   * oh.db1.events (id INT), OH.db1.events (id STRING) unless {@code withUpper} is false, the namespace decoy
+   * oh.[oH, db1].events (id INT), oh.db1.t with a struct column oH, and oh.relns.tbl (id INT); identity naming.
+   */
+  private static RemapRecordingCatalog providerWithFoldedCatalogs(boolean withUpper) {
+    RemapRecordingCatalog provider = new RemapRecordingCatalog();
+    provider.put(EVENTS_LOWER, table(EVENTS_LOWER, "id:int"))
+        .put(EVENTS_IN_NAMESPACE, table(EVENTS_IN_NAMESPACE, "id:int"))
+        .put(STRUCT_OH, table(STRUCT_OH, "oH:struct<db1:struct<events:struct<id:int>>>"))
+        .put(RELATIVE, table(RELATIVE, "id:int"));
+    if (withUpper) {
+      provider.put(EVENTS_UPPER, table(EVENTS_UPPER, "id:string"));
+    }
+    return provider;
+  }
+
+  /** The read identities of {@code provider}, each once. */
+  private static Set<CoralObjectId> readIds(NativeViewTestCatalog provider, CoralObjectId... candidates) {
+    Set<CoralObjectId> read = new HashSet<>();
+    for (CoralObjectId id : candidates) {
+      if (provider.reads(id) > 0) {
+        read.add(id);
+      }
+    }
+    return read;
+  }
+
+  @DataProvider(name = "foldedCatalogQualifiers")
+  public Object[][] foldedCatalogQualifiers() {
+    String inNamespace = " FROM oh.oH.db1.events";
+    return new Object[][] {
+        // oH matches the catalogs oh and OH case-insensitively: an ambiguous physical qualifier, as column or star
+        { "SELECT oH.db1.events.id" + inNamespace, "id:int", true, null, null, "SELECT id" + inNamespace },
+
+        { "SELECT oH.db1.events.*" + inNamespace, "id:int", true, null, null, "SELECT id" + inNamespace },
+
+        // and as a FROM relation
+        { "SELECT id FROM oH.db1.events", "id:int", true, null, null, null },
+
+        // controls: the exact namespace path, each exact catalog, and a unique case-insensitive catalog
+        { "SELECT oh.oH.db1.events.id" + inNamespace, "id:int", true, EVENTS_IN_NAMESPACE, SqlTypeName.INTEGER, null },
+
+        { "SELECT oh.db1.events.id FROM oh.db1.events", "id:int", true, EVENTS_LOWER, SqlTypeName.INTEGER, null },
+
+        { "SELECT OH.db1.events.id FROM OH.db1.events", "id:string", true, EVENTS_UPPER, SqlTypeName.VARCHAR, null },
+
+        { "SELECT oH.db1.events.id FROM oh.db1.events", "id:int", false, EVENTS_LOWER, SqlTypeName.INTEGER, null },
+
+        // lexical names: a table alias oH and a struct column oH, which name nothing in the provider
+        { "SELECT oH.id FROM oh.db1.events oH", "id:int", true, EVENTS_LOWER, SqlTypeName.INTEGER, "SELECT x.id FROM oh.db1.events x" },
+
+        { "SELECT oH.db1.events.id AS id FROM oh.db1.t", "id:int", true, STRUCT_OH, SqlTypeName.INTEGER, "SELECT 1 AS id FROM oh.db1.t" },
+
+        // a first component that is not a catalog is a namespace of the default catalog
+        { "SELECT relns.tbl.id FROM oh.relns.tbl", "id:int", true, RELATIVE, SqlTypeName.INTEGER, null } };
+  }
+
+  /**
+   * A physical qualifier whose catalog component matches two catalogs case-insensitively is invalid SQL, and is not
+   * read as a namespace of the default catalog: nothing is named, discovered or read for it beyond what the same FROM
+   * clause with a neutral projection does. Exact and unique catalogs, the exact namespace path, lexical names and a
+   * namespace-relative name bind as before.
+   */
+  @Test(dataProvider = "foldedCatalogQualifiers")
+  public void testAmbiguousCatalogQualifierIsNotANamespace(String sql, String stored, boolean withUpper,
+      CoralObjectId scan, SqlTypeName type, String neutral) throws Exception {
+    RemapRecordingCatalog provider = providerWithFoldedCatalogs(withUpper);
+    CoralObjectId root = id("oh", "db1", "root");
+    CoralObjectId[] all = { EVENTS_LOWER, EVENTS_UPPER, EVENTS_IN_NAMESPACE, STRUCT_OH, RELATIVE };
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct(stored)))) {
+      if (scan != null) {
+        RelNode rel = request.expand();
+        assertEquals(scanIds(request, rel), Collections.singletonList(scan), sql);
+        assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), type, sql);
+      } else {
+        assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+      }
+    }
+    if (scan != null) {
+      assertEquals(readIds(provider, all), Collections.singleton(scan), sql);
+    } else if (neutral == null) {
+      assertEquals(readIds(provider, all), Collections.emptySet(), sql);
+    }
+    if (neutral != null) {
+      RemapRecordingCatalog control = providerWithFoldedCatalogs(withUpper);
+      try (NativeViewResolution request =
+          NativeViewResolution.open(control, root, localView(root, neutral, struct(stored)))) {
+        request.expand();
+      }
+      assertTrue(new HashSet<>(control.named).containsAll(provider.named), provider.named + " vs " + control.named);
+      assertTrue(new HashSet<>(control.discovered).containsAll(provider.discovered),
+          provider.discovered + " vs " + control.discovered);
+      assertTrue(readIds(control, all).containsAll(readIds(provider, all)), sql);
+    }
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
