@@ -36,6 +36,11 @@ public final class NativeBoundUdf extends VersionedSqlUserDefinedFunction {
   }
 
   @Override
+  public boolean isNativeBound() {
+    return true;
+  }
+
+  @Override
   SqlUserDefinedFunction restored(SqlUserDefinedFunction selected) {
     // Validation selects this operator through its bound name: it is kept as it is, not rebuilt from its class.
     return selected instanceof NativeBoundUdf ? selected : super.restored(selected);

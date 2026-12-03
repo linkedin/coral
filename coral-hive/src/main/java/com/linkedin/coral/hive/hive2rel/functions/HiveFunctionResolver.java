@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
@@ -57,6 +58,7 @@ public class HiveFunctionResolver {
   // The inference of each declaration, and the function of each declaration and arity, of a native request.
   private final Map<List<Object>, HiveGenericUDFReturnTypeInference> nativeInferences = new HashMap<>();
   private final Map<List<Object>, Function> nativeFunctions = new HashMap<>();
+  private final Map<List<Object>, String> comparisonNames = new HashMap<>();
 
   public HiveFunctionResolver(FunctionRegistry registry, ConcurrentHashMap<String, Function> dynamicRegistry) {
     this(registry, dynamicRegistry, false);
@@ -173,10 +175,16 @@ public class HiveFunctionResolver {
         }
       }
       if (declared != null) {
-        functions = registry.lookup(removeVersioningPrefix(declared.getImplementationClass())).isEmpty()
-            ? ImmutableList.of(boundNativeFunction(functionName, declared, numOfOperands))
-            : resolveDeclaredFunction(functionName, declared.getImplementationClass(),
-                declared.getArtifactCoordinates(), numOfOperands, true);
+        if (registry.lookup(removeVersioningPrefix(declared.getImplementationClass())).isEmpty()) {
+          functions = ImmutableList.of(boundNativeFunction(functionName, declared, numOfOperands));
+        } else {
+          functions = resolveDeclaredFunction(functionName, declared.getImplementationClass(),
+              declared.getArtifactCoordinates(), numOfOperands, true);
+          if (functions.size() > 1) {
+            // Calcite chooses among the registered overloads, each of which keeps the declaration of the call.
+            functions = ImmutableList.of(overloadGroup(functionName, declared, functions));
+          }
+        }
       }
     }
     return pickResolved(functionName, functions);
@@ -208,6 +216,30 @@ public class HiveFunctionResolver {
       nativeFunctions.put(binding, function);
     }
     return function;
+  }
+
+  private Function overloadGroup(String authoredName, CoralViewUdf declared, Collection<Function> wrapped) {
+    String className = declared.getImplementationClass();
+    List<String> artifacts = ImmutableList.copyOf(declared.getArtifactCoordinates());
+    List<SqlOperator> registered = new ArrayList<>();
+    for (Function function : wrapped) {
+      registered.add(function.getSqlOperator());
+    }
+    // The group and every overload it can select share one name: Calcite compares the group, which a GROUP BY keeps,
+    // with the overload a select item was given by name, and calls of one declaration that select different overloads
+    // differ in their operands. Only another declaration compares apart.
+    String comparisonName =
+        comparisonName(ImmutableList.of(authoredName.toLowerCase(Locale.ROOT), className, artifacts));
+    return new Function(className,
+        NativeOverloadGroup.of(comparisonName, registered, artifacts, authoredName, className));
+  }
+
+  /**
+   * The opaque name that Calcite compares calls of one binding by in this resolver's definition. It carries nothing of
+   * the binding, and is the same whenever the binding is, however often it is resolved.
+   */
+  private String comparisonName(List<Object> binding) {
+    return comparisonNames.computeIfAbsent(binding, k -> "$native_udf_binding_" + comparisonNames.size());
   }
 
   private Function pickResolved(String originalViewTextFunctionName, Collection<Function> functions) {

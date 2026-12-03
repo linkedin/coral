@@ -21,7 +21,6 @@ import com.linkedin.coral.common.transformers.SqlCallTransformers;
 import com.linkedin.coral.common.utils.TypeDerivationUtil;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
 import com.linkedin.coral.hive.hive2rel.NativeSourceValidation;
-import com.linkedin.coral.hive.hive2rel.functions.NativeBoundUdf;
 import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunction;
 import com.linkedin.coral.spark.containers.SparkUDFInfo;
 import com.linkedin.coral.spark.transformers.ExtractUnionFunctionTransformer;
@@ -77,7 +76,8 @@ public class DataTypeDerivedSqlCallConverter extends SqlShuttle {
       @Override
       public SqlNode visit(SqlCall call) {
         if (call instanceof SqlBasicCall && call.getOperator() instanceof VersionedSqlUserDefinedFunction
-            && !(call.getOperator() instanceof NativeBoundUdf) && call.getOperator().getName().contains(".")) {
+            && !((VersionedSqlUserDefinedFunction) call.getOperator()).isNativeBound()
+            && call.getOperator().getName().contains(".")) {
           validation.getFunctionResolver().addDynamicFunctionToTheRegistry(call.getOperator().getName(),
               new Function(call.getOperator().getName(), call.getOperator()));
         }

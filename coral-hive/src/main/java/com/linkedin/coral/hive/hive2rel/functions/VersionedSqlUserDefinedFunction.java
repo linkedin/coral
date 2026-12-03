@@ -80,9 +80,33 @@ public class VersionedSqlUserDefinedFunction extends SqlUserDefinedFunction {
 
   public VersionedSqlUserDefinedFunction(SqlUserDefinedFunction sqlUdf, List<String> ivyDependencies,
       String originalViewTextFunctionName, String functionClassName) {
-    this(new SqlIdentifier(ImmutableList.of(sqlUdf.getName()), SqlParserPos.ZERO), sqlUdf.getReturnTypeInference(),
-        null, sqlUdf.getOperandTypeChecker(), sqlUdf.getParamTypes(), sqlUdf.getFunction(), ivyDependencies,
+    this(sqlUdf, sqlUdf.getName(), ivyDependencies, originalViewTextFunctionName, functionClassName);
+  }
+
+  /**
+   * @param comparisonName the name Calcite compares calls by; {@link #getImplementationName()} is what the function
+   *                       is called, which this name replaces only for a native binding that must compare apart
+   */
+  VersionedSqlUserDefinedFunction(SqlUserDefinedFunction sqlUdf, String comparisonName, List<String> ivyDependencies,
+      String originalViewTextFunctionName, String functionClassName) {
+    this(new SqlIdentifier(ImmutableList.of(comparisonName), SqlParserPos.ZERO), sqlUdf.getReturnTypeInference(), null,
+        sqlUdf.getOperandTypeChecker(), sqlUdf.getParamTypes(), sqlUdf.getFunction(), ivyDependencies,
         originalViewTextFunctionName, functionClassName);
+  }
+
+  /**
+   * The name of the function itself: the implementation class it was registered or loaded under, without the version
+   * prefix of a declaration. It is {@link #getName()} except for a native binding, whose name is private and only
+   * keeps calls of different declarations apart where Calcite compares them. Everything that decides what the function
+   * is, for lowering, requirements and documentation, uses this name.
+   */
+  public String getImplementationName() {
+    return getName();
+  }
+
+  /** True for a native call bound to its declaration, which validation finds by its own operator, not its name. */
+  public boolean isNativeBound() {
+    return false;
   }
 
   public List<String> getIvyDependencies() {
@@ -103,7 +127,7 @@ public class VersionedSqlUserDefinedFunction extends SqlUserDefinedFunction {
   public String getShortFunctionName() {
     // getName() returns the unversioned function class, which we use to identify the type inference.
     // It's just a convention and other naming approaches are valid as long as they identify the type inference.
-    String unversionedClassName = getName();
+    String unversionedClassName = getImplementationName();
     if (SHORT_FUNC_NAME_MAP.containsKey(unversionedClassName)) {
       return SHORT_FUNC_NAME_MAP.get(unversionedClassName);
     }

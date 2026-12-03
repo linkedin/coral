@@ -207,7 +207,8 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
   private SqlNode visitLateralViewUDTF(List<SqlNode> sqlNodes, List<SqlNode> aliasOperands, SqlCall tableFunctionCall) {
     SqlNode lateralCall = SqlStdOperatorTable.LATERAL.createCall(ZERO,
         new SqlLateralOperator(SqlKind.COLLECTION_TABLE).createCall(ZERO, tableFunctionCall));
-    final String functionName = tableFunctionCall.getOperator().getName();
+    final String functionName =
+        ((VersionedSqlUserDefinedFunction) tableFunctionCall.getOperator()).getImplementationName();
     ImmutableList<String> fieldNames =
         StaticHiveFunctionRegistry.UDTF_RETURN_FIELD_NAME_MAP.getOrDefault(functionName, null);
     if (fieldNames == null) {

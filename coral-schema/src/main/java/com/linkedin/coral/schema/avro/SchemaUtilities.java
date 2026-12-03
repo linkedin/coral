@@ -45,6 +45,7 @@ import com.linkedin.coral.com.google.common.base.Strings;
 import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.types.StructType;
+import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunction;
 import com.linkedin.coral.schema.avro.exceptions.SchemaNotFoundException;
 
 import static com.linkedin.coral.schema.avro.AvroSerdeUtils.*;
@@ -438,7 +439,10 @@ class SchemaUtilities {
     }
 
     String functionType = rexCall.getOperator() instanceof SqlUserDefinedFunction ? "UDF" : "operator";
-    return "Field created in view by applying " + functionType + " '" + rexCall.getOperator().getName() + "'"
+    String functionName = rexCall.getOperator() instanceof VersionedSqlUserDefinedFunction
+        ? ((VersionedSqlUserDefinedFunction) rexCall.getOperator()).getImplementationName()
+        : rexCall.getOperator().getName();
+    return "Field created in view by applying " + functionType + " '" + functionName + "'"
         + (args.length() > 0 ? " with argument(s): " + args : "");
   }
 

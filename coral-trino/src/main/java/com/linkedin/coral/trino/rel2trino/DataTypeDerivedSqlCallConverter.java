@@ -20,7 +20,6 @@ import com.linkedin.coral.common.utils.TypeDerivationUtil;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
 import com.linkedin.coral.hive.hive2rel.NativeSourceValidation;
 import com.linkedin.coral.hive.hive2rel.functions.HiveFunctionResolver;
-import com.linkedin.coral.hive.hive2rel.functions.NativeBoundUdf;
 import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunction;
 import com.linkedin.coral.trino.rel2trino.transformers.CastOperatorTransformer;
 import com.linkedin.coral.trino.rel2trino.transformers.ConcatOperatorTransformer;
@@ -88,7 +87,8 @@ public class DataTypeDerivedSqlCallConverter extends SqlShuttle {
     @Override
     public SqlNode visit(SqlCall sqlCall) {
       if (sqlCall instanceof SqlBasicCall && sqlCall.getOperator() instanceof VersionedSqlUserDefinedFunction
-          && !(sqlCall.getOperator() instanceof NativeBoundUdf) && sqlCall.getOperator().getName().contains(".")) {
+          && !((VersionedSqlUserDefinedFunction) sqlCall.getOperator()).isNativeBound()
+          && sqlCall.getOperator().getName().contains(".")) {
         // Register versioned SqlUserDefinedFunctions in RelConverter's dynamicFunctionRegistry.
         // This enables the SqlValidator to derive RelDataType for SqlCalls that involve these operators.
         Function function = new Function(sqlCall.getOperator().getName(), sqlCall.getOperator());
