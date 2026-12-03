@@ -113,14 +113,24 @@ final class NativeRequestCatalog implements CoralCatalog {
   static NativeViewResolutionException replay(NativeViewResolutionException outcome) {
     Throwable t = outcome;
     for (int depth = 0; t != null && depth < 32; depth++, t = t.getCause()) {
-      // A timeout is an interrupted-I/O subclass but says nothing about the caller; a real interruption deeper in the
-      // chain still counts.
-      if (!(t instanceof java.net.SocketTimeoutException) && NativeFailures.isInterruption(t)) {
+      if (isInterruptEvidence(t)) {
         Thread.currentThread().interrupt();
         break;
       }
     }
     return outcome;
+  }
+
+  /**
+   * Whether {@code t} itself shows that the caller was interrupted or cancelled. Interrupted I/O is that only as itself:
+   * its subclasses, such as timeouts, are not, whichever client raised them, and the walk goes on past them so that
+   * a real interruption deeper in the chain still counts.
+   */
+  private static boolean isInterruptEvidence(Throwable t) {
+    if (t instanceof java.io.InterruptedIOException) {
+      return t.getClass() == java.io.InterruptedIOException.class;
+    }
+    return NativeFailures.isInterruption(t);
   }
 
   private CoralTable capture(CoralObjectId canonicalId) {
