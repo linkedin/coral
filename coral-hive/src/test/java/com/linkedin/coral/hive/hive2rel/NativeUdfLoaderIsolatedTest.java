@@ -13,7 +13,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.hadoop.hive.metastore.api.FieldSchema;
 import org.apache.hadoop.hive.metastore.api.SerDeInfo;
@@ -30,6 +35,7 @@ import com.linkedin.coral.common.catalog.CoralViewUdf;
 import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunction;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
@@ -219,5 +225,58 @@ public class NativeUdfLoaderIsolatedTest {
     for (ClassLoader loader : UdfLoaderRecorder.loaders()) {
       assertNotNull(loader.getResource(NativeUdfArtifactFixture.WORKING_RESOURCE), "a legacy loader was closed");
     }
+  }
+
+  /** The DALI operators in a converted plan. */
+  private static List<VersionedSqlUserDefinedFunction> daliOperators(RelNode rel) {
+    List<VersionedSqlUserDefinedFunction> operators = new ArrayList<>();
+    new RelVisitor() {
+      @Override
+      public void visit(RelNode node, int ordinal, RelNode parent) {
+        node.accept(new RexShuttle() {
+          @Override
+          public RexNode visitCall(RexCall call) {
+            if (call.getOperator() instanceof VersionedSqlUserDefinedFunction) {
+              operators.add((VersionedSqlUserDefinedFunction) call.getOperator());
+            }
+            return super.visitCall(call);
+          }
+        });
+        super.visit(node, ordinal, parent);
+      }
+    }.go(rel);
+    return operators;
+  }
+
+  /** Control: a UDF that loads from its own artifact reports exactly the declared artifact. */
+  @Test
+  public void testLegacyDaliUdfReportsTheDeclaredArtifact() {
+    RelNode rel = new HiveToRelConverter(legacyCatalogWithDynamicUdf()).convertView("db", "v");
+
+    List<VersionedSqlUserDefinedFunction> operators = daliOperators(rel);
+    assertEquals(operators.size(), 1, RelOptUtil.toString(rel));
+    assertEquals(operators.get(0).getIvyDependencies(), Collections.singletonList(NativeUdfArtifactFixture.COORDINATE));
+  }
+
+  /**
+   * A legacy UDF whose GenericUDF base class is missing from its artifact is loaded by retrying with the Hive fallback
+   * artifact. The retry loads it, but the fallback stays a loader detail: the DALI operator reports exactly the
+   * declared artifact.
+   */
+  @Test
+  public void testLegacyHiveFallbackRetryDoesNotChangeReportedArtifacts() {
+    RelNode rel = new HiveToRelConverter(
+        legacyCatalogWithDynamicUdf(NativeUdfArtifactFixture.FALLBACK_UDF, NativeUdfArtifactFixture.COORDINATE))
+        .convertView("db", "v");
+
+    assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
+    boolean loadedFromFallback = false;
+    for (ClassLoader loader : UdfLoaderRecorder.loaders()) {
+      loadedFromFallback |= loader.getResource(NativeUdfArtifactFixture.FALLBACK_BASE_RESOURCE) != null;
+    }
+    assertTrue(loadedFromFallback, "the retry did not load the fallback artifact");
+    List<VersionedSqlUserDefinedFunction> operators = daliOperators(rel);
+    assertEquals(operators.size(), 1, RelOptUtil.toString(rel));
+    assertEquals(operators.get(0).getIvyDependencies(), Collections.singletonList(NativeUdfArtifactFixture.COORDINATE));
   }
 }

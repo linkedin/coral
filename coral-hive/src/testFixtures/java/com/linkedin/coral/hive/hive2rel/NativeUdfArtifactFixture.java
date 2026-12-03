@@ -11,7 +11,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
@@ -34,6 +37,14 @@ public final class NativeUdfArtifactFixture {
   public static final String ERROR_UDF = "nativeudf.ErrorInitUdf";
   public static final String INTERRUPTED_UDF = "nativeudf.InterruptedInitUdf";
   public static final String WORKING_RESOURCE = "nativeudf/PlusOneUdf.class";
+  /**
+   * Extends a base class that only the fallback artifact {@link #FALLBACK_COORDINATE} provides. Loading it from its own
+   * artifact fails with a NoClassDefFoundError naming a GenericUDF class, which triggers the Hive fallback retry.
+   */
+  public static final String FALLBACK_UDF = "nativeudf.FallbackUdf";
+  public static final String FALLBACK_BASE_RESOURCE = "nativeudf/base/FallbackGenericUDFBase.class";
+  /** The coordinate the retry appends; the fixture publishes a local artifact for it. */
+  public static final String FALLBACK_COORDINATE = "org.apache.hive:hive-exec:1.1.0";
 
   private static final String RECORDER = UdfLoaderRecorder.class.getName();
 
@@ -78,6 +89,20 @@ public final class NativeUdfArtifactFixture {
           "    return null;", "  }", "  public Object evaluate(DeferredObject[] arguments) { return null; }",
           "  public String getDisplayString(String[] children) { return \"interrupted\"; }", "}");
 
+  private static final String FALLBACK_BASE_SOURCE =
+      String.join("\n", "package nativeudf.base;", "import org.apache.hadoop.hive.ql.udf.generic.GenericUDF;",
+          "public abstract class FallbackGenericUDFBase extends GenericUDF {",
+          "  public Object evaluate(DeferredObject[] arguments) { return null; }",
+          "  public String getDisplayString(String[] children) { return \"fallback\"; }", "}");
+
+  private static final String FALLBACK_SOURCE =
+      String.join("\n", "package nativeudf;", "import org.apache.hadoop.hive.serde2.objectinspector.ObjectInspector;",
+          "import org.apache.hadoop.hive.serde2.objectinspector.primitive.PrimitiveObjectInspectorFactory;",
+          "public class FallbackUdf extends nativeudf.base.FallbackGenericUDFBase {",
+          "  public ObjectInspector initialize(ObjectInspector[] arguments) {",
+          "    " + RECORDER + ".record(getClass().getClassLoader());",
+          "    return PrimitiveObjectInspectorFactory.javaIntObjectInspector;", "  }", "}");
+
   private NativeUdfArtifactFixture() {
   }
 
@@ -92,7 +117,8 @@ public final class NativeUdfArtifactFixture {
     FileUtils.deleteDirectory(root);
     File repo = new File(root, "repo");
     File jar = new File(repo, "com/linkedin/coral/test/native-udf/1.0/native-udf-1.0.jar");
-    buildJar(jar);
+    File fallbackJar = new File(repo, "org/apache/hive/hive-exec/1.1.0/hive-exec-1.1.0.jar");
+    buildJars(jar, fallbackJar);
     Files.createDirectories(new File(System.getenv("IVY_CACHE_DIR")).toPath());
     String settings = String.join("\n", "<ivysettings>", "  <settings defaultResolver=\"local\"/>", "  <resolvers>",
         "    <filesystem name=\"local\" m2compatible=\"true\" descriptor=\"optional\">",
@@ -104,37 +130,49 @@ public final class NativeUdfArtifactFixture {
     Files.write(settingsFile.toPath(), settings.getBytes(StandardCharsets.UTF_8));
   }
 
-  private static void buildJar(File jar) throws IOException {
+  private static void buildJars(File jar, File fallbackJar) throws IOException {
     Path sources = Files.createTempDirectory("native-udf-src");
     Path classes = Files.createTempDirectory("native-udf-classes");
     try {
-      Path working = sources.resolve("nativeudf/PlusOneUdf.java");
-      Path failing = sources.resolve("nativeudf/FailingInitUdf.java");
-      Path error = sources.resolve("nativeudf/ErrorInitUdf.java");
-      Path interrupted = sources.resolve("nativeudf/InterruptedInitUdf.java");
-      Files.createDirectories(working.getParent());
-      Files.write(working, WORKING_SOURCE.getBytes(StandardCharsets.UTF_8));
-      Files.write(failing, FAILING_SOURCE.getBytes(StandardCharsets.UTF_8));
-      Files.write(error, ERROR_SOURCE.getBytes(StandardCharsets.UTF_8));
-      Files.write(interrupted, INTERRUPTED_SOURCE.getBytes(StandardCharsets.UTF_8));
+      List<String> sourceFiles = new ArrayList<>();
+      sourceFiles.add(writeSource(sources, "nativeudf/PlusOneUdf.java", WORKING_SOURCE));
+      sourceFiles.add(writeSource(sources, "nativeudf/FailingInitUdf.java", FAILING_SOURCE));
+      sourceFiles.add(writeSource(sources, "nativeudf/ErrorInitUdf.java", ERROR_SOURCE));
+      sourceFiles.add(writeSource(sources, "nativeudf/InterruptedInitUdf.java", INTERRUPTED_SOURCE));
+      sourceFiles.add(writeSource(sources, "nativeudf/base/FallbackGenericUDFBase.java", FALLBACK_BASE_SOURCE));
+      sourceFiles.add(writeSource(sources, "nativeudf/FallbackUdf.java", FALLBACK_SOURCE));
+      List<String> arguments =
+          new ArrayList<>(Arrays.asList("-classpath", System.getProperty("java.class.path"), "-d", classes.toString()));
+      arguments.addAll(sourceFiles);
       JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
-      int status = compiler.run(null, null, null, "-classpath", System.getProperty("java.class.path"), "-d",
-          classes.toString(), working.toString(), failing.toString(), error.toString(), interrupted.toString());
-      if (status != 0) {
+      if (compiler.run(null, null, null, arguments.toArray(new String[0])) != 0) {
         throw new IllegalStateException("could not compile the fixture UDFs");
       }
-      Files.createDirectories(jar.getParentFile().toPath());
-      try (JarOutputStream out = new JarOutputStream(new FileOutputStream(jar))) {
-        for (String entry : Arrays.asList(WORKING_RESOURCE, "nativeudf/FailingInitUdf.class",
-            "nativeudf/ErrorInitUdf.class", "nativeudf/InterruptedInitUdf.class")) {
-          out.putNextEntry(new JarEntry(entry));
-          out.write(Files.readAllBytes(classes.resolve(entry)));
-          out.closeEntry();
-        }
-      }
+      // The UDF artifact deliberately omits the fallback base class, which only the fallback artifact provides.
+      writeJar(jar, classes, Arrays.asList(WORKING_RESOURCE, "nativeudf/FailingInitUdf.class",
+          "nativeudf/ErrorInitUdf.class", "nativeudf/InterruptedInitUdf.class", "nativeudf/FallbackUdf.class"));
+      writeJar(fallbackJar, classes, Collections.singletonList(FALLBACK_BASE_RESOURCE));
     } finally {
       FileUtils.deleteDirectory(sources.toFile());
       FileUtils.deleteDirectory(classes.toFile());
+    }
+  }
+
+  private static String writeSource(Path sources, String path, String source) throws IOException {
+    Path file = sources.resolve(path);
+    Files.createDirectories(file.getParent());
+    Files.write(file, source.getBytes(StandardCharsets.UTF_8));
+    return file.toString();
+  }
+
+  private static void writeJar(File jar, Path classes, List<String> entries) throws IOException {
+    Files.createDirectories(jar.getParentFile().toPath());
+    try (JarOutputStream out = new JarOutputStream(new FileOutputStream(jar))) {
+      for (String entry : entries) {
+        out.putNextEntry(new JarEntry(entry));
+        out.write(Files.readAllBytes(classes.resolve(entry)));
+        out.closeEntry();
+      }
     }
   }
 }

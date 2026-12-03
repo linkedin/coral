@@ -67,6 +67,9 @@ public class NativeViewSparkExecutionTest {
     spark.sql("INSERT INTO db1.base VALUES (1, 'l1'), (2, 'l2')");
     spark.sql("CREATE TABLE db2.base (x INT, tag STRING) USING parquet");
     spark.sql("INSERT INTO db2.base VALUES (2, 'r2'), (3, 'r3')");
+    // Nonempty, empty and null arrays for OUTER explode.
+    spark.sql("CREATE TABLE db1.lists (id INT, arr ARRAY<INT>) USING parquet");
+    spark.sql("INSERT INTO db1.lists VALUES (1, array(10, 20)), (2, CAST(array() AS ARRAY<INT>)), (3, NULL)");
   }
 
   @AfterClass(alwaysRun = true)
@@ -193,5 +196,38 @@ public class NativeViewSparkExecutionTest {
     }
     Collections.sort(actual);
     assertEquals(actual, expected, sql);
+  }
+
+  @DataProvider(name = "outerExplodeOperands")
+  public Object[][] outerExplodeOperands() {
+    return new Object[][] { { "SELECT db1.lists.id, e.v FROM db1.lists LATERAL VIEW OUTER explode(db1.lists.arr) e AS v" },
+
+        // control: a table-name qualifier
+        { "SELECT lists.id, e.v FROM db1.lists LATERAL VIEW OUTER explode(lists.arr) e AS v" } };
+  }
+
+  /**
+   * OUTER explode reuses its operand in several synthesized expressions. A namespace-qualified operand behaves like the
+   * control: nonempty arrays explode, and empty and null arrays each keep one row with a null value.
+   */
+  @Test(dataProvider = "outerExplodeOperands")
+  public void testOuterExplodeWithAQualifiedOperand(String rootSql) {
+    CoralObjectId root = id("oh", "db1", "root");
+    CoralObjectId lists = id("oh", "db1", "lists");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(lists, table(lists, "id:int", "arr:array<int>"));
+    String sql;
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, rootSql, struct("id:int", "v:int")))) {
+      sql = CoralSpark.expandNativeView(request,
+          source -> Optional.of(CoralObjectId.of("spark_catalog", source.getNamespace(), source.getName())),
+          Optional.empty()).getSql();
+    }
+
+    List<String> actual = new ArrayList<>();
+    for (Row row : spark.sql(sql).collectAsList()) {
+      actual.add(row.mkString(","));
+    }
+    Collections.sort(actual);
+    assertEquals(actual, Arrays.asList("1,10", "1,20", "2,null", "3,null"), sql);
   }
 }

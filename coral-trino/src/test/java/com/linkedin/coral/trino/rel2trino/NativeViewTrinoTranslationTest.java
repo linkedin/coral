@@ -14,10 +14,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlTypeFamily;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -568,5 +571,96 @@ public class NativeViewTrinoTranslationTest {
     }
     Collections.sort(actual);
     assertEquals(actual, expected, trino);
+  }
+
+  @DataProvider(name = "innerPhysicalQualifiers")
+  public Object[][] innerPhysicalQualifiers() {
+    List<Integer> correlated = Collections.singletonList(2);
+    List<Integer> outerOnly = Collections.singletonList(1);
+    return new Object[][] {
+        // the outer alias db1 has a struct column base with a field x, but the inner db1.base is the nearer binding
+        { "SELECT db1.x FROM db1.other db1 WHERE EXISTS (SELECT 1 FROM db1.base WHERE db1.base.x = db1.x)", correlated, true },
+
+        // control: the same correlation through aliases
+        { "SELECT o.x FROM db1.other o WHERE EXISTS (SELECT 1 FROM db1.base i WHERE i.x = o.x)", correlated, true },
+
+        // control: the two-outer-column predicate the decoy would produce, with the inner relation nonempty, keeps 1
+        { "SELECT o.x FROM db1.other o WHERE o.base.x = o.x AND EXISTS (SELECT 1 FROM db1.base i)", outerOnly, false } };
+  }
+
+  /**
+   * An inner physical qualifier binds before an outer alias of the same name. Executed over other (x, base.x) rows
+   * (1, 1) and (2, 9) and base x {2, 3}, the correlated predicate keeps only 2; binding db1.base.x to the outer struct
+   * field would compare two outer columns and keep only 1.
+   */
+  @Test(dataProvider = "innerPhysicalQualifiers")
+  public void testInnerPhysicalQualifierBindsBeforeOuterAlias(String sql, List<Integer> expected, boolean correlated)
+      throws Exception {
+    CoralObjectId other = id("oh", "db1", "other");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int")).put(other,
+        table(other, "x:int", "base:struct<x:int>"));
+    String trino = translate(provider, localView(ROOT, sql, struct("x:int")),
+        mapping(BASE, id("trino", "db1", "base"), other, id("trino", "db1", "other"))).getSql();
+    if (correlated) {
+      Matcher inner = Pattern.compile("\"trino\"\\.\"db1\"\\.\"base\" AS \"([^\"]+)\"").matcher(trino);
+      assertTrue(inner.find(), trino);
+      assertTrue(count(trino, "(?<!\\.)" + Pattern.quote("\"" + inner.group(1) + "\".\"x\"")) > 0,
+          "the predicate does not read the inner scan: " + trino);
+    }
+
+    Map<List<String>, EmittedTrinoSqlRunner.Table> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "other"),
+        new EmittedTrinoSqlRunner.Table(
+            factory -> factory.builder().add("x", SqlTypeName.INTEGER)
+                .add("base", factory.builder().add("x", SqlTypeName.INTEGER).build()).build(),
+            Arrays.asList(new Object[] { 1, new Object[] { 1 } }, new Object[] { 2, new Object[] { 9 } })));
+    tables.put(Arrays.asList("trino", "db1", "base"),
+        new EmittedTrinoSqlRunner.Table(factory -> factory.builder().add("x", SqlTypeName.INTEGER).build(),
+            Arrays.asList(new Object[] { 2 }, new Object[] { 3 })));
+    List<Integer> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.runTyped(trino, tables)) {
+      actual.add((Integer) row.get(0));
+    }
+    assertEquals(actual, expected, trino);
+  }
+
+  @DataProvider(name = "qualifiedJsonTuples")
+  public Object[][] qualifiedJsonTuples() {
+    return new Object[][] { { "SELECT t.a, t.b FROM db1.base LATERAL VIEW json_tuple(db1.base.j, 'a', 'b') t AS a, b" },
+
+        // beside a same-named relation in the enclosing query
+        { "SELECT x.a, x.b FROM db2.base JOIN (SELECT t.a, t.b, db1.base.id FROM db1.base "
+            + "LATERAL VIEW json_tuple(db1.base.j, 'a', 'b') t AS a, b) x ON x.id = db2.base.id" },
+
+        // control: an aliased operand
+        { "SELECT t.a, t.b FROM db1.base l LATERAL VIEW json_tuple(l.j, 'a', 'b') t AS a, b" } };
+  }
+
+  /**
+   * A multi-key json_tuple reuses one qualified operand for every key. Both extracted fields must read j of db1.base,
+   * not of the same-named db2.base.
+   */
+  @Test(dataProvider = "qualifiedJsonTuples")
+  public void testMultiKeyJsonTupleReadsTheQualifiedInputForEveryKey(String sql) {
+    CoralObjectId other = id("oh", "db2", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "id:int", "j:string")).put(other,
+        table(other, "id:int", "j:string"));
+    String trino = translate(provider, localView(ROOT, sql, struct("a:string", "b:string")),
+        mapping(BASE, id("trino", "db1", "base"), other, id("trino", "db2", "base"))).getSql();
+
+    Matcher scan = Pattern.compile("\"trino\"\\.\"db1\"\\.\"base\" AS \"([^\"]+)\"").matcher(trino);
+    assertTrue(scan.find(), trino);
+    String alias = Pattern.quote("\"" + scan.group(1) + "\".\"j\"");
+    assertEquals(count(trino, "\"json_extract\"\\("), 2, trino);
+    assertEquals(count(trino, "\"json_extract\"\\(" + alias), 2, trino);
+  }
+
+  private static int count(String text, String regex) {
+    Matcher matcher = Pattern.compile(regex).matcher(text);
+    int count = 0;
+    while (matcher.find()) {
+      count++;
+    }
+    return count;
   }
 }

@@ -11,9 +11,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.function.Function;
 
 import org.apache.calcite.DataContext;
 import org.apache.calcite.jdbc.CalciteConnection;
@@ -30,7 +32,7 @@ import org.apache.calcite.sql.type.SqlTypeName;
 
 /**
  * Executes emitted Trino SQL in memory as a semantic oracle, using Calcite's SQL engine over single-column integer
- * tables x keyed by their three-part target identity. Only standard SQL constructs shared by both engines are
+ * tables keyed by their three-part target identity. Only standard SQL constructs shared by both engines are
  * expected in the emitted query.
  */
 final class EmittedTrinoSqlRunner {
@@ -38,19 +40,32 @@ final class EmittedTrinoSqlRunner {
   }
 
   static List<List<Object>> run(String sql, Map<List<String>, List<Integer>> tables) throws SQLException {
+    Map<List<String>, Table> typed = new HashMap<>();
+    for (Map.Entry<List<String>, List<Integer>> table : tables.entrySet()) {
+      List<Object[]> rows = new ArrayList<>();
+      for (Integer x : table.getValue()) {
+        rows.add(new Object[] { x });
+      }
+      typed.put(table.getKey(), new Table(factory -> factory.builder().add("x", SqlTypeName.INTEGER).build(), rows));
+    }
+    return runTyped(sql, typed);
+  }
+
+  /** Runs {@code sql} over tables with caller-defined row types; a struct value is an {@code Object[]}. */
+  static List<List<Object>> runTyped(String sql, Map<List<String>, Table> tables) throws SQLException {
     Properties info = new Properties();
     info.setProperty("lex", "JAVA");
     info.setProperty("quoting", "DOUBLE_QUOTE");
     try (Connection connection = DriverManager.getConnection("jdbc:calcite:", info)) {
       SchemaPlus root = connection.unwrap(CalciteConnection.class).getRootSchema();
-      for (Map.Entry<List<String>, List<Integer>> table : tables.entrySet()) {
+      for (Map.Entry<List<String>, Table> table : tables.entrySet()) {
         SchemaPlus schema = root;
         List<String> path = table.getKey();
         for (String component : path.subList(0, path.size() - 1)) {
           SchemaPlus child = schema.getSubSchema(component);
           schema = child != null ? child : schema.add(component, new AbstractSchema());
         }
-        schema.add(path.get(path.size() - 1), new IntTable(table.getValue()));
+        schema.add(path.get(path.size() - 1), table.getValue());
       }
       List<List<Object>> result = new ArrayList<>();
       try (Statement statement = connection.createStatement(); ResultSet rows = statement.executeQuery(sql)) {
@@ -67,25 +82,23 @@ final class EmittedTrinoSqlRunner {
     }
   }
 
-  private static final class IntTable extends AbstractTable implements ScannableTable {
-    private final List<Integer> rows;
+  static final class Table extends AbstractTable implements ScannableTable {
+    private final Function<RelDataTypeFactory, RelDataType> rowType;
+    private final List<Object[]> rows;
 
-    private IntTable(List<Integer> rows) {
+    Table(Function<RelDataTypeFactory, RelDataType> rowType, List<Object[]> rows) {
+      this.rowType = rowType;
       this.rows = rows;
     }
 
     @Override
     public RelDataType getRowType(RelDataTypeFactory typeFactory) {
-      return typeFactory.builder().add("x", SqlTypeName.INTEGER).build();
+      return rowType.apply(typeFactory);
     }
 
     @Override
     public Enumerable<Object[]> scan(DataContext root) {
-      List<Object[]> data = new ArrayList<>();
-      for (Integer row : rows) {
-        data.add(new Object[] { row });
-      }
-      return Linq4j.asEnumerable(data);
+      return Linq4j.asEnumerable(rows);
     }
   }
 }
