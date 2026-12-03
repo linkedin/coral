@@ -359,7 +359,7 @@ public class NativeViewExpansionTest {
 
   /**
    * Neither distinct catalog oh nor OH matches oH exactly, and both match it case-insensitively. The reference is
-   * ambiguous and must fail rather than read either table.
+   * ambiguous: it must fail at the root, not as a missing catalog, and without reading either table.
    */
   @Test
   public void testAmbiguousCaseInsensitiveCatalogFails() throws Exception {
@@ -372,8 +372,11 @@ public class NativeViewExpansionTest {
     try (NativeViewResolution request =
         NativeViewResolution.open(provider, root, localView(root, "SELECT x FROM oH.db1.t", struct("x:int")))) {
       NativeViewResolutionException e = expectNativeFailure(request::expand);
-      assertEquals(e.getIdentityPath().get(0), root, e.toString());
+      assertNotEquals(e.getCategory(), NOT_FOUND, "ambiguity is not a missing catalog: " + e);
+      assertEquals(e.getIdentityPath(), Collections.singletonList(root), e.toString());
     }
+    assertEquals(provider.reads(lower), 0);
+    assertEquals(provider.reads(upper), 0);
   }
 
   /** Control: a single case-insensitive catalog candidate still resolves. */

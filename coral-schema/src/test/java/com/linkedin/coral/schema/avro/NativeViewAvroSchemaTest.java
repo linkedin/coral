@@ -290,13 +290,13 @@ public class NativeViewAvroSchemaTest {
   public Object[][] partnerOuterJoinFields() {
     return new Object[][] {
         // a required partner field with a default
-        { "int", "\"int\",\"default\":7", 7 },
+        { "int", "\"int\",\"default\":7", 7, new Schema.Type[] { Schema.Type.INT } },
 
         // a single-branch partner union with a default
-        { "int", "[\"int\"],\"default\":7", 7 },
+        { "int", "[\"int\"],\"default\":7", 7, new Schema.Type[] { Schema.Type.INT } },
 
-        // a Hive union whose partner union already contains null in the middle
-        { "struct<tag:int,field0:int,field1:string>", "[\"int\",\"null\",\"string\"]", null } };
+        // a Hive union whose partner union already contains null; the existing union-struct merge puts null first
+        { "struct<tag:int,field0:int,field1:string>", "[\"int\",\"null\",\"string\"]", null, new Schema.Type[] { Schema.Type.NULL, Schema.Type.INT, Schema.Type.STRING } } };
   }
 
   private static Schema.Field joinedPartnerField(String coralType, String avroType, String join) {
@@ -322,13 +322,23 @@ public class NativeViewAvroSchemaTest {
     return branches;
   }
 
-  /** Control: through an inner join the partner field keeps its default and its branches. */
+  /** Control: through an inner join the partner field keeps its default and its merged partner branches. */
   @Test(dataProvider = "partnerOuterJoinFields")
-  public void testInnerJoinKeepsPartnerField(String coralType, String avroType, Integer partnerDefault) {
+  public void testInnerJoinKeepsPartnerField(String coralType, String avroType, Integer partnerDefault,
+      Schema.Type[] mergedBranches) {
     Schema.Field y = joinedPartnerField(coralType, avroType, "JOIN");
 
     assertEquals(y.defaultVal(), partnerDefault, y.toString());
-    assertFalse(nonNullBranches(y.schema()).isEmpty(), y.toString());
+    assertEquals(branchTypes(y.schema()), Arrays.asList(mergedBranches), y.toString());
+  }
+
+  private static List<Schema.Type> branchTypes(Schema schema) {
+    List<Schema.Type> types = new ArrayList<>();
+    for (Schema branch : schema.getType() == Schema.Type.UNION ? schema.getTypes()
+        : Collections.singletonList(schema)) {
+      types.add(branch.getType());
+    }
+    return types;
   }
 
   /**
@@ -336,8 +346,8 @@ public class NativeViewAvroSchemaTest {
    * contains null keeps its branches and order, and a partner default is kept with its own type as first branch.
    */
   @Test(dataProvider = "partnerOuterJoinFields")
-  public void testLeftJoinKeepsPartnerDefaultAndExistingNull(String coralType, String avroType,
-      Integer partnerDefault) {
+  public void testLeftJoinKeepsPartnerDefaultAndExistingNull(String coralType, String avroType, Integer partnerDefault,
+      Schema.Type[] mergedBranches) {
     Schema inner = joinedPartnerField(coralType, avroType, "JOIN").schema();
     Schema.Field field = joinedPartnerField(coralType, avroType, "LEFT JOIN");
     Schema y = field.schema();
@@ -350,7 +360,8 @@ public class NativeViewAvroSchemaTest {
     }
     assertEquals(nulls, 1, y.toString());
     assertEquals(nonNullBranches(y), nonNullBranches(inner), y.toString());
-    if (inner.getType() == Schema.Type.UNION && inner.getTypes().size() > nonNullBranches(inner).size()) {
+    if (Arrays.asList(mergedBranches).contains(Schema.Type.NULL)) {
+      assertEquals(branchTypes(y), Arrays.asList(mergedBranches), y.toString());
       assertEquals(y, inner);
     }
     if (partnerDefault != null) {
