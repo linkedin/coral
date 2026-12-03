@@ -124,8 +124,13 @@ public class VersionedSqlUserDefinedFunction extends SqlUserDefinedFunction {
   @Override
   public RelDataType deriveType(SqlValidator validator, SqlValidatorScope scope, SqlCall call) {
     RelDataType relDataType = super.deriveType(validator, scope, call);
-    ((SqlBasicCall) call).setOperator(new VersionedSqlUserDefinedFunction((SqlUserDefinedFunction) (call.getOperator()),
-        ivyDependencies, originalViewTextFunctionName, functionClassName));
+    ((SqlBasicCall) call).setOperator(restored((SqlUserDefinedFunction) call.getOperator()));
     return relDataType;
+  }
+
+  /** The operator to leave on a call after validation selected {@code selected} for it. */
+  SqlUserDefinedFunction restored(SqlUserDefinedFunction selected) {
+    return new VersionedSqlUserDefinedFunction(selected, ivyDependencies, originalViewTextFunctionName,
+        functionClassName);
   }
 }

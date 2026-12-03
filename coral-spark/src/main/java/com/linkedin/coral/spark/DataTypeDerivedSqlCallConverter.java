@@ -21,6 +21,7 @@ import com.linkedin.coral.common.transformers.SqlCallTransformers;
 import com.linkedin.coral.common.utils.TypeDerivationUtil;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
 import com.linkedin.coral.hive.hive2rel.NativeSourceValidation;
+import com.linkedin.coral.hive.hive2rel.functions.NativeBoundUdf;
 import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunction;
 import com.linkedin.coral.spark.containers.SparkUDFInfo;
 import com.linkedin.coral.spark.transformers.ExtractUnionFunctionTransformer;
@@ -70,12 +71,13 @@ public class DataTypeDerivedSqlCallConverter extends SqlShuttle {
   public DataTypeDerivedSqlCallConverter(NativeSourceValidation validation, SqlNode topSqlNode,
       Set<SparkUDFInfo> sparkUDFInfos, CoralObjectId rootId) {
     this.toRelConverter = null;
-    // Versioned UDF calls carry operators that the validator can only find by name once they are registered.
+    // Versioned UDF calls carry operators that the validator can only find by name once they are registered; a bound
+    // native UDF is found by its own operator and is registered nowhere.
     topSqlNode.accept(new SqlShuttle() {
       @Override
       public SqlNode visit(SqlCall call) {
         if (call instanceof SqlBasicCall && call.getOperator() instanceof VersionedSqlUserDefinedFunction
-            && call.getOperator().getName().contains(".")) {
+            && !(call.getOperator() instanceof NativeBoundUdf) && call.getOperator().getName().contains(".")) {
           validation.getFunctionResolver().addDynamicFunctionToTheRegistry(call.getOperator().getName(),
               new Function(call.getOperator().getName(), call.getOperator()));
         }

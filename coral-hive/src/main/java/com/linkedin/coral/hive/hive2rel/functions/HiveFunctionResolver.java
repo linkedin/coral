@@ -7,6 +7,7 @@ package com.linkedin.coral.hive.hive2rel.functions;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -53,6 +54,9 @@ public class HiveFunctionResolver {
   // Null unless this resolver owns the loaders it creates, which only a native request, that closes its resolvers,
   // does. Legacy resolvers are never closed, so tracking their loaders would only keep them reachable.
   private final List<AutoCloseable> ownedInferences;
+  // The inference of each declaration, and the function of each declaration and arity, of a native request.
+  private final Map<List<Object>, HiveGenericUDFReturnTypeInference> nativeInferences = new HashMap<>();
+  private final Map<List<Object>, Function> nativeFunctions = new HashMap<>();
 
   public HiveFunctionResolver(FunctionRegistry registry, ConcurrentHashMap<String, Function> dynamicRegistry) {
     this(registry, dynamicRegistry, false);
@@ -169,11 +173,41 @@ public class HiveFunctionResolver {
         }
       }
       if (declared != null) {
-        functions = resolveDeclaredFunction(functionName, declared.getImplementationClass(),
-            declared.getArtifactCoordinates(), numOfOperands, true);
+        functions = registry.lookup(removeVersioningPrefix(declared.getImplementationClass())).isEmpty()
+            ? ImmutableList.of(boundNativeFunction(functionName, declared, numOfOperands))
+            : resolveDeclaredFunction(functionName, declared.getImplementationClass(),
+                declared.getArtifactCoordinates(), numOfOperands, true);
       }
     }
     return pickResolved(functionName, functions);
+  }
+
+  /**
+   * The function of a declared UDF that no registry knows, bound to its declaration and the number of operands of the
+   * call. A declaration and arity always give the same operator, and it infers return types with the loader of its
+   * own declaration, so neither another artifact nor another arity of the same class can reach it by class name.
+   */
+  private Function boundNativeFunction(String authoredName, CoralViewUdf declared, int numOfOperands) {
+    List<String> artifacts = ImmutableList.copyOf(declared.getArtifactCoordinates());
+    String className = declared.getImplementationClass();
+    List<Object> declaration = ImmutableList.of(className, artifacts);
+    HiveGenericUDFReturnTypeInference inference = nativeInferences.get(declaration);
+    if (inference == null) {
+      inference = new HiveGenericUDFReturnTypeInference(className, artifacts, false);
+      if (ownedInferences != null) {
+        ownedInferences.add(inference);
+      }
+      nativeInferences.put(declaration, inference);
+    }
+    List<Object> binding = ImmutableList.of(className, artifacts, numOfOperands);
+    Function function = nativeFunctions.get(binding);
+    if (function == null) {
+      function = new Function(className,
+          new NativeBoundUdf(new SqlUserDefinedFunction(new SqlIdentifier(className, ZERO), inference, null,
+              createSqlOperandTypeChecker(numOfOperands), null, null), artifacts, authoredName, className));
+      nativeFunctions.put(binding, function);
+    }
+    return function;
   }
 
   private Function pickResolved(String originalViewTextFunctionName, Collection<Function> functions) {
