@@ -567,6 +567,8 @@ public class NativeEmitterUdfLoaderIsolatedTest {
     }
     assertDeclaredCall(rel, aFirst ? 0 : 1, "fn_a", INT_ARTIFACT, SqlTypeName.INTEGER);
     assertDeclaredCall(rel, aFirst ? 1 : 0, "fn_b", bArtifacts, bType);
+    // calls of the same operand differ by their declarations, also when their types are the same
+    assertNotEquals(callOf(rel, 0), callOf(rel, 1), RelOptUtil.toString(rel));
 
     SparkViewExpansion spark = emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::spark, FN_A, fnB).output;
     assertEquals(count(spark.getSql(), Pattern.quote("fn_a(base.x) a")), 1, spark.getSql());
@@ -601,11 +603,14 @@ public class NativeEmitterUdfLoaderIsolatedTest {
     boolean aFirst = stored.startsWith("a");
 
     RelNode rel = emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::expanded, FN_A, FN_B_SAME_ARTIFACT).output;
+    // each declaration infers its type with its own loader, though both name one class in one artifact
+    assertEquals(distinctRecordedLoaders().size(), 2, String.valueOf(UdfLoaderRecorder.loaders()));
     if (sql.contains("GROUP BY")) {
       assertEquals(groupCount(rel), 2, RelOptUtil.toString(rel));
     }
     assertDeclaredCall(rel, aFirst ? 0 : 1, "fn_a", INT_ARTIFACT, SqlTypeName.INTEGER);
     assertDeclaredCall(rel, aFirst ? 1 : 0, "fn_b", INT_ARTIFACT, SqlTypeName.INTEGER);
+    assertNotEquals(callOf(rel, 0), callOf(rel, 1), RelOptUtil.toString(rel));
 
     SparkViewExpansion spark =
         emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::spark, FN_A, FN_B_SAME_ARTIFACT).output;
