@@ -1437,6 +1437,23 @@ public class NativeViewTrinoTranslationTest {
     if (innerOwner) {
       assertEquals(count(trino, Pattern.quote(innerAlias + ".\"owner_id\" = 1")), 1, trino);
     }
+    if (!outerField) {
+      // the local comparison is uncorrelated, so it runs: over member s.f {1, 0} and connections s.f {0}, no row
+      Map<List<String>, EmittedTrinoSqlRunner.Table> tables = new HashMap<>();
+      tables.put(Arrays.asList("trino", "db1", "member"),
+          new EmittedTrinoSqlRunner.Table(factory -> factory.builder().add("id", SqlTypeName.BIGINT)
+              .add("s", ((org.apache.calcite.adapter.java.JavaTypeFactory) factory).createStructType(FLong.class))
+              .build(), Arrays.asList(new Object[] { 1L, new FLong(1L) }, new Object[] { 2L, new FLong(0L) })));
+      tables.put(Arrays.asList("trino", "db1", "connections"),
+          new EmittedTrinoSqlRunner.Table(factory -> factory.builder().add("owner_id", SqlTypeName.BIGINT)
+              .add("s", ((org.apache.calcite.adapter.java.JavaTypeFactory) factory).createStructType(FLong.class))
+              .build(), Collections.singletonList(new Object[] { 1L, new FLong(0L) })));
+      try {
+        assertEquals(EmittedTrinoSqlRunner.runTyped(trino, tables), Collections.emptyList(), trino);
+      } catch (java.sql.SQLException e) {
+        throw new AssertionError(trino, e);
+      }
+    }
   }
 
   /** The alias of the single scan of trino.db1.<name> in emitted SQL. */
