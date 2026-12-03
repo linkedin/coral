@@ -70,8 +70,8 @@ final class NativeViewScope implements AutoCloseable {
   private Map<SqlNode, VisibleRelation> relations = new IdentityHashMap<>();
 
   /**
-   * @param viewId the view whose definition this scope serves, or null for qualified-only validation
-   * @param definition the definition of {@code viewId}, or null
+   * @param viewId the view whose definition this scope serves
+   * @param definition the definition of {@code viewId}
    */
   NativeViewScope(NativeViewResolution request, CoralObjectId viewId, CoralViewDefinition definition,
       CalciteSchema rootSchema, JavaTypeFactory typeFactory, RelOptCluster cluster,
@@ -94,10 +94,7 @@ final class NativeViewScope implements AutoCloseable {
         ChainedSqlOperatorTable.of(SqlStdOperatorTable.instance(), new DaliOperatorTable(functionResolver));
     CalciteCatalogReader catalogReader =
         new NativeCatalogReader(rootSchema, schemaPaths, typeFactory, connectionConfig);
-    // Generated source validation has no authored names to bind: its scans are already canonical and aliased.
-    this.validator =
-        definition == null ? new NativeGeneratedValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL, request)
-            : new NativeSqlValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL, this);
+    this.validator = new NativeSqlValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL, this);
     this.converter =
         new HiveSqlToRelConverter(NO_VIEW_EXPANDER, validator, catalogReader, cluster, new NativeConvertletTable(),
             SqlToRelConverter.configBuilder().withRelBuilderFactory(HiveRelBuilder.LOGICAL_BUILDER).build(), false);
@@ -275,7 +272,7 @@ final class NativeViewScope implements AutoCloseable {
   }
 
   /** Resolves relations through an ordered list of schema paths, as for legacy Hive converters. */
-  private static final class NativeCatalogReader extends CalciteCatalogReader {
+  static final class NativeCatalogReader extends CalciteCatalogReader {
     NativeCatalogReader(CalciteSchema rootSchema, List<List<String>> schemaPaths, RelDataTypeFactory typeFactory,
         CalciteConnectionConfig config) {
       super(rootSchema, SqlNameMatchers.withCaseSensitive(config != null && config.caseSensitive()), schemaPaths,

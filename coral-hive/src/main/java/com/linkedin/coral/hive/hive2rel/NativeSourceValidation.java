@@ -5,30 +5,48 @@
  */
 package com.linkedin.coral.hive.hive2rel;
 
-import org.apache.calcite.sql.validate.SqlValidator;
+import org.apache.calcite.prepare.CalciteCatalogReader;
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlOperatorTable;
 
+import com.linkedin.coral.common.utils.TypeDerivationUtil;
 import com.linkedin.coral.hive.hive2rel.functions.HiveFunctionResolver;
 
 
 /**
- * A validator over the captured base tables of a {@link NativeViewResolution}, for SQL trees whose relations are
- * fully qualified canonical identities, together with the function resolver the validator uses. It is created by
- * {@link NativeViewResolution#newSourceValidation()} and is valid only while that request is open.
+ * The type derivation context of the SQL generated from a native plan, whose relations are fully qualified canonical
+ * identities of base tables that a {@link NativeViewResolution} has captured, together with the function resolver the
+ * derivation uses. It is created by {@link NativeViewResolution#newSourceValidation()} and is valid only while that
+ * request is open. It derives the type of a candidate expression and hands back nothing but that type: no validator,
+ * validated tree or scope of a candidate is ever exposed.
  */
-public final class NativeSourceValidation {
-  private final SqlValidator validator;
+public final class NativeSourceValidation implements TypeDerivationUtil.NativeCandidateTypes {
+  private final NativeGeneratedCandidateRunner runner;
+  private final SqlOperatorTable operatorTable;
+  private final CalciteCatalogReader catalogReader;
   private final HiveFunctionResolver functionResolver;
 
-  NativeSourceValidation(SqlValidator validator, HiveFunctionResolver functionResolver) {
-    this.validator = validator;
+  NativeSourceValidation(NativeGeneratedCandidateRunner runner, SqlOperatorTable operatorTable,
+      CalciteCatalogReader catalogReader, HiveFunctionResolver functionResolver) {
+    this.runner = runner;
+    this.operatorTable = operatorTable;
+    this.catalogReader = catalogReader;
     this.functionResolver = functionResolver;
   }
 
-  public SqlValidator getValidator() {
-    return validator;
+  @Override
+  public RelDataType typeOf(SqlNode candidate) throws InterruptedException {
+    return runner.typeOf(candidate, operatorTable, catalogReader);
   }
 
-  /** Dynamically resolved functions can be registered here so that the validator can derive their types. */
+  @Override
+  public RelDataTypeFactory getTypeFactory() {
+    return runner.getTypeFactory();
+  }
+
+  /** Dynamically resolved functions can be registered here so that derivation can derive their types. */
   public HiveFunctionResolver getFunctionResolver() {
     return functionResolver;
   }

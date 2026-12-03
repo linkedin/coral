@@ -82,8 +82,7 @@ public class DataTypeDerivedSqlCallConverter extends SqlShuttle {
         return super.visit(call);
       }
     });
-    typeDerivationUtil =
-        TypeDerivationUtil.forNativeView(validation.getValidator(), topSqlNode, Stage.EMIT_SPARK, rootId);
+    typeDerivationUtil = TypeDerivationUtil.forNativeView(validation, topSqlNode, Stage.EMIT_SPARK, rootId);
     operatorTransformerList =
         SqlCallTransformers.of(new ExtractUnionFunctionTransformer(typeDerivationUtil, sparkUDFInfos));
   }

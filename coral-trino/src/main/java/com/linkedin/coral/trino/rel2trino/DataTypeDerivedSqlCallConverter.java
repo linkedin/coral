@@ -59,7 +59,7 @@ public class DataTypeDerivedSqlCallConverter extends SqlShuttle {
    */
   public DataTypeDerivedSqlCallConverter(NativeSourceValidation validation, SqlNode topSqlNode, CoralObjectId rootId) {
     this(validation.getFunctionResolver(), topSqlNode,
-        TypeDerivationUtil.forNativeView(validation.getValidator(), topSqlNode, Stage.TRANSLATE, rootId));
+        TypeDerivationUtil.forNativeView(validation, topSqlNode, Stage.TRANSLATE, rootId));
   }
 
   private DataTypeDerivedSqlCallConverter(HiveToRelConverter toRelConverter, SqlNode topSqlNode) {

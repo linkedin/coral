@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.concurrent.CancellationException;
 
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.runtime.CalciteContextException;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlIdentifier;
@@ -33,18 +34,36 @@ import com.linkedin.coral.common.catalog.NativeViewResolutionException;
  */
 public class TypeDerivationUtil {
   private final SqlValidator sqlValidator;
+  // Set instead of a validator for generated native SQL: each candidate is validated, and its type read, by the owner
+  // of the candidate, which hands back nothing but the type.
+  private final NativeCandidateTypes candidateTypes;
   private final List<SqlSelect> topSelectNodes = new ArrayList<>();
   // Non-null only for native views, where terminal failures must not be mistaken for candidate validation misses.
   private final NativeViewResolutionException.Stage nativeStage;
   private final CoralObjectId nativeRootId;
 
-  public TypeDerivationUtil(SqlValidator sqlValidator, SqlNode topSqlNode) {
-    this(sqlValidator, topSqlNode, null, null);
+  /**
+   * Derives the type of the first projected expression of a generated SELECT. The implementation owns everything
+   * needed to validate the candidate and releases it before returning, whatever the outcome: only the type, created by
+   * the factory it exposes, leaves.
+   */
+  public interface NativeCandidateTypes {
+    /**
+     * @throws InterruptedException if the derivation was interrupted
+     */
+    RelDataType typeOf(SqlNode candidate) throws InterruptedException;
+
+    RelDataTypeFactory getTypeFactory();
   }
 
-  private TypeDerivationUtil(SqlValidator sqlValidator, SqlNode topSqlNode,
+  public TypeDerivationUtil(SqlValidator sqlValidator, SqlNode topSqlNode) {
+    this(sqlValidator, null, topSqlNode, null, null);
+  }
+
+  private TypeDerivationUtil(SqlValidator sqlValidator, NativeCandidateTypes candidateTypes, SqlNode topSqlNode,
       NativeViewResolutionException.Stage nativeStage, CoralObjectId nativeRootId) {
     this.sqlValidator = sqlValidator;
+    this.candidateTypes = candidateTypes;
     this.nativeStage = nativeStage;
     this.nativeRootId = nativeRootId;
     topSqlNode.accept(new SqlNodePreprocessorForTypeDerivation());
@@ -59,7 +78,16 @@ public class TypeDerivationUtil {
    */
   public static TypeDerivationUtil forNativeView(SqlValidator sqlValidator, SqlNode topSqlNode,
       NativeViewResolutionException.Stage stage, CoralObjectId rootId) {
-    return new TypeDerivationUtil(sqlValidator, topSqlNode, stage, rootId);
+    return new TypeDerivationUtil(sqlValidator, null, topSqlNode, stage, rootId);
+  }
+
+  /**
+   * Like {@link #forNativeView(SqlValidator, SqlNode, NativeViewResolutionException.Stage, CoralObjectId)}, for
+   * generated SQL whose candidates are validated, one at a time, by {@code candidateTypes}.
+   */
+  public static TypeDerivationUtil forNativeView(NativeCandidateTypes candidateTypes, SqlNode topSqlNode,
+      NativeViewResolutionException.Stage stage, CoralObjectId rootId) {
+    return new TypeDerivationUtil(null, candidateTypes, topSqlNode, stage, rootId);
   }
 
   /**
@@ -85,13 +113,15 @@ public class TypeDerivationUtil {
    * @throws RuntimeException if the RelDataType cannot be derived for the given SqlNode.
    */
   public RelDataType getRelDataType(SqlNode sqlNode) {
-    if (sqlValidator == null) {
+    if (sqlValidator == null && candidateTypes == null) {
       throw new RuntimeException("SqlValidator does not exist to derive the RelDataType for SqlNode: " + sqlNode);
     }
 
-    RelDataType cachedDataType = sqlValidator.getValidatedNodeTypeIfKnown(sqlNode);
-    if (cachedDataType != null) {
-      return cachedDataType;
+    if (candidateTypes == null) {
+      RelDataType cachedDataType = sqlValidator.getValidatedNodeTypeIfKnown(sqlNode);
+      if (cachedDataType != null) {
+        return cachedDataType;
+      }
     }
 
     // Retained so the terminal RuntimeException can report why derivation failed. Candidate SELECTs are
@@ -105,6 +135,9 @@ public class TypeDerivationUtil {
           topSqlSelectNode.getOffset(), topSqlSelectNode.getFetch());
 
       try {
+        if (candidateTypes != null) {
+          return candidateTypes.typeOf(dummySqlSelect);
+        }
         SqlNode validated = sqlValidator.validate(dummySqlSelect);
         // A native validator validates a copy of the candidate, so the type is read from the node it returns.
         return sqlValidator.getValidatedNodeType(nativeStage != null ? validated : dummySqlSelect).getFieldList().get(0)
@@ -121,6 +154,9 @@ public class TypeDerivationUtil {
     try {
       final SqlSelect dummySqlSelect = new SqlSelect(topSelectNodes.get(0).getParserPosition(), null,
           SqlNodeList.of(sqlNode), topSelectNodes.get(0), null, null, null, null, null, null, null);
+      if (candidateTypes != null) {
+        return candidateTypes.typeOf(dummySqlSelect);
+      }
       SqlNode validated = sqlValidator.validate(dummySqlSelect);
       if (nativeStage != null) {
         return sqlValidator.getValidatedNodeType(validated).getFieldList().get(0).getType();
@@ -196,7 +232,8 @@ public class TypeDerivationUtil {
   }
 
   public RelDataType leastRestrictive(List<RelDataType> types) {
-    return sqlValidator.getTypeFactory().leastRestrictive(types);
+    return (candidateTypes != null ? candidateTypes.getTypeFactory() : sqlValidator.getTypeFactory())
+        .leastRestrictive(types);
   }
 
   private class SqlNodePreprocessorForTypeDerivation extends SqlShuttle {

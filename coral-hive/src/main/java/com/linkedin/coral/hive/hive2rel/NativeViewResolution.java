@@ -20,6 +20,11 @@ import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
+
+import javax.annotation.Nullable;
+
+import com.google.common.collect.ImmutableList;
 
 import org.apache.calcite.adapter.java.JavaTypeFactory;
 import org.apache.calcite.config.CalciteConnectionConfig;
@@ -29,6 +34,7 @@ import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
+import org.apache.calcite.prepare.CalciteCatalogReader;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.RelVisitor;
@@ -37,6 +43,9 @@ import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.runtime.CalciteContextException;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlOperatorTable;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.util.ChainedSqlOperatorTable;
 import org.apache.calcite.sql.validate.SqlValidatorException;
 
 import com.linkedin.coral.common.CoralJavaTypeFactoryImpl;
@@ -53,6 +62,8 @@ import com.linkedin.coral.common.functions.UnknownSqlFunctionException;
 import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.common.utils.NativeFailures;
 import com.linkedin.coral.hive.hive2rel.functions.ConflictingUdfDeclarationException;
+import com.linkedin.coral.hive.hive2rel.functions.HiveFunctionResolver;
+import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
 import com.linkedin.coral.hive.hive2rel.parsetree.UnexpectedASTChildCountException;
 import com.linkedin.coral.hive.hive2rel.parsetree.UnhandledASTTokenException;
 import com.linkedin.coral.hive.hive2rel.parsetree.UnsupportedASTException;
@@ -85,6 +96,8 @@ public final class NativeViewResolution implements AutoCloseable {
   private final Set<String> implicitCatalogs = new LinkedHashSet<>();
   private final Map<CoralObjectId, ResolvedView> resolved = new HashMap<>();
   private final List<NativeViewScope> scopes = new ArrayList<>();
+  private final List<HiveFunctionResolver> sourceResolvers = new ArrayList<>();
+  private final NativeGeneratedCandidateRunner generatedCandidates;
   private final NativeRequestCatalog catalog;
   private final JavaTypeFactory typeFactory;
   private final RelOptCluster cluster;
@@ -102,6 +115,7 @@ public final class NativeViewResolution implements AutoCloseable {
     this.implicitCatalogs.add(rootId.getCatalog());
     this.typeFactory = new CoralJavaTypeFactoryImpl(new HiveTypeSystem());
     this.cluster = RelOptCluster.create(new VolcanoPlanner(), new HiveRexBuilder(typeFactory));
+    this.generatedCandidates = new NativeGeneratedCandidateRunner(this, typeFactory);
     this.rootSchema = CalciteSchema.createRootSchema(false, false, "", new NativeCalciteSchemas.RootSchema(this));
     this.generatedSchema =
         CalciteSchema.createRootSchema(false, false, "", new NativeCalciteSchemas.GeneratedRootSchema(this));
@@ -190,8 +204,36 @@ public final class NativeViewResolution implements AutoCloseable {
    */
   public NativeSourceValidation newSourceValidation() {
     checkOpen();
-    NativeViewScope scope = newScope(null, null, generatedSchema);
-    return new NativeSourceValidation(scope.getValidator(), scope.getFunctionResolver());
+    // The resolver lives with the request. Candidates are made one at a time, from this provider-free configuration.
+    HiveFunctionResolver functionResolver =
+        new HiveFunctionResolver(new StaticHiveFunctionRegistry(), new ConcurrentHashMap<>(), true);
+    sourceResolvers.add(functionResolver);
+    SqlOperatorTable operatorTable =
+        ChainedSqlOperatorTable.of(SqlStdOperatorTable.instance(), new DaliOperatorTable(functionResolver));
+    CalciteCatalogReader catalogReader = new NativeViewScope.NativeCatalogReader(generatedSchema,
+        ImmutableList.<List<String>> of(ImmutableList.<String> of()), typeFactory, connectionConfig);
+    return new NativeSourceValidation(generatedCandidates, operatorTable, catalogReader, functionResolver);
+  }
+
+  /** The number of generated candidates that exist now: 0, or 1 while one is being validated. */
+  int liveGeneratedCandidates() {
+    return generatedCandidates.live();
+  }
+
+  /** The number of generated candidates this request has created. */
+  long createdGeneratedCandidates() {
+    return generatedCandidates.created();
+  }
+
+  /** Sets, or with null removes, the hook that runs before each generated candidate is validated. */
+  void setBeforeGeneratedCandidateValidation(@Nullable BeforeGeneratedCandidateValidation hook) {
+    generatedCandidates.setBefore(hook);
+  }
+
+  /** Runs just before a generated candidate is validated. */
+  @FunctionalInterface
+  interface BeforeGeneratedCandidateValidation {
+    void run() throws InterruptedException;
   }
 
   /** Releases everything the request owns, in reverse order of creation. Idempotent. */
@@ -213,6 +255,18 @@ public final class NativeViewResolution implements AutoCloseable {
         }
       }
     }
+    for (int i = sourceResolvers.size() - 1; i >= 0; i--) {
+      try {
+        sourceResolvers.get(i).close();
+      } catch (RuntimeException e) {
+        if (failure == null) {
+          failure = e;
+        } else {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+    sourceResolvers.clear();
     scopes.clear();
     resolved.clear();
     handles.clear();
