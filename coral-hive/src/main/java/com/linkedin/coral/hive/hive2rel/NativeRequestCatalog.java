@@ -61,18 +61,10 @@ final class NativeRequestCatalog implements CoralCatalog {
     return snapshot;
   }
 
-  /** The identities of the base tables, not views, that this request has captured. */
-  List<CoralObjectId> capturedBaseTables() {
+  /** The snapshot this request already holds for {@code id}, or null; the provider is never asked. */
+  CoralTable captured(CoralObjectId id) {
     checkOpen();
-    List<CoralObjectId> ids = new ArrayList<>();
-    for (Map.Entry<CoralObjectId, CoralTable> entry : captured.entrySet()) {
-      CoralTable table = entry.getValue();
-      if (table != null && !table.getNativeViewDefinition().isPresent()
-          && table.tableType() != com.linkedin.coral.common.catalog.TableType.VIEW) {
-        ids.add(entry.getKey());
-      }
-    }
-    return ids;
+    return captured.get(id);
   }
 
   /** Applies the provider's naming rules; a failing or nonconforming provider is a typed lookup failure. */

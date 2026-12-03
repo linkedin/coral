@@ -105,8 +105,10 @@ public class TypeDerivationUtil {
           topSqlSelectNode.getOffset(), topSqlSelectNode.getFetch());
 
       try {
-        sqlValidator.validate(dummySqlSelect);
-        return sqlValidator.getValidatedNodeType(dummySqlSelect).getFieldList().get(0).getType();
+        SqlNode validated = sqlValidator.validate(dummySqlSelect);
+        // A native validator validates a copy of the candidate, so the type is read from the node it returns.
+        return sqlValidator.getValidatedNodeType(nativeStage != null ? validated : dummySqlSelect).getFieldList().get(0)
+            .getType();
       } catch (Throwable t) {
         lastFailure = candidateFailure(t);
       }
@@ -119,7 +121,10 @@ public class TypeDerivationUtil {
     try {
       final SqlSelect dummySqlSelect = new SqlSelect(topSelectNodes.get(0).getParserPosition(), null,
           SqlNodeList.of(sqlNode), topSelectNodes.get(0), null, null, null, null, null, null, null);
-      sqlValidator.validate(dummySqlSelect);
+      SqlNode validated = sqlValidator.validate(dummySqlSelect);
+      if (nativeStage != null) {
+        return sqlValidator.getValidatedNodeType(validated).getFieldList().get(0).getType();
+      }
       return sqlValidator.getValidatedNodeType(sqlNode);
     } catch (Throwable t) {
       lastFailure = candidateFailure(t);

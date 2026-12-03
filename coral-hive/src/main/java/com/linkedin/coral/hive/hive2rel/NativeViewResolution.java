@@ -88,8 +88,10 @@ public final class NativeViewResolution implements AutoCloseable {
   private final JavaTypeFactory typeFactory;
   private final RelOptCluster cluster;
   private final CalciteSchema rootSchema;
-  private final CalciteSchema capturedSchema;
+  private final CalciteSchema generatedSchema;
   private final Map<String, CoralObjectId> handles = new HashMap<>();
+  private final Map<String, CoralObjectId> generatedHandles = new HashMap<>();
+  private final Map<CoralObjectId, String> generatedHandleByTarget = new HashMap<>();
   private final CalciteConnectionConfig connectionConfig;
   private boolean closed;
 
@@ -100,8 +102,8 @@ public final class NativeViewResolution implements AutoCloseable {
     this.typeFactory = new CoralJavaTypeFactoryImpl(new HiveTypeSystem());
     this.cluster = RelOptCluster.create(new VolcanoPlanner(), new HiveRexBuilder(typeFactory));
     this.rootSchema = CalciteSchema.createRootSchema(false, false, "", new NativeCalciteSchemas.RootSchema(this));
-    this.capturedSchema =
-        CalciteSchema.createRootSchema(false, false, "", new NativeCalciteSchemas.CapturedRootSchema(this));
+    this.generatedSchema =
+        CalciteSchema.createRootSchema(false, false, "", new NativeCalciteSchemas.GeneratedRootSchema(this));
     Properties properties = new Properties();
     properties.setProperty(CalciteConnectionProperty.CASE_SENSITIVE.camelName(), String.valueOf(false));
     this.connectionConfig = new CalciteConnectionConfigImpl(properties);
@@ -187,7 +189,7 @@ public final class NativeViewResolution implements AutoCloseable {
    */
   public NativeSourceValidation newSourceValidation() {
     checkOpen();
-    NativeViewScope scope = newScope(null, null, capturedSchema);
+    NativeViewScope scope = newScope(null, null, generatedSchema);
     return new NativeSourceValidation(scope.getValidator(), scope.getFunctionResolver());
   }
 
@@ -213,6 +215,8 @@ public final class NativeViewResolution implements AutoCloseable {
     scopes.clear();
     resolved.clear();
     handles.clear();
+    generatedHandles.clear();
+    generatedHandleByTarget.clear();
     active.clear();
     activeSet.clear();
     catalog.close();
@@ -261,6 +265,23 @@ public final class NativeViewResolution implements AutoCloseable {
     String handle = "h" + handles.size();
     handles.put(handle, id);
     return handle;
+  }
+
+  /** The private handle under which generated SQL reads the captured base table {@code id}. */
+  String generatedHandle(CoralObjectId id) {
+    checkOpen();
+    String handle = generatedHandleByTarget.get(id);
+    if (handle == null) {
+      handle = "g" + generatedHandles.size();
+      generatedHandles.put(handle, id);
+      generatedHandleByTarget.put(id, handle);
+    }
+    return handle;
+  }
+
+  /** The identity a generated handle stands for, or null if there is no such handle. */
+  CoralObjectId generatedHandleTarget(String handle) {
+    return generatedHandles.get(handle);
   }
 
   /** The identity a handle stands for, or null if there is no such handle. */

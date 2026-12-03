@@ -95,8 +95,9 @@ final class NativeViewScope implements AutoCloseable {
     CalciteCatalogReader catalogReader =
         new NativeCatalogReader(rootSchema, schemaPaths, typeFactory, connectionConfig);
     // Generated source validation has no authored names to bind: its scans are already canonical and aliased.
-    this.validator = definition == null ? new HiveSqlValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL)
-        : new NativeSqlValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL, this);
+    this.validator =
+        definition == null ? new NativeGeneratedValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL, request)
+            : new NativeSqlValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL, this);
     this.converter =
         new HiveSqlToRelConverter(NO_VIEW_EXPANDER, validator, catalogReader, cluster, new NativeConvertletTable(),
             SqlToRelConverter.configBuilder().withRelBuilderFactory(HiveRelBuilder.LOGICAL_BUILDER).build(), false);

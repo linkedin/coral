@@ -8,7 +8,6 @@ package com.linkedin.coral.hive.hive2rel;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -59,11 +58,12 @@ final class NativeCalciteSchemas {
    * view without a native definition cannot be expanded.
    */
   static Table tableFor(NativeViewResolution request, CoralObjectId id) {
+    CoralTable table = request.requestCatalog().lookup(id);
+    return table == null ? null : tableOf(request, id, table);
+  }
+
+  private static Table tableOf(NativeViewResolution request, CoralObjectId id, CoralTable table) {
     NativeRequestCatalog requestCatalog = request.requestCatalog();
-    CoralTable table = requestCatalog.lookup(id);
-    if (table == null) {
-      return null;
-    }
     if (table.getNativeViewDefinition().isPresent()) {
       return new NativeViewTable(request, id);
     }
@@ -104,96 +104,59 @@ final class NativeCalciteSchemas {
   }
 
   /**
-   * The root of a schema over the base tables a request has already captured, for generated SQL whose relations are
-   * canonical identities. Nothing is discovered from the provider. A path that is a captured table is a table, never
-   * a namespace.
+   * The root of the schema of generated SQL, whose only sub-schema holds a private handle for each base table that a
+   * scan of the SQL names. Each handle stands for one exact identity whose snapshot the request has already captured:
+   * nothing is looked up, canonicalized or discovered through the provider.
    */
-  static final class CapturedRootSchema extends BaseSchema {
+  static final class GeneratedRootSchema extends BaseSchema {
     private final NativeViewResolution request;
 
-    CapturedRootSchema(NativeViewResolution request) {
+    GeneratedRootSchema(NativeViewResolution request) {
       this.request = request;
     }
 
     @Override
     public Schema getSubSchema(String name) {
-      for (CoralObjectId id : request.requestCatalog().capturedBaseTables()) {
-        if (id.getCatalog().equals(name)) {
-          return new CapturedNamespaceSchema(request, name, Collections.<String> emptyList());
-        }
-      }
+      return HANDLE_SCHEMA.equals(name) ? new GeneratedHandleSchema(request) : null;
+    }
+
+    @Override
+    public Set<String> getSubSchemaNames() {
+      return Collections.singleton(HANDLE_SCHEMA);
+    }
+  }
+
+  /** The tables of generated SQL, by handle. */
+  static final class GeneratedHandleSchema extends BaseSchema {
+    private final NativeViewResolution request;
+
+    GeneratedHandleSchema(NativeViewResolution request) {
+      this.request = request;
+    }
+
+    @Override
+    public Schema getSubSchema(String name) {
       return null;
     }
 
     @Override
     public Set<String> getSubSchemaNames() {
-      Set<String> names = new LinkedHashSet<>();
-      for (CoralObjectId id : request.requestCatalog().capturedBaseTables()) {
-        names.add(id.getCatalog());
-      }
-      return names;
-    }
-  }
-
-  /** A namespace of the captured base tables of one catalog. */
-  static final class CapturedNamespaceSchema extends BaseSchema {
-    private final NativeViewResolution request;
-    private final String catalog;
-    private final List<String> namespace;
-
-    CapturedNamespaceSchema(NativeViewResolution request, String catalog, List<String> namespace) {
-      this.request = request;
-      this.catalog = catalog;
-      this.namespace = namespace;
-    }
-
-    @Override
-    public Schema getSubSchema(String name) {
-      List<String> child = new ArrayList<>(namespace);
-      child.add(name);
-      boolean isTable = false;
-      boolean isPrefix = false;
-      for (CoralObjectId id : request.requestCatalog().capturedBaseTables()) {
-        if (!id.getCatalog().equals(catalog)) {
-          continue;
-        }
-        if (id.getNamespace().equals(namespace) && id.getName().equals(name)) {
-          isTable = true;
-        }
-        if (id.getNamespace().size() >= child.size() && id.getNamespace().subList(0, child.size()).equals(child)) {
-          isPrefix = true;
-        }
-      }
-      return isPrefix && !isTable ? new CapturedNamespaceSchema(request, catalog, child) : null;
-    }
-
-    @Override
-    public Set<String> getSubSchemaNames() {
-      Set<String> names = new LinkedHashSet<>();
-      for (CoralObjectId id : request.requestCatalog().capturedBaseTables()) {
-        if (id.getCatalog().equals(catalog) && id.getNamespace().size() > namespace.size()
-            && id.getNamespace().subList(0, namespace.size()).equals(namespace)) {
-          names.add(id.getNamespace().get(namespace.size()));
-        }
-      }
-      return names;
+      return Collections.emptySet();
     }
 
     @Override
     public Table getTable(String name) {
-      CoralObjectId id = CoralObjectId.of(catalog, namespace, name);
-      return request.requestCatalog().capturedBaseTables().contains(id) ? tableFor(request, id) : null;
-    }
-
-    @Override
-    public Set<String> getTableNames() {
-      Set<String> names = new LinkedHashSet<>();
-      for (CoralObjectId id : request.requestCatalog().capturedBaseTables()) {
-        if (id.getCatalog().equals(catalog) && id.getNamespace().equals(namespace)) {
-          names.add(id.getName());
-        }
+      CoralObjectId id = request.generatedHandleTarget(name);
+      if (id == null) {
+        return null;
       }
-      return names;
+      CoralTable table = request.requestCatalog().captured(id);
+      // A scan of generated SQL always names a base table that the request captured while it expanded the view.
+      if (table == null || table.getNativeViewDefinition().isPresent()
+          || table.tableType() == com.linkedin.coral.common.catalog.TableType.VIEW) {
+        throw new IllegalStateException("A generated scan names a relation that is not a captured base table: " + id);
+      }
+      return tableOf(request, id, table);
     }
   }
 
