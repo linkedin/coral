@@ -474,4 +474,64 @@ public class NativeViewSparkExpansionTest {
     assertEquals(e.getStage(), EMIT_SPARK);
     assertEquals(e.getIdentityPath().get(0), ROOT);
   }
+
+  private static final String MARKER = "synthetic-marker-7f3a91";
+  private static final URI FIRST_URI =
+      URI.create("ivy://org.example.synthetic:coord-path-5d2c:1.0.0?classifier=" + MARKER);
+  private static final URI SECOND_URI = URI.create("ivy://org.example.synthetic:second-path-8e41:2.0.0");
+
+  private static SparkUDFInfo syntheticUdf(List<URI> uris) {
+    return new SparkUDFInfo("org.example.synthetic.SyntheticUdf", "synthetic_fn", uris,
+        SparkUDFInfo.UDFTYPE.HIVE_CUSTOM_UDF);
+  }
+
+  private static void assertNoCoordinates(String text) {
+    for (String coordinate : new String[] { MARKER, "coord-path-5d2c", "second-path-8e41", FIRST_URI
+        .toString(), SECOND_URI.toString() }) {
+      assertFalse(text.contains(coordinate), text);
+    }
+  }
+
+  /**
+   * A UDF requirement that a native expansion returns does not print its artifact coordinates, alone or in its list,
+   * while its getter keeps the exact URIs in order for registration, detached and unmodifiable.
+   */
+  @Test
+  public void testReturnedUdfRequirementOmitsArtifactCoordinates() {
+    List<URI> uris = new ArrayList<>(Arrays.asList(FIRST_URI, SECOND_URI));
+    SparkViewExpansion expansion = new SparkViewExpansion("SELECT 1", Collections.singletonList(syntheticUdf(uris)));
+    uris.clear();
+
+    SparkUDFInfo returned = expansion.getUdfs().get(0);
+    assertNoCoordinates(String.valueOf(returned));
+    assertNoCoordinates(String.valueOf(expansion.getUdfs()));
+    assertNoCoordinates(String.valueOf(expansion));
+
+    assertEquals(returned.getArtifactoryUrls(), Arrays.asList(FIRST_URI, SECOND_URI));
+    assertEquals(returned.getArtifactoryUrls().get(0).getQuery(), "classifier=" + MARKER);
+    assertEquals(returned.getClassName(), "org.example.synthetic.SyntheticUdf");
+    assertEquals(returned.getFunctionName(), "synthetic_fn");
+    assertEquals(returned.getUdfType(), SparkUDFInfo.UDFTYPE.HIVE_CUSTOM_UDF);
+    expectThrowable(() -> returned.getArtifactoryUrls().add(SECOND_URI));
+    assertEquals(returned.getArtifactoryUrls(), Arrays.asList(FIRST_URI, SECOND_URI));
+  }
+
+  /**
+   * The returned requirement is semantically the same requirement: it equals an ordinary one with the same fields in
+   * both directions with the same hash code, and differs from one whose URIs differ. A directly constructed
+   * requirement still prints its URIs.
+   */
+  @Test
+  public void testReturnedUdfRequirementKeepsItsIdentity() {
+    SparkUDFInfo ordinary = syntheticUdf(Arrays.asList(FIRST_URI, SECOND_URI));
+    SparkUDFInfo returned = new SparkViewExpansion("SELECT 1",
+        Collections.singletonList(syntheticUdf(Arrays.asList(FIRST_URI, SECOND_URI)))).getUdfs().get(0);
+
+    assertEquals(returned, ordinary);
+    assertEquals(ordinary, returned);
+    assertEquals(returned.hashCode(), ordinary.hashCode());
+    assertNotEquals(returned, syntheticUdf(Collections.singletonList(SECOND_URI)));
+    assertNotEquals(syntheticUdf(Arrays.asList(SECOND_URI, FIRST_URI)), returned);
+    assertTrue(ordinary.toString().contains(MARKER), ordinary.toString());
+  }
 }
