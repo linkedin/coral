@@ -2244,6 +2244,58 @@ public class NativeViewExpansionTest {
     }
   }
 
+  private static final CoralObjectId DEEP_SYNONYM = id("oh", "alt", "syn");
+
+  @DataProvider(name = "remapsToADeeperInput")
+  public Object[][] remapsToADeeperInput() {
+    return new Object[][] {
+        // a two-part qualifier, eligible because of the shallower inner_t, that the provider remaps to the deep base
+        { "SELECT alt.syn.id AS v FROM base JOIN inner_t ON TRUE", true },
+
+        // controls: the long physical path and an explicit alias of the deep base
+        { "SELECT db1.deep.base.id AS v FROM db1.deep.base JOIN inner_t ON TRUE", true },
+
+        { "SELECT b.id AS v FROM base AS b JOIN inner_t ON TRUE", true },
+
+        // an explicit alias hides the deep base from the remapped qualifier
+        { "SELECT alt.syn.id AS v FROM base AS b JOIN inner_t ON TRUE", false } };
+  }
+
+  /**
+   * In namespace [db1, deep], the shallower inner_t makes the two-part qualifier alt.syn eligible; the provider remaps
+   * it to the deep base, so alt.syn.id is the base's id, the first input column, not inner_t's. The synonym is named
+   * but never discovered or read, and each declared table is read once. An explicit alias hides the base from it.
+   */
+  @Test(dataProvider = "remapsToADeeperInput")
+  public void testRemapToADeeperInputBindsIt(String sql, boolean binds) throws Exception {
+    RemapRecordingCatalog provider = new RemapRecordingCatalog();
+    provider.canonicalizeWith(id -> id.equals(DEEP_INNER) ? SHALLOW_INNER : id.equals(DEEP_SYNONYM) ? DEEP_BASE : id)
+        .put(DEEP_BASE, table(DEEP_BASE, "id:int", "payload:struct<id:int>"))
+        .put(SHALLOW_INNER, table(SHALLOW_INNER, "k:int", "id:int"));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, DEEP_ROOT, localView(DEEP_ROOT, sql, struct("v:int")))) {
+      if (binds) {
+        RelNode rel = request.expand();
+        String plan = RelOptUtil.toString(rel);
+        assertEquals(scanIds(request, rel), Arrays.asList(DEEP_BASE, SHALLOW_INNER), plan);
+        assertTrue(plan.startsWith("LogicalProject(v=[$0])"), plan);
+      } else {
+        assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, DEEP_ROOT);
+      }
+    }
+    if (sql.startsWith("SELECT alt.syn") && binds) {
+      assertTrue(provider.named.contains(DEEP_SYNONYM), "named " + provider.named);
+    }
+    for (String call : provider.discovered) {
+      assertFalse(call.contains("alt"), "discovered " + provider.discovered);
+    }
+    assertEquals(provider.reads(DEEP_SYNONYM), 0, sql);
+    assertEquals(provider.reads(DEEP_BASE), 1, sql);
+    assertEquals(provider.reads(SHALLOW_INNER), 1, sql);
+    assertEquals(provider.totalReads(), 2, sql);
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
