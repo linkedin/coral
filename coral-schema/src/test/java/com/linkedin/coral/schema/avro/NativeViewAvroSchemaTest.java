@@ -662,6 +662,152 @@ public class NativeViewAvroSchemaTest {
         schema.toString());
   }
 
+  /** A metastore table db1.base with no storage descriptor, partitioned by dt only. */
+  private static Table partitionOnlyHiveTable(Map<String, String> tableParameters) {
+    Table table = new Table();
+    table.setDbName("db1");
+    table.setTableName("base");
+    table.setTableType("MANAGED_TABLE");
+    table.setPartitionKeys(new ArrayList<>(Collections.singletonList(new FieldSchema("dt", "string", null))));
+    table.setParameters(tableParameters);
+    return table;
+  }
+
+  private static final String EMPTY_PARTNER =
+      "{\"type\":\"record\",\"name\":\"base\",\"namespace\":\"db1\",\"fields\":[]}";
+
+  @DataProvider(name = "partitionOnlyHiveTables")
+  public Object[][] partitionOnlyHiveTables() {
+    return new Object[][] {
+        // strict, with a partner record that has no regular fields
+        { EMPTY_PARTNER, true },
+
+        // flex, without a partner
+        { null, false } };
+  }
+
+  /**
+   * A partitioned Hive table without a storage descriptor projects its partition key: the capture does not need a
+   * descriptor's columns, reads the table once, makes no provider call during inference, and leaves the borrowed
+   * metadata unchanged, with its descriptor still unset.
+   */
+  @Test(dataProvider = "partitionOnlyHiveTables")
+  public void testPartitionOnlyHiveTableProjectsItsPartitionKey(String partner, boolean strict) throws Exception {
+    Table hive = partitionOnlyHiveTable(literal(AVRO_LITERAL, partner));
+    Table before = new Table(hive);
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new HiveTable(hive));
+
+    Schema schema = inferFromCapture(provider, localView(ROOT, "SELECT dt FROM base", struct("dt:string")), strict);
+
+    assertEquals(fieldNames(schema), Collections.singletonList("dt"), schema.toString());
+    assertEquals(nonNull(schema.getField("dt").schema()).getType(), Schema.Type.STRING, schema.toString());
+    assertEquals(provider.totalReads(), 1);
+    assertEquals(hive, before, "capture or inference changed the borrowed metadata");
+    assertFalse(hive.isSetSd());
+  }
+
+  /** Expands, then infers with every provider call failing, so that inference uses the capture only. */
+  private static Schema inferFromCapture(NativeViewTestCatalog provider, NativeCoralView root, boolean strict)
+      throws Exception {
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      request.expand();
+      IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call during inference");
+      provider.failOn(BASE, sentinel).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
+        throw sentinel;
+      });
+      return ViewToAvroSchemaConverter.inferNativeView(request, strict, false);
+    }
+  }
+
+  /** Control: without a partner, strict inference on the partition-only table fails with schema-not-found. */
+  @Test
+  public void testPartitionOnlyHiveTableWithoutPartnerInStrictMode() {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, new HiveTable(partitionOnlyHiveTable(new HashMap<>())));
+
+    NativeViewResolutionException e = expectNativeFailure(
+        () -> inferFromCapture(provider, localView(ROOT, "SELECT dt FROM base", struct("dt:string")), true));
+    assertFailure(e, INFERENCE, INFER, ROOT, BASE);
+    assertHasCause(e, SchemaNotFoundException.class);
+    assertEquals(provider.totalReads(), 1);
+  }
+
+  /**
+   * An unpartitioned Hive table whose metastore object has no partition-key list at all, rather than an empty one,
+   * projects its regular column with its partner; the borrowed list stays unset.
+   */
+  @Test
+  public void testHiveTableWithAbsentPartitionKeys() throws Exception {
+    Table hive = hiveBase(null, "serde doc");
+    hive.unsetPartitionKeys();
+    Table before = new Table(hive);
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new HiveTable(hive));
+
+    Schema schema = inferFromCapture(provider, localView(ROOT, "SELECT x FROM base", struct("x:int")), true);
+
+    assertEquals(fieldNames(schema), Collections.singletonList("x"), schema.toString());
+    assertEquals(schema.getField("x").doc(), "serde doc", schema.toString());
+    assertEquals(provider.totalReads(), 1);
+    assertEquals(hive, before, "capture or inference changed the borrowed metadata");
+    assertFalse(hive.isSetPartitionKeys());
+  }
+
+  /** db1.base (x int, y string) with the given SerDe and a partner literal in its SerDe parameters. */
+  private static Table twoColumnHiveTable(String serde, String partner) {
+    Table table = hiveTable(new HashMap<>(), literal(AVRO_LITERAL, partner), false);
+    table.getSd().getCols().add(new FieldSchema("y", "string", null));
+    table.getSd().getSerdeInfo().setSerializationLib(serde);
+    return table;
+  }
+
+  private static String twoFieldPartner(boolean reversed) {
+    String x = "{\"name\":\"X\",\"type\":\"int\",\"default\":1,\"doc\":\"X doc\"}";
+    String y = "{\"name\":\"Y\",\"type\":\"string\",\"default\":\"y\",\"doc\":\"Y doc\"}";
+    return "{\"type\":\"record\",\"name\":\"base\",\"namespace\":\"db1\",\"fields\":["
+        + (reversed ? y + "," + x : x + "," + y) + "]}";
+  }
+
+  @DataProvider(name = "hivePartnerFieldOrders")
+  public Object[][] hivePartnerFieldOrders() {
+    List<Object[]> rows = new ArrayList<>();
+    for (boolean strict : new boolean[] { true, false }) {
+      // an AvroSerDe partner whose fields are in a different order than the Hive columns
+      rows.add(new Object[] { true, strict });
+      // control: the same order
+      rows.add(new Object[] { false, strict });
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  private static void assertPartnerField(Schema schema, String name, Schema.Type type, String doc,
+      Object defaultValue) {
+    Schema.Field field = schema.getField(name);
+    assertNotNull(field, schema.toString());
+    assertEquals(nonNull(field.schema()).getType(), type, schema.toString());
+    assertEquals(field.doc(), doc, schema.toString());
+    assertEquals(field.defaultVal(), defaultValue, schema.toString());
+  }
+
+  /**
+   * Over Hive columns (x int, y string) and an AvroSerDe partner, each projected column takes the partner field with
+   * its name, not the field at its Hive ordinal: x keeps X's int type, doc and default, and y keeps Y's, under the
+   * stored names and order, in either partner field order.
+   */
+  @Test(dataProvider = "hivePartnerFieldOrders")
+  public void testHivePartnerFieldsMatchColumnsByName(boolean reversed, boolean strict) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE,
+        new HiveTable(twoColumnHiveTable("org.apache.hadoop.hive.serde2.avro.AvroSerDe", twoFieldPartner(reversed))));
+
+    Schema x = infer(provider, localView(ROOT, "SELECT x FROM base", struct("x:int")), strict, false);
+    assertEquals(fieldNames(x), Collections.singletonList("x"), x.toString());
+    assertPartnerField(x, "x", Schema.Type.INT, "X doc", 1);
+
+    Schema yx = infer(provider, localView(ROOT, "SELECT y, x FROM base", struct("y:string", "x:int")), strict, false);
+    assertEquals(fieldNames(yx), Arrays.asList("y", "x"), yx.toString());
+    assertPartnerField(yx, "y", Schema.Type.STRING, "Y doc", "y");
+    assertPartnerField(yx, "x", Schema.Type.INT, "X doc", 1);
+  }
+
   @Test
   public void testInferenceUsesCapturesOnly() {
     NativeViewTestCatalog provider = provider("x:int");
