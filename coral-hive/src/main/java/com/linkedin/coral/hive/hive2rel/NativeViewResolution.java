@@ -91,7 +91,6 @@ public final class NativeViewResolution implements AutoCloseable {
   private final CoralObjectId rootId;
   private final Deque<CoralObjectId> active = new ArrayDeque<>();
   private final Set<CoralObjectId> activeSet = new HashSet<>();
-  private final Set<String> implicitCatalogs = new LinkedHashSet<>();
   private final Map<CoralObjectId, ResolvedView> resolved = new HashMap<>();
   private NativeViewResolutionException terminalFailure;
   private final List<NativeViewScope> scopes = new ArrayList<>();
@@ -110,7 +109,6 @@ public final class NativeViewResolution implements AutoCloseable {
   private NativeViewResolution(CoralCatalog provider, CoralObjectId requestedRootId) {
     this.catalog = new NativeRequestCatalog(provider, () -> Collections.unmodifiableList(new ArrayList<>(active)));
     this.rootId = catalog.canonical(requestedRootId);
-    this.implicitCatalogs.add(rootId.getCatalog());
     this.typeFactory = new CoralJavaTypeFactoryImpl(new HiveTypeSystem());
     this.cluster = RelOptCluster.create(new VolcanoPlanner(), new HiveRexBuilder(typeFactory));
     this.generatedCandidates = new NativeGeneratedCandidateRunner(this, typeFactory);
@@ -293,9 +291,12 @@ public final class NativeViewResolution implements AutoCloseable {
   /**
    * Returns the spelling of the catalog {@code name} refers to, or null if no recognized catalog does. A name that
    * matches several catalogs case-insensitively and none exactly is ambiguous and fails the request.
+   *
+   * @param local the catalog spellings of the defining view, its owner and its effective default, which it can use
+   *              even when the provider does not advertise them; no other definition contributes any
    */
-  String recognizedCatalog(String name) {
-    Set<String> candidates = catalogCandidates(name);
+  String recognizedCatalog(String name, Set<String> local) {
+    Set<String> candidates = catalogCandidates(name, local);
     if (candidates.size() > 1) {
       throw catalog.failure(Category.INVALID_SQL, Stage.EXPAND, null,
           "the catalog name matches more than one catalog and is ambiguous", null);
@@ -304,8 +305,8 @@ public final class NativeViewResolution implements AutoCloseable {
   }
 
   /** Like {@link #recognizedCatalog}, but an ambiguous name is reported as unrecognized instead of failing. */
-  String uniqueRecognizedCatalog(String name) {
-    Set<String> candidates = catalogCandidates(name);
+  String uniqueRecognizedCatalog(String name, Set<String> local) {
+    Set<String> candidates = catalogCandidates(name, local);
     return candidates.size() == 1 ? candidates.iterator().next() : null;
   }
 
@@ -431,16 +432,16 @@ public final class NativeViewResolution implements AutoCloseable {
   }
 
   /** True if {@code name} matches several catalogs case-insensitively and none exactly. */
-  boolean isAmbiguousCatalogName(String name) {
-    return catalogCandidates(name).size() > 1;
+  boolean isAmbiguousCatalogName(String name, Set<String> local) {
+    return catalogCandidates(name, local).size() > 1;
   }
 
   /** True if {@code name} matches some recognized catalog, exactly or case-insensitively. */
-  boolean isCatalogName(String name) {
-    return !catalogCandidates(name).isEmpty();
+  boolean isCatalogName(String name, Set<String> local) {
+    return !catalogCandidates(name, local).isEmpty();
   }
 
-  private Set<String> catalogCandidates(String name) {
+  private Set<String> catalogCandidates(String name, Set<String> local) {
     // An exact spelling always wins, so catalogs that differ only in case stay distinct.
     List<String> names = catalog.getCatalogNames();
     for (String known : names) {
@@ -448,14 +449,14 @@ public final class NativeViewResolution implements AutoCloseable {
         return Collections.singleton(known);
       }
     }
-    for (String known : implicitCatalogs) {
+    for (String known : local) {
       if (known.equals(name)) {
         return Collections.singleton(known);
       }
     }
     // No exact spelling: a case-insensitive match is accepted only if it is unique, never picked arbitrarily.
     Set<String> candidates = new LinkedHashSet<>();
-    for (String known : implicitCatalogs) {
+    for (String known : local) {
       if (known.equalsIgnoreCase(name)) {
         candidates.add(known);
       }
@@ -537,10 +538,6 @@ public final class NativeViewResolution implements AutoCloseable {
       if (!isSupportedDialect(definition.getSourceDialect())) {
         throw catalog.failure(Category.UNSUPPORTED, Stage.EXPAND, null,
             "the view was authored in an unsupported dialect: " + definition.getSourceDialect(), null);
-      }
-      implicitCatalogs.add(id.getCatalog());
-      if (definition.getDefaultCatalog() != null) {
-        implicitCatalogs.add(definition.getDefaultCatalog());
       }
       NativeViewScope scope = newScope(id, definition, rootSchema);
       SqlNode sqlNode = scope.parse(definition);

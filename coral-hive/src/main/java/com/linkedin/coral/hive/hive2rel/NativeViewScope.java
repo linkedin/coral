@@ -8,12 +8,14 @@ package com.linkedin.coral.hive.hive2rel;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 
 import org.apache.calcite.adapter.java.JavaTypeFactory;
 import org.apache.calcite.config.CalciteConnectionConfig;
@@ -63,6 +65,9 @@ final class NativeViewScope implements AutoCloseable {
   private final NativeViewResolution request;
   private final CoralObjectId viewId;
   private final String defaultCatalog;
+  // The catalog spellings this definition can use without the provider advertising them: its owner and its effective
+  // default. They belong to this definition alone, so no other view of the request recognizes a name through them.
+  private final Set<String> localCatalogs;
   private final List<String> defaultNamespace;
   private final HiveFunctionResolver functionResolver;
   private final HiveSqlValidator validator;
@@ -88,6 +93,12 @@ final class NativeViewScope implements AutoCloseable {
           definition.getDefaultCatalog() != null ? definition.getDefaultCatalog() : viewId.getCatalog();
       this.defaultNamespace = ImmutableList.copyOf(definition.getDefaultNamespace());
     }
+    Set<String> local = new LinkedHashSet<>();
+    local.add(viewId.getCatalog());
+    if (defaultCatalog != null) {
+      local.add(defaultCatalog);
+    }
+    this.localCatalogs = ImmutableSet.copyOf(local);
     // Relations are qualified before validation, so resolution never completes a name from a default path.
     List<List<String>> schemaPaths = ImmutableList.<List<String>> of(ImmutableList.<String> of());
 
@@ -128,7 +139,8 @@ final class NativeViewScope implements AutoCloseable {
 
   /** The identity a relation written with {@code names} denotes. */
   CoralObjectId qualifyRelation(List<String> names) {
-    return request.resolveRelation(qualify(names, names.size() > 1 ? request.recognizedCatalog(names.get(0)) : null));
+    return request.resolveRelation(
+        qualify(names, names.size() > 1 ? request.recognizedCatalog(names.get(0), localCatalogs) : null));
   }
 
   /**
@@ -136,7 +148,7 @@ final class NativeViewScope implements AutoCloseable {
    * may be an ordinary column reference, so a catalog name that is ambiguous is simply not a catalog here.
    */
   List<String> qualifiedReference(List<String> names) {
-    return qualify(names, request.uniqueRecognizedCatalog(names.get(0)));
+    return qualify(names, request.uniqueRecognizedCatalog(names.get(0), localCatalogs));
   }
 
   /** The provider's naming of a physical path written inside an expression; nothing is discovered. */
@@ -287,7 +299,7 @@ final class NativeViewScope implements AutoCloseable {
 
   /** True if {@code names} as written starts with the name of a catalog. */
   boolean startsWithCatalog(List<String> names) {
-    return names.size() > 1 && request.uniqueRecognizedCatalog(names.get(0)) != null;
+    return names.size() > 1 && request.uniqueRecognizedCatalog(names.get(0), localCatalogs) != null;
   }
 
   private List<String> qualify(List<String> names, String explicitCatalog) {
@@ -306,11 +318,11 @@ final class NativeViewScope implements AutoCloseable {
   }
 
   boolean isAmbiguousCatalogName(String name) {
-    return request.isAmbiguousCatalogName(name);
+    return request.isAmbiguousCatalogName(name, localCatalogs);
   }
 
   boolean isCatalogName(String name) {
-    return request.isCatalogName(name);
+    return request.isCatalogName(name, localCatalogs);
   }
 
   /**
