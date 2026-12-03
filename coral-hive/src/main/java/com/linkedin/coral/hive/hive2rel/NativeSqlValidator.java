@@ -177,7 +177,7 @@ final class NativeSqlValidator extends HiveSqlValidator {
    * Only a reference that the frame claims in none of these ways is considered in the enclosing frame.
    */
   private SqlNode bindIdentifier(SqlIdentifier identifier, SqlValidatorScope sqlScope) {
-    if (identifier instanceof BoundIdentifier) {
+    if (isBound(identifier)) {
       // Already bound to its occurrence by this validator: the name is that occurrence's registered alias and the
       // rest a field path. It is not looked up again, in this frame or any other, and no provider is asked about it.
       return identifier;
@@ -296,6 +296,23 @@ final class NativeSqlValidator extends HiveSqlValidator {
     List<String> names = new ArrayList<>(identifier.names);
     names.set(0, first);
     return new BoundIdentifier(ImmutableList.copyOf(names), identifier.getParserPosition());
+  }
+
+  /**
+   * True for a reference this validator bound, or one that Calcite made from such a reference: when it normalizes
+   * the spelling of a name, slices or recombines a full reference it records the reference it started from, and
+   * following that record leads back to the bound one. A slice that Calcite only uses to resolve or report a
+   * component has no such record and is never trusted.
+   */
+  private boolean isBound(SqlNode node) {
+    SqlNode current = node;
+    for (int depth = 0; current != null && depth < 32; depth++) {
+      if (current instanceof BoundIdentifier) {
+        return true;
+      }
+      current = getOriginal(current);
+    }
+    return false;
   }
 
   private CalciteContextException notFound(SqlIdentifier identifier) {
