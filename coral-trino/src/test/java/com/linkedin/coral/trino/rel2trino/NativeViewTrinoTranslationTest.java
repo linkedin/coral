@@ -1340,6 +1340,50 @@ public class NativeViewTrinoTranslationTest {
     assertFailure(e, INVALID_SQL, EXPAND, ROOT);
   }
 
+  @DataProvider(name = "remappedQualifierColumns")
+  public Object[][] remappedQualifierColumns() {
+    return new Object[][] { { "SELECT alt_ns.base_syn.x AS v FROM oh.db1.base" }, { "SELECT compat.db1.base_syn.x AS v FROM oh.db1.base" } };
+  }
+
+  /**
+   * A qualifier the provider remaps from another namespace or a recognized catalog to the relation in FROM translates
+   * against the canonical relation: after expansion nothing reaches the provider, and the mapper is asked only for
+   * oh.db1.base, never for the authored synonym.
+   */
+  @Test(dataProvider = "remappedQualifierColumns")
+  public void testRemappedQualifierTranslatesTheCanonicalRelation(String sql) {
+    CoralObjectId decoy = id("compat", "db1", "catalog_decoy");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog()
+        .canonicalizeWith(
+            id -> id.equals(id("oh", "alt_ns", "base_syn")) || id.equals(id("compat", "db1", "base_syn")) ? BASE : id)
+        .put(BASE, table(BASE, "x:int", "y:string")).put(decoy, table(decoy, "x:string"))
+        .failOn(decoy, new IllegalStateException("sentinel: the catalog decoy must not be read"));
+    List<CoralObjectId> mapped = new ArrayList<>();
+
+    String trino;
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, sql, struct("v:int")))) {
+      request.expand();
+      int reads = provider.totalReads();
+      IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call after expansion");
+      provider.onRead(id -> {
+        throw sentinel;
+      }).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
+        throw sentinel;
+      });
+      trino = RelToTrinoConverter.convert(request, source -> {
+        mapped.add(source);
+        return Optional.of(id("trino", "db1", "base"));
+      }).getSql();
+      assertEquals(provider.totalReads(), reads, trino);
+    }
+    assertEquals(new HashSet<>(mapped), Collections.singleton(BASE), trino);
+    assertEquals(provider.reads(BASE), 1, trino);
+    assertEquals(provider.reads(decoy), 0, trino);
+    assertTrue(trino.contains("\"trino\".\"db1\".\"base\""), trino);
+    assertFalse(trino.contains("base_syn"), trino);
+  }
+
   /** A struct value with only urn. */
   public static final class UrnOnly {
     public final String urn;

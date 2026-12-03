@@ -1609,6 +1609,177 @@ public class NativeViewExpansionTest {
     assertEquals(provider.totalReads(), 1, sql);
   }
 
+  private static final CoralObjectId REMAP_AWAY = id("oh", "db1", "away");
+  private static final CoralObjectId COMPAT_DECOY = id("compat", "db1", "catalog_decoy");
+
+  /** Records the names it canonicalizes and every discovery call, as "method catalog namespace". */
+  private static final class RemapRecordingCatalog extends NativeViewTestCatalog {
+    private final List<CoralObjectId> named = new ArrayList<>();
+    private final List<String> discovered = new ArrayList<>();
+
+    @Override
+    public CoralObjectId canonicalize(CoralObjectId id) {
+      named.add(id);
+      return super.canonicalize(id);
+    }
+
+    @Override
+    public List<String> getCatalogNames() {
+      discovered.add("getCatalogNames");
+      return super.getCatalogNames();
+    }
+
+    @Override
+    public List<List<String>> getNamespaces(String catalog) {
+      discovered.add("getNamespaces " + catalog);
+      return super.getNamespaces(catalog);
+    }
+
+    @Override
+    public boolean namespaceExists(String catalog, List<String> namespace) {
+      discovered.add("namespaceExists " + catalog + " " + namespace);
+      return super.namespaceExists(catalog, namespace);
+    }
+
+    @Override
+    public List<String> getTableNames(String catalog, List<String> namespace) {
+      discovered.add("getTableNames " + catalog + " " + namespace);
+      return super.getTableNames(catalog, namespace);
+    }
+  }
+
+  /**
+   * Only oh.db1.base (x, y) exists as a canonical table; compat is advertised as a catalog by a decoy that must not be
+   * read. The provider maps oh.alt_ns.base_syn, compat.db1.base_syn and oh.db1.base_syn to oh.db1.base, maps
+   * oh.alt_ns.away_syn to the out-of-scope oh.db1.away, a read sentinel, and fails to name anything called boom_syn.
+   */
+  private static RemapRecordingCatalog providerWithRemaps(RuntimeException namingFailure) {
+    RemapRecordingCatalog provider = new RemapRecordingCatalog();
+    provider.canonicalizeWith(id -> {
+      if (id.equals(id("oh", "alt_ns", "base_syn")) || id.equals(id("compat", "db1", "base_syn"))
+          || id.equals(id("oh", "db1", "base_syn"))) {
+        return SYNONYM_BASE;
+      }
+      if (id.equals(id("oh", "alt_ns", "away_syn"))) {
+        return REMAP_AWAY;
+      }
+      if ("boom_syn".equals(id.getName())) {
+        throw namingFailure;
+      }
+      return id;
+    }).put(SYNONYM_BASE, table(SYNONYM_BASE, "x:int", "y:string")).put(COMPAT_DECOY, table(COMPAT_DECOY, "x:string"))
+        .failOn(COMPAT_DECOY, new IllegalStateException("sentinel: the catalog decoy must not be read"))
+        .failOn(REMAP_AWAY, new IllegalStateException("sentinel: the out-of-scope remap target must not be read"));
+    return provider;
+  }
+
+  @DataProvider(name = "providerRemappedQualifiers")
+  public Object[][] providerRemappedQualifiers() {
+    List<String> x = Collections.singletonList("x");
+    List<String> xy = Arrays.asList("x", "y");
+    CoralObjectId namespaceSynonym = id("oh", "alt_ns", "base_syn");
+    CoralObjectId catalogSynonym = id("compat", "db1", "base_syn");
+    return new Object[][] {
+        // a qualifier the provider remaps across namespaces, as a column and as a star
+        { "SELECT alt_ns.base_syn.x FROM oh.db1.base", x, namespaceSynonym, true },
+
+        { "SELECT oh.alt_ns.base_syn.* FROM oh.db1.base", xy, namespaceSynonym, true },
+
+        // a qualifier in a recognized catalog that the provider remaps
+        { "SELECT compat.db1.base_syn.x FROM oh.db1.base", x, catalogSynonym, true },
+
+        { "SELECT compat.db1.base_syn.* FROM oh.db1.base", xy, catalogSynonym, true },
+
+        // controls: a same-namespace synonym, remaps written in FROM, and an explicit alias
+        { "SELECT db1.base_syn.x FROM oh.db1.base", x, id("oh", "db1", "base_syn"), true },
+
+        { "SELECT x FROM alt_ns.base_syn", x, namespaceSynonym, false },
+
+        { "SELECT x FROM compat.db1.base_syn", x, catalogSynonym, false },
+
+        { "SELECT b.x FROM oh.db1.base AS b", x, null, true },
+
+        // a remap to a relation that is not in FROM, an unmapped name in an unadvertised namespace, and a physical
+        // path hidden by an explicit alias
+        { "SELECT alt_ns.away_syn.x FROM oh.db1.base", null, id("oh", "alt_ns", "away_syn"), true },
+
+        { "SELECT alt_ns.nope.x FROM oh.db1.base", null, null, true },
+
+        { "SELECT alt_ns.base_syn.x FROM oh.db1.base AS b", null, null, true },
+
+        // an unrecognized first component is not a catalog
+        { "SELECT nocat.db1.base_syn.x FROM oh.db1.base", null, null, true } };
+  }
+
+  /**
+   * An eligible physical qualifier is named by the provider even when it is spelled in another namespace or a
+   * recognized catalog: a remap to the relation in FROM binds it, through naming alone, with no discovery of the remap
+   * path and no read but the one of the canonical table. Qualifiers that remap elsewhere, that do not remap, or that
+   * an explicit alias hides do not bind.
+   */
+  @Test(dataProvider = "providerRemappedQualifiers")
+  public void testProviderRemappedQualifierBindsThroughNamingOnly(String sql, List<String> fields, CoralObjectId named,
+      boolean expressionOnly) throws Exception {
+    RemapRecordingCatalog provider = providerWithRemaps(new IllegalStateException("unused"));
+    CoralObjectId root = id("oh", "db1", "root");
+    StructType stored = fields != null && fields.size() == 2 ? struct("x:int", "y:string") : struct("x:int");
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root, localView(root, sql, stored))) {
+      if (fields != null) {
+        RelNode rel = request.expand();
+        assertEquals(scanIds(request, rel), Collections.singletonList(SYNONYM_BASE), sql);
+        assertEquals(rel.getRowType().getFieldNames(), fields, sql);
+        assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+        if (fields.size() == 2) {
+          assertEquals(rel.getRowType().getFieldList().get(1).getType().getSqlTypeName(), SqlTypeName.VARCHAR, sql);
+        }
+      } else {
+        assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+      }
+    }
+    if (named != null) {
+      assertTrue(provider.named.contains(named), sql + " named " + provider.named);
+    }
+    for (CoralObjectId id : provider.named) {
+      assertFalse("nocat".equals(id.getCatalog()), sql + " named " + provider.named);
+    }
+    if (expressionOnly) {
+      for (String call : provider.discovered) {
+        assertTrue(call.equals("getCatalogNames") || call.equals("getNamespaces oh") || call.endsWith("oh [db1]"),
+            sql + " discovered " + provider.discovered);
+      }
+    }
+    assertEquals(provider.reads(SYNONYM_BASE), 1, sql);
+    assertEquals(provider.reads(COMPAT_DECOY), 0, sql);
+    assertEquals(provider.reads(REMAP_AWAY), 0, sql);
+    assertEquals(provider.totalReads(), 1, sql);
+  }
+
+  @DataProvider(name = "failingQualifierNames")
+  public Object[][] failingQualifierNames() {
+    return new Object[][] {
+        // control: a same-namespace qualifier already reaches the naming hook
+        { "SELECT db1.boom_syn.x FROM oh.db1.base", id("oh", "db1", "boom_syn") },
+
+        // a qualifier in another namespace
+        { "SELECT alt_ns.boom_syn.x FROM oh.db1.base", id("oh", "alt_ns", "boom_syn") } };
+  }
+
+  /** The provider failing to name an eligible qualifier is a typed lookup failure of that name, with its cause. */
+  @Test(dataProvider = "failingQualifierNames")
+  public void testNamingFailureOfAQualifierKeepsItsCause(String sql, CoralObjectId named) throws Exception {
+    IllegalStateException failure = new IllegalStateException("naming service unavailable");
+    RemapRecordingCatalog provider = providerWithRemaps(failure);
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, PROVIDER_FAILURE, LOOKUP, root, named);
+      assertSame(e.getCause(), failure);
+    }
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
