@@ -851,6 +851,139 @@ public class NativeViewExpansionTest {
     }
   }
 
+  /** A provider that leaves {@code hidden} catalogs out of its catalog listing, counting each listing. */
+  private static final class UnadvertisedCatalogs extends NativeViewTestCatalog {
+    private final List<String> hidden;
+    private int listings;
+
+    private UnadvertisedCatalogs(String... hidden) {
+      this.hidden = Arrays.asList(hidden);
+    }
+
+    @Override
+    public List<String> getCatalogNames() {
+      listings++;
+      List<String> catalogs = new ArrayList<>(super.getCatalogNames());
+      catalogs.removeAll(hidden);
+      return catalogs;
+    }
+  }
+
+  private static final CoralObjectId ORDER_ROOT = id("oh", "db1", "root");
+  private static final CoralObjectId ORDER_A = id("oh", "db1", "a");
+  private static final CoralObjectId ORDER_B = id("oh", "db1", "b");
+  private static final CoralObjectId DATA_A = id("oh", "db1", "data_a");
+  private static final CoralObjectId DATA_B = id("oh", "db1", "data_b");
+
+  @DataProvider(name = "siblingCatalogOrders")
+  public Object[][] siblingCatalogOrders() {
+    String fromA = "SELECT x AS v FROM Oh.db1.data_a";
+    String expressionA = "SELECT Oh.db1.data_a.x AS v FROM oh.db1.data_a";
+    String aFirst = "a AS u JOIN b AS w ON TRUE";
+    String bFirst = "b AS w JOIN a AS u ON TRUE";
+    return new Object[][] {
+        // a's case-folded catalog in FROM, read before and after the sibling recorded with default OH
+        { fromA, aFirst, Arrays.asList(DATA_A, DATA_B) }, { fromA, bFirst, Arrays.asList(DATA_B, DATA_A) },
+
+        // the same in a qualified expression
+        { expressionA, aFirst, Arrays.asList(DATA_A, DATA_B) }, { expressionA, bFirst, Arrays.asList(DATA_B,
+            DATA_A) } };
+  }
+
+  /**
+   * A view's case-folded catalog matches the provider's only catalog oh whichever sibling is expanded first: a sibling
+   * recorded with the unadvertised default OH does not make it ambiguous. Each child, base and catalog listing is read
+   * once, and the root is not fetched.
+   */
+  @Test(dataProvider = "siblingCatalogOrders")
+  public void testSiblingDefaultCatalogDoesNotMakeACatalogAmbiguous(String aSql, String from, List<CoralObjectId> scans)
+      throws Exception {
+    UnadvertisedCatalogs provider = new UnadvertisedCatalogs();
+    provider.put(DATA_A, table(DATA_A, "x:int")).put(DATA_B, table(DATA_B, "x:int"));
+    provider.add(ORDER_A, view(ORDER_A, aSql, "oh", Collections.singletonList("db1"), struct("v:int")));
+    provider.add(ORDER_B,
+        view(ORDER_B, "SELECT x AS v FROM oh.db1.data_b", "OH", Collections.singletonList("db1"), struct("v:int")));
+    NativeCoralView root =
+        localView(ORDER_ROOT, "SELECT u.v AS av, w.v AS bv FROM " + from, struct("av:int", "bv:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ORDER_ROOT, root)) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), scans, RelOptUtil.toString(rel));
+      assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("av", "bv"));
+    }
+    for (CoralObjectId read : new CoralObjectId[] { ORDER_A, ORDER_B, DATA_A, DATA_B }) {
+      assertEquals(provider.reads(read), 1, String.valueOf(read));
+    }
+    assertEquals(provider.totalReads(), 4);
+    assertEquals(provider.reads(ORDER_ROOT), 0);
+    assertEquals(provider.listings, 1);
+  }
+
+  private static final CoralObjectId EXT_T = id("ext", "db1", "t");
+  private static final CoralObjectId OH_EXT_T = id("oh", "ext", "db1", "t");
+  private static final CoralObjectId LOCAL_C = id("oh", "db1", "c");
+  private static final CoralObjectId EXT_D = id("oh", "db1", "d");
+
+  /** ext.db1.t and, relative to catalog oh, oh.ext.db1.t, with ext left out of the catalog listing. */
+  private static UnadvertisedCatalogs unadvertisedExt() {
+    UnadvertisedCatalogs provider = new UnadvertisedCatalogs("ext");
+    provider.put(EXT_T, table(EXT_T, "x:int")).put(OH_EXT_T, table(OH_EXT_T, "x:int"));
+    return provider;
+  }
+
+  /** A view of {@code id} defaulting to catalog oh that reads ext.db1.t, in FROM or also in a qualified expression. */
+  private static NativeCoralView readingExt(CoralObjectId id, String defaultCatalog, boolean expression) {
+    String sql = expression ? "SELECT ext.db1.t.x AS v FROM ext.db1.t" : "SELECT x AS v FROM ext.db1.t";
+    return view(id, sql, defaultCatalog, Collections.singletonList("db1"), struct("v:int"));
+  }
+
+  @DataProvider(name = "inheritedUnadvertisedCatalogs")
+  public Object[][] inheritedUnadvertisedCatalogs() {
+    List<Object[]> rows = new ArrayList<>();
+    for (boolean expression : new boolean[] { false, true }) {
+      // the root's own default ext, read by the root before and after its child
+      rows.add(
+          new Object[] { expression, "ext", "SELECT r.x AS rv, c.v AS cv FROM ext.db1.t r JOIN oh.db1.c c ON TRUE", Arrays
+              .asList(EXT_T, OH_EXT_T) });
+      rows.add(
+          new Object[] { expression, "ext", "SELECT r.x AS rv, c.v AS cv FROM oh.db1.c c JOIN ext.db1.t r ON TRUE", Arrays
+              .asList(OH_EXT_T, EXT_T) });
+      // a sibling's own default ext, expanded before and after the child
+      rows.add(new Object[] { expression, "oh", "SELECT d.v AS rv, c.v AS cv FROM d JOIN c ON TRUE", Arrays
+          .asList(EXT_T, OH_EXT_T) });
+      rows.add(new Object[] { expression, "oh", "SELECT d.v AS rv, c.v AS cv FROM c JOIN d ON TRUE", Arrays
+          .asList(OH_EXT_T, EXT_T) });
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  /**
+   * A view recognizes its own unadvertised default catalog ext, but a child defaulting to oh does not inherit it from
+   * the root or a sibling: its ext.db1.t is read relative to oh, as when the child is the root of its own request, in
+   * either order.
+   */
+  @Test(dataProvider = "inheritedUnadvertisedCatalogs")
+  public void testUnadvertisedDefaultCatalogIsNotInherited(boolean expression, String rootDefault, String sql,
+      List<CoralObjectId> scans) throws Exception {
+    UnadvertisedCatalogs provider = unadvertisedExt();
+    provider.add(LOCAL_C, readingExt(LOCAL_C, "oh", expression));
+    provider.add(EXT_D, readingExt(EXT_D, "ext", expression));
+    NativeCoralView root =
+        view(ORDER_ROOT, sql, rootDefault, Collections.singletonList("db1"), struct("rv:int", "cv:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ORDER_ROOT, root)) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), scans, RelOptUtil.toString(rel));
+    }
+
+    // control: the child alone
+    UnadvertisedCatalogs alone = unadvertisedExt();
+    try (NativeViewResolution request =
+        NativeViewResolution.open(alone, LOCAL_C, readingExt(LOCAL_C, "oh", expression))) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(OH_EXT_T));
+    }
+  }
+
   /** CTE and table-alias scopes still bind before catalog lookup, even when the catalog root has the same name. */
   @Test
   public void testCteAndAliasScopesBindBeforeCatalogNames() throws Exception {
