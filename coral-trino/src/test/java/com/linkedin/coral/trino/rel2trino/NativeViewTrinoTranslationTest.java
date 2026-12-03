@@ -1297,6 +1297,15 @@ public class NativeViewTrinoTranslationTest {
         assertFalse(call.contains(name), "discovered " + discovered);
       }
     }
+
+    /** Every name containing '$' that was named is exactly {@code allowed}; there may be none. */
+    private void assertOnlyDollarNameNamedIs(CoralObjectId allowed) {
+      for (CoralObjectId id : named) {
+        if (id.toString().contains("$")) {
+          assertEquals(id, allowed, "named " + named);
+        }
+      }
+    }
   }
 
   private static final String SAME_BASENAME_JOIN = " FROM db1.events JOIN db2.events ON db1.events.k = db2.events.k";
@@ -1317,7 +1326,8 @@ public class NativeViewTrinoTranslationTest {
         expectNativeFailure(() -> translate(provider, localView(ROOT, sql, struct("v:int")),
             mapping(EVENTS_1, id("trino", "db1", "events"), EVENTS_2, id("trino", "db2", "events"))));
     assertFailure(e, INVALID_SQL, EXPAND, ROOT);
-    provider.assertNoDiscoveryOf("events$1");
+    provider.assertOnlyDollarNameNamedIs(id("oh", "events$1", "payload"));
+    provider.assertNoDiscoveryOf("$");
     assertEquals(provider.totalReads(), provider.reads(EVENTS_1) + provider.reads(EVENTS_2));
   }
 
@@ -1382,7 +1392,8 @@ public class NativeViewTrinoTranslationTest {
       assertEquals(provider.totalReads(), reads, trino);
     }
     assertTrue(provider.named.contains(authored), "named " + provider.named);
-    provider.assertNoDiscoveryOf("events$1");
+    provider.assertOnlyDollarNameNamedIs(authored);
+    provider.assertNoDiscoveryOf("$");
     provider.assertNoDiscoveryOf("payload");
     assertEquals(new HashSet<>(mapped), new HashSet<>(Arrays.asList(EVENTS_1, EVENTS_2)), trino);
     assertEquals(provider.reads(EVENTS_1), 1, trino);
