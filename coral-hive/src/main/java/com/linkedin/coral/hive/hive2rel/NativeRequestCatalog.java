@@ -42,6 +42,7 @@ final class NativeRequestCatalog implements CoralCatalog {
   private final Map<CoralObjectId, CoralTable> captured = new HashMap<>();
   private final Map<NamespaceKey, Boolean> namespaces = new HashMap<>();
   private final Map<NamespaceKey, List<String>> tableNames = new HashMap<>();
+  private final Map<String, List<List<String>>> namespaceLists = new HashMap<>();
   private List<String> catalogNames;
   private boolean closed;
 
@@ -124,12 +125,17 @@ final class NativeRequestCatalog implements CoralCatalog {
   @Override
   public List<List<String>> getNamespaces(String catalog) {
     checkOpen();
-    List<List<String>> namespaces = discover(() -> provider.getNamespaces(catalog), "namespace discovery");
-    List<List<String>> copy = new ArrayList<>();
-    for (List<String> namespace : namespaces) {
-      copy.add(Collections.unmodifiableList(new ArrayList<>(namespace)));
+    List<List<String>> known = namespaceLists.get(catalog);
+    if (known == null) {
+      List<List<String>> namespaces = discover(() -> provider.getNamespaces(catalog), "namespace discovery");
+      List<List<String>> copy = new ArrayList<>();
+      for (List<String> namespace : namespaces) {
+        copy.add(Collections.unmodifiableList(new ArrayList<>(namespace)));
+      }
+      known = Collections.unmodifiableList(copy);
+      namespaceLists.put(catalog, known);
     }
-    return Collections.unmodifiableList(copy);
+    return known;
   }
 
   @Override
@@ -197,6 +203,7 @@ final class NativeRequestCatalog implements CoralCatalog {
     closed = true;
     captured.clear();
     namespaces.clear();
+    namespaceLists.clear();
     tableNames.clear();
     catalogNames = null;
   }

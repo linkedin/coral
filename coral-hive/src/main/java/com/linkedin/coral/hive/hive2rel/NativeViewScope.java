@@ -8,6 +8,7 @@ package com.linkedin.coral.hive.hive2rel;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -32,10 +33,13 @@ import org.apache.calcite.sql2rel.SqlToRelConverter;
 
 import com.linkedin.coral.common.HiveRelBuilder;
 import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.CoralViewDefinition;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException.Category;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
+import com.linkedin.coral.common.types.StructField;
+import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.common.utils.TypeDerivationUtil;
 import com.linkedin.coral.hive.hive2rel.functions.HiveFunctionResolver;
 import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
@@ -122,17 +126,30 @@ final class NativeViewScope implements AutoCloseable {
     return converter.convertQuery(sqlNode, true, true);
   }
 
-  /** The fully qualified names of a relation as written, catalog first. */
-  List<String> qualifyRelation(List<String> names) {
-    return qualify(names, names.size() > 1 ? request.recognizedCatalog(names.get(0)) : null);
+  /** The identity a relation written with {@code names} denotes. */
+  CoralObjectId qualifyRelation(List<String> names) {
+    return request.resolveRelation(qualify(names, names.size() > 1 ? request.recognizedCatalog(names.get(0)) : null));
   }
 
   /**
-   * The fully qualified names a physical path written inside an expression stands for. Unlike a relation, such a
-   * path may be an ordinary column reference, so a catalog name that is ambiguous is simply not a catalog here.
+   * The identity a physical path written inside an expression stands for. Unlike a relation, such a path may be an
+   * ordinary column reference, so a catalog name that is ambiguous is simply not a catalog here.
    */
-  List<String> qualifyReference(List<String> names) {
-    return qualify(names, request.uniqueRecognizedCatalog(names.get(0)));
+  CoralObjectId qualifyReference(List<String> names) {
+    return request.resolveRelation(qualify(names, request.uniqueRecognizedCatalog(names.get(0))));
+  }
+
+  /** The lowercase names of the top-level columns of a relation, or null if the relation does not exist. */
+  Set<String> columnsOf(CoralObjectId id) {
+    CoralTable table = request.requestCatalog().lookup(id);
+    if (table == null || !(table.getSchema() instanceof StructType)) {
+      return null;
+    }
+    Set<String> columns = new HashSet<>();
+    for (StructField field : ((StructType) table.getSchema()).getFields()) {
+      columns.add(field.getName().toLowerCase(Locale.ROOT));
+    }
+    return columns;
   }
 
   private List<String> qualify(List<String> names, String explicitCatalog) {

@@ -250,6 +250,59 @@ public final class NativeViewResolution implements AutoCloseable {
     return candidates.size() == 1 ? candidates.iterator().next() : null;
   }
 
+  /**
+   * Resolves the names of a relation, catalog first, to the identity they denote, without reading any relation. The
+   * provider's own naming rules apply first. Otherwise each name keeps its exact spelling when the provider lists it
+   * and falls back to a case-insensitive match only when that match is unique: a namespace is looked up among the
+   * children of the namespace already selected, and a table among the tables of the selected namespace. A name that
+   * matches several candidates and none exactly is ambiguous and fails the request. A name the provider does not list
+   * keeps its spelling, so that absence is reported where the relation is read.
+   */
+  CoralObjectId resolveRelation(List<String> complete) {
+    String catalogName = complete.get(0);
+    List<String> authored = complete.subList(1, complete.size() - 1);
+    CoralObjectId asWritten = CoralObjectId.of(catalogName, authored, complete.get(complete.size() - 1));
+    CoralObjectId canonical = catalog.canonical(asWritten);
+    if (!canonical.equals(asWritten)) {
+      return canonical;
+    }
+    List<String> namespace = new ArrayList<>();
+    for (String component : authored) {
+      List<String> child = new ArrayList<>(namespace);
+      child.add(component);
+      if (!catalog.isAddressable(catalogName, child)) {
+        Set<String> children = new LinkedHashSet<>();
+        for (List<String> candidate : catalog.getNamespaces(catalogName)) {
+          if (candidate.size() > namespace.size() && candidate.subList(0, namespace.size()).equals(namespace)) {
+            children.add(candidate.get(namespace.size()));
+          }
+        }
+        component = uniqueFolded(children, component);
+      }
+      namespace.add(component);
+    }
+    String table = complete.get(complete.size() - 1);
+    List<String> tables = catalog.getTableNames(catalogName, namespace);
+    if (!tables.contains(table)) {
+      table = uniqueFolded(tables, table);
+    }
+    return catalog.canonical(CoralObjectId.of(catalogName, namespace, table));
+  }
+
+  private String uniqueFolded(Iterable<String> known, String name) {
+    Set<String> candidates = new LinkedHashSet<>();
+    for (String candidate : known) {
+      if (candidate.equalsIgnoreCase(name)) {
+        candidates.add(candidate);
+      }
+    }
+    if (candidates.size() > 1) {
+      throw catalog.failure(Category.INVALID_SQL, Stage.EXPAND, null,
+          "a name matches more than one object and is ambiguous", null);
+    }
+    return candidates.isEmpty() ? name : candidates.iterator().next();
+  }
+
   /** True if {@code name} matches some recognized catalog, exactly or case-insensitively. */
   boolean isCatalogName(String name) {
     return !catalogCandidates(name).isEmpty();
