@@ -1543,12 +1543,12 @@ public class NativeViewExpansionTest {
   private static final CoralObjectId SYNONYM_OTHER = id("oh", "db1", "other");
 
   /**
-   * Canonicalizes base_alias to oh.db1.base and other_alias to the out-of-scope oh.db1.other, a read sentinel. Only the
-   * canonical names are listed as tables.
+   * Canonicalizes base_alias and third_alias to oh.db1.base and other_alias to the out-of-scope oh.db1.other, a read
+   * sentinel. Only the canonical names are listed as tables.
    */
   private static NativeViewTestCatalog providerWithSynonyms() {
     return new NativeViewTestCatalog().canonicalizeWith(id -> {
-      if ("base_alias".equals(id.getName())) {
+      if ("base_alias".equals(id.getName()) || "third_alias".equals(id.getName())) {
         return SYNONYM_BASE;
       }
       return "other_alias".equals(id.getName()) ? SYNONYM_OTHER : id;
@@ -1562,7 +1562,12 @@ public class NativeViewExpansionTest {
     List<String> xy = Arrays.asList("x", "y");
     return new Object[][] {
         // a physical qualifier the provider canonicalizes to the relation in FROM; the star keeps stored order
-        { "SELECT db1.base_alias.x FROM db1.base", x }, { "SELECT oh.db1.base_alias.* FROM db1.base", xy },
+        { "SELECT db1.base_alias.x FROM db1.base", x }, { "SELECT oh.db1.base_alias.x FROM oh.db1.base", x },
+
+        { "SELECT oh.db1.base_alias.* FROM db1.base", xy },
+
+        // a different synonym from the one written in FROM
+        { "SELECT oh.db1.third_alias.x FROM db1.base_alias", x },
 
         // controls: the canonical qualifier and an explicit alias
         { "SELECT db1.base.x FROM db1.base", x }, { "SELECT b.x FROM db1.base AS b", x },
@@ -1597,6 +1602,7 @@ public class NativeViewExpansionTest {
     }
     assertEquals(provider.reads(SYNONYM_BASE), 1, sql);
     assertEquals(provider.reads(id("oh", "db1", "base_alias")), 0, sql);
+    assertEquals(provider.reads(id("oh", "db1", "third_alias")), 0, sql);
     assertEquals(provider.reads(SYNONYM_OTHER), 0, sql);
     assertEquals(provider.totalReads(), 1, sql);
   }
