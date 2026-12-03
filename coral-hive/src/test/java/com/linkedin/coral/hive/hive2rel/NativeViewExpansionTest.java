@@ -1848,6 +1848,19 @@ public class NativeViewExpansionTest {
     return provider;
   }
 
+  /** Each element occurs in {@code actual} at most as often as in {@code bound}, in any order. */
+  private static <T> void assertWithinCounts(List<T> actual, List<T> bound) {
+    Map<T, Integer> remaining = new java.util.HashMap<>();
+    for (T element : bound) {
+      remaining.merge(element, 1, Integer::sum);
+    }
+    for (T element : actual) {
+      int left = remaining.getOrDefault(element, 0);
+      assertTrue(left > 0, element + " occurs more often in " + actual + " than in " + bound);
+      remaining.put(element, left - 1);
+    }
+  }
+
   /** The read identities of {@code provider}, each once. */
   private static Set<CoralObjectId> readIds(NativeViewTestCatalog provider, CoralObjectId... candidates) {
     Set<CoralObjectId> read = new HashSet<>();
@@ -1914,8 +1927,9 @@ public class NativeViewExpansionTest {
     }
     if (scan != null) {
       assertEquals(readIds(provider, all), Collections.singleton(scan), sql);
+      assertEquals(provider.totalReads(), 1, sql);
     } else if (neutral == null) {
-      assertEquals(readIds(provider, all), Collections.emptySet(), sql);
+      assertEquals(provider.totalReads(), 0, sql);
     }
     if (neutral != null) {
       RemapRecordingCatalog control = providerWithFoldedCatalogs(withUpper);
@@ -1923,10 +1937,10 @@ public class NativeViewExpansionTest {
           NativeViewResolution.open(control, root, localView(root, neutral, struct(stored)))) {
         request.expand();
       }
-      assertTrue(new HashSet<>(control.named).containsAll(provider.named), provider.named + " vs " + control.named);
-      assertTrue(new HashSet<>(control.discovered).containsAll(provider.discovered),
-          provider.discovered + " vs " + control.discovered);
+      assertWithinCounts(provider.named, control.named);
+      assertWithinCounts(provider.discovered, control.discovered);
       assertTrue(readIds(control, all).containsAll(readIds(provider, all)), sql);
+      assertTrue(provider.totalReads() <= control.totalReads(), sql);
     }
   }
 
