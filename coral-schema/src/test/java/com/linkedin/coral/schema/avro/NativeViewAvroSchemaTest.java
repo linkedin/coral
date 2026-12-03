@@ -950,6 +950,64 @@ public class NativeViewAvroSchemaTest {
     assertEquals(provider.totalReads(), sql.contains("right_t") ? 2 : 1);
   }
 
+  @DataProvider(name = "missingColumnDiagnostics")
+  public Object[][] missingColumnDiagnostics() {
+    return new Object[][] { { "SELECT missing_y AS v FROM base" }, { "SELECT x AS v FROM base WHERE missing_y > 0" } };
+  }
+
+  /** The failure for an unavailable column names the original Hive column, never an internal placeholder. */
+  @Test(dataProvider = "missingColumnDiagnostics")
+  public void testUnavailablePartnerFieldFailureNamesTheHiveColumn(String sql) {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, hiveIntTable("base", Arrays.asList("x", "missing_y"), "X"));
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> inferFromCapture(provider, localView(ROOT, sql, struct("v:int")), true));
+    assertFailure(e, INFERENCE, INFER, ROOT, BASE);
+    assertTrue(e.getMessage().contains("missing_y"), e.getMessage());
+    for (Throwable t = e; t != null; t = t.getCause()) {
+      assertFalse(String.valueOf(t.getMessage()).contains("coral_unbound"), String.valueOf(t.getMessage()));
+    }
+  }
+
+  private static final CoralObjectId OTHER_T = id("oh", "db1", "other");
+
+  @DataProvider(name = "unionArmsWithUnavailableField")
+  public Object[][] unionArmsWithUnavailableField() {
+    String union = " FROM (SELECT x, y FROM base UNION ALL SELECT x, y FROM other) u";
+    List<Object[]> rows = new ArrayList<>();
+    for (boolean strict : new boolean[] { true, false }) {
+      // y is only carried by the union
+      rows.add(new Object[] { "SELECT x" + union, "x:int", true, strict });
+      // y is read, and one arm does not have it
+      rows.add(new Object[] { "SELECT y" + union, "y:int", false, strict });
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  /**
+   * A UNION ALL of base, whose partner has X and Y, and other, whose partner has only X: a union that only carries y
+   * infers, and reading y fails on the arm that lacks it.
+   */
+  @Test(dataProvider = "unionArmsWithUnavailableField")
+  public void testUnavailablePartnerFieldThroughUnionArms(String sql, String stored, boolean infers, boolean strict)
+      throws Exception {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, hiveIntTable("base", Arrays.asList("x", "y"), "X", "Y")).put(OTHER_T,
+            hiveIntTable("other", Arrays.asList("x", "y"), "X"));
+    NativeCoralView root = localView(ROOT, sql, struct(stored));
+
+    if (infers) {
+      Schema schema = inferFromCapture(provider, root, strict);
+      assertEquals(fieldNames(schema), Collections.singletonList("x"), schema.toString());
+      assertNoPlaceholderDocs(schema);
+    } else {
+      assertFailure(expectNativeFailure(() -> inferFromCapture(provider, root, strict)), INFERENCE, INFER, ROOT,
+          OTHER_T);
+    }
+    assertEquals(provider.totalReads(), 2);
+  }
+
   @DataProvider(name = "strictModes")
   public Object[][] strictModes() {
     return new Object[][] { { true }, { false } };
