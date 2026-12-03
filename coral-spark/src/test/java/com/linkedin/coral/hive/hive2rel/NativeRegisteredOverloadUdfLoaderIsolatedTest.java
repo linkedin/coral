@@ -17,6 +17,7 @@ import java.util.regex.Pattern;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Aggregate;
+import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
@@ -25,6 +26,7 @@ import org.apache.calcite.runtime.CalciteContextException;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlOperandTypeChecker;
@@ -601,6 +603,33 @@ public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
         Collections.singletonList(new TrinoUdfRequirement("single_overload_udf", SINGLE, COORDINATES)));
   }
 
+  /**
+   * Asserts the plan has one filter over the grouping, comparing a group key computed by the alias_b declaration
+   * with 0.
+   */
+  private static void assertHavingOnAliasB(RelNode rel) {
+    String plan = RelOptUtil.toString(rel);
+    RelNode node = rel;
+    while (!(node instanceof Filter)) {
+      assertFalse(node.getInputs().isEmpty(), "no HAVING filter in " + plan);
+      node = node.getInput(0);
+    }
+    RexCall condition = (RexCall) ((Filter) node).getCondition();
+    assertEquals(condition.getKind(), SqlKind.GREATER_THAN, plan);
+    assertEquals(condition.getOperands().get(1).toString(), "0", plan);
+    assertTrue(node.getInput(0) instanceof Aggregate, plan);
+    Aggregate aggregate = (Aggregate) node.getInput(0);
+    int key = ((RexInputRef) condition.getOperands().get(0)).getIndex();
+    assertTrue(key < aggregate.getGroupCount(), plan);
+    RexNode grouped = ((Project) aggregate.getInput()).getProjects().get(aggregate.getGroupSet().nth(key));
+    assertTrue(
+        grouped instanceof RexCall && ((RexCall) grouped).getOperator() instanceof VersionedSqlUserDefinedFunction,
+        plan);
+    VersionedSqlUserDefinedFunction udf = (VersionedSqlUserDefinedFunction) ((RexCall) grouped).getOperator();
+    assertEquals(udf.getOriginalViewTextFunctionName(), "alias_b", plan);
+    assertEquals(udf.getIvyDependencies(), OTHER_COORDINATES, plan);
+  }
+
   private static final String HAVING_B = " FROM base GROUP BY alias_a(x), alias_b(x) HAVING alias_b(x) > 0";
 
   /**
@@ -614,10 +643,12 @@ public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
 
     RelNode rel = expand(sql, "b:struct<tag_0:int>", ALIAS_A, ALIAS_B);
     assertEquals(groupCount(rel), 2, RelOptUtil.toString(rel));
+    assertHavingOnAliasB(rel);
     Emitted<SparkViewExpansion> emitted =
         emit(sql, "b:struct<tag_0:int>", NativeRegisteredOverloadUdfLoaderIsolatedTest::spark, ALIAS_A, ALIAS_B);
     String spark = emitted.output.getSql();
     assertTrue(emitted.candidates > 0, "no generated candidate was validated");
+    assertEquals(count(spark, "HAVING alias_b(base.x) > 0"), 1, spark);
     assertEquals(count(spark, "coalesce_struct(named_struct('tag', 0, 'field0', alias_b(base.x)), 'uniontype<int>') b"),
         1, spark);
     List<SparkUDFInfo> requirements = fixtureRequirements(emitted.output);
@@ -633,7 +664,10 @@ public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
     return sql.accept(new DataTypeDerivedSqlCallConverter(request.newSourceValidation(), sql, ROOT));
   }
 
-  /** The declarations of the declared calls among the operands of the single concat in {@code sql}. */
+  /**
+   * The declarations of the declared calls among the operands of the single concat in {@code sql}, each with the type
+   * it is cast to, if any.
+   */
   private static List<String> concatDeclarations(SqlNode sql) {
     List<SqlCall> concats = new ArrayList<>();
     sql.accept(new SqlBasicVisitor<Void>() {
@@ -648,10 +682,12 @@ public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
     assertEquals(concats.size(), 1, String.valueOf(sql));
     List<String> declarations = new ArrayList<>();
     for (SqlNode operand : concats.get(0).getOperandList()) {
-      SqlNode call = operand.getKind() == SqlKind.CAST ? ((SqlCall) operand).operand(0) : operand;
+      boolean cast = operand.getKind() == SqlKind.CAST;
+      SqlNode call = cast ? ((SqlCall) operand).operand(0) : operand;
       if (call instanceof SqlCall && ((SqlCall) call).getOperator() instanceof VersionedSqlUserDefinedFunction) {
         VersionedSqlUserDefinedFunction udf = (VersionedSqlUserDefinedFunction) ((SqlCall) call).getOperator();
-        declarations.add(udf.getOriginalViewTextFunctionName() + " " + udf.getIvyDependencies());
+        declarations.add(udf.getOriginalViewTextFunctionName() + " " + udf.getIvyDependencies()
+            + (cast ? " AS " + ((SqlCall) operand).operand(1) : ""));
       }
     }
     return declarations;
@@ -669,7 +705,37 @@ public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
     Emitted<SqlNode> emitted =
         emit(sql, "b:string", NativeRegisteredOverloadUdfLoaderIsolatedTest::trinoTypeDerived, ALIAS_A, ALIAS_B);
     assertTrue(emitted.candidates > 0, "no generated candidate was validated");
-    assertEquals(concatDeclarations(emitted.output), Collections.singletonList("alias_b " + OTHER_COORDINATES),
+    assertEquals(concatDeclarations(emitted.output),
+        Collections.singletonList("alias_b " + OTHER_COORDINATES + " AS VARCHAR(65535)"),
         String.valueOf(emitted.output));
+    assertHavingOnAliasB(havingSelect(emitted.output));
+  }
+
+  /** The HAVING condition of the single grouped select in {@code sql}. */
+  private static SqlCall havingSelect(SqlNode sql) {
+    List<SqlSelect> selects = new ArrayList<>();
+    sql.accept(new SqlBasicVisitor<Void>() {
+      @Override
+      public Void visit(SqlCall call) {
+        if (call instanceof SqlSelect && ((SqlSelect) call).getHaving() != null) {
+          selects.add((SqlSelect) call);
+        }
+        return super.visit(call);
+      }
+    });
+    assertEquals(selects.size(), 1, String.valueOf(sql));
+    return (SqlCall) selects.get(0).getHaving();
+  }
+
+  /** Asserts the HAVING condition compares a call of the alias_b declaration with 0. */
+  private static void assertHavingOnAliasB(SqlCall having) {
+    assertEquals(having.getKind(), SqlKind.GREATER_THAN, String.valueOf(having));
+    assertEquals(having.operand(1).toString(), "0", String.valueOf(having));
+    SqlNode call = having.operand(0);
+    assertTrue(call instanceof SqlCall && ((SqlCall) call).getOperator() instanceof VersionedSqlUserDefinedFunction,
+        String.valueOf(having));
+    VersionedSqlUserDefinedFunction udf = (VersionedSqlUserDefinedFunction) ((SqlCall) call).getOperator();
+    assertEquals(udf.getOriginalViewTextFunctionName(), "alias_b", String.valueOf(having));
+    assertEquals(udf.getIvyDependencies(), OTHER_COORDINATES, String.valueOf(having));
   }
 }
