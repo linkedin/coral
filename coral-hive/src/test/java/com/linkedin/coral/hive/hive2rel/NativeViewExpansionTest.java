@@ -22,6 +22,7 @@ import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.core.CorrelationId;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.Project;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexCorrelVariable;
@@ -2309,15 +2310,18 @@ public class NativeViewExpansionTest {
     return provider;
   }
 
-  /** Expands {@code sql} and returns its plan, checking that no lateral alias or label reached the provider. */
-  private static String lateralPlan(String sql, String stored, List<CoralObjectId> scans) throws Exception {
+  /** Expands {@code sql} and returns its row type and plan, checking that no lateral alias reached the provider. */
+  private static Map.Entry<RelDataType, String> lateralPlan(String sql, String stored, List<CoralObjectId> scans)
+      throws Exception {
     RemapRecordingCatalog provider = lateralProvider();
     CoralObjectId root = id("oh", "db1", "root");
     String plan;
+    RelDataType rowType;
     try (NativeViewResolution request =
         NativeViewResolution.open(provider, root, localView(root, sql, struct(stored)))) {
       RelNode rel = request.expand();
       plan = RelOptUtil.toString(rel);
+      rowType = rel.getRowType();
       assertEquals(new HashSet<>(scanIds(request, rel)), new HashSet<>(scans), plan);
     }
     for (CoralObjectId named : provider.named) {
@@ -2337,54 +2341,59 @@ public class NativeViewExpansionTest {
       assertEquals(provider.reads(scan), 1, sql);
     }
     assertEquals(provider.totalReads(), new HashSet<>(scans).size(), sql);
-    return plan;
+    return new java.util.AbstractMap.SimpleImmutableEntry<>(rowType, plan);
   }
 
-  @DataProvider(name = "shadowedLateralAliases")
-  public Object[][] shadowedLateralAliases() {
-    String threeFrames = "SELECT t.id AS v FROM db1.outer_t AS t WHERE EXISTS (SELECT 1 FROM db1.base "
-        + "LATERAL VIEW explode(base.arr) t AS e WHERE t.e = 5 AND EXISTS (SELECT 1 FROM db1.other AS %s WHERE %s.k = 1))";
-    String explicitColumn = "SELECT t.e AS v FROM db1.base LATERAL VIEW explode(base.arr) t AS e "
-        + "WHERE EXISTS (SELECT 1 FROM db1.other AS %s WHERE %s.k = 1)";
-    String defaultColumn = "SELECT t.col AS v FROM db1.base LATERAL VIEW explode(base.arr) t "
-        + "WHERE EXISTS (SELECT 1 FROM db1.other AS %s WHERE %s.k = 1)";
-    return new Object[][] {
-        // a lateral alias t between an outer t and an inner t: t.e is the exploded element, not the outer e
-        { threeFrames, "v:bigint", Arrays.asList(LATERAL_OUTER, LATERAL_BASE, LATERAL_OTHER) },
+  private static final String THREE_FRAMES = "SELECT t.id AS v FROM db1.outer_t AS t WHERE EXISTS (SELECT 1 FROM "
+      + "db1.base LATERAL VIEW explode(base.arr) t AS e WHERE t.e = 5 AND EXISTS (SELECT 1 FROM db1.other AS %s "
+      + "WHERE %s.k = 1))";
 
-        // a lateral alias t shadowed by an inner t, with an explicit and a default column name
-        { explicitColumn, "v:int", Arrays.asList(LATERAL_BASE, LATERAL_OTHER) },
-
-        { defaultColumn, "v:int", Arrays.asList(LATERAL_BASE, LATERAL_OTHER) } };
+  @DataProvider(name = "innerAliases")
+  public Object[][] innerAliases() {
+    return new Object[][] { { "t" }, { "q" } };
   }
 
   /**
-   * A lateral view alias t that a nested input also declares keeps owning its own references: each view expands to
-   * exactly the plan of the same view with the nested input named q, and only its declared tables are read, once,
-   * with no lateral alias reaching the provider.
+   * A lateral alias t between an outer t and an innermost input named t, or q as a control: the lateral predicate reads
+   * the local exploded element ($2 over base (id, arr)), not the outer e, and the innermost predicate reads other.k.
    */
-  @Test(dataProvider = "shadowedLateralAliases")
-  public void testShadowedLateralAliasOwnsItsReferences(String template, String stored, List<CoralObjectId> scans)
-      throws Exception {
-    String control = lateralPlan(String.format(template, "q", "q"), stored, scans);
-    String shadowed = lateralPlan(String.format(template, "t", "t"), stored, scans);
-
-    assertEquals(shadowed, control);
-  }
-
-  /**
-   * Control for the three-frame view: with the nested input named q, the lateral predicate reads the local exploded
-   * element and the innermost predicate reads other.k; the outer e is not correlated.
-   */
-  @Test
-  public void testLateralPredicateReadsTheExplodedElement() throws Exception {
-    String plan = lateralPlan("SELECT t.id AS v FROM db1.outer_t AS t WHERE EXISTS (SELECT 1 FROM db1.base "
-        + "LATERAL VIEW explode(base.arr) t AS e WHERE t.e = 5 AND EXISTS (SELECT 1 FROM db1.other AS q WHERE q.k = 1))",
-        "v:bigint", Arrays.asList(LATERAL_OUTER, LATERAL_BASE, LATERAL_OTHER));
+  @Test(dataProvider = "innerAliases")
+  public void testLateralPredicateReadsTheExplodedElement(String inner) throws Exception {
+    String plan = lateralPlan(String.format(THREE_FRAMES, inner, inner), "v:bigint",
+        Arrays.asList(LATERAL_OUTER, LATERAL_BASE, LATERAL_OTHER)).getValue();
 
     assertTrue(plan.contains("=($2, 5)"), plan);
     assertFalse(plan.matches("(?s).*\\$cor\\d+\\.e\\b.*"), plan);
     assertTrue(plan.contains("=($0, 1)"), plan);
+  }
+
+  @DataProvider(name = "standaloneLateralProjections")
+  public Object[][] standaloneLateralProjections() {
+    String explicitColumn = "SELECT t.e AS v FROM db1.base LATERAL VIEW explode(base.arr) t AS e "
+        + "WHERE EXISTS (SELECT 1 FROM db1.other AS %s WHERE %s.k = 1)";
+    String defaultColumn = "SELECT t.col AS v FROM db1.base LATERAL VIEW explode(base.arr) t "
+        + "WHERE EXISTS (SELECT 1 FROM db1.other AS %s WHERE %s.k = 1)";
+    List<Object[]> rows = new ArrayList<>();
+    for (String template : new String[] { explicitColumn, defaultColumn }) {
+      for (String inner : new String[] { "t", "q" }) {
+        rows.add(new Object[] { String.format(template, inner, inner) });
+      }
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  /**
+   * A standalone lateral alias t, with an explicit or a default column name, shadowed by an innermost input named t
+   * or, as a control, q: v projects the exploded element ($2 over base (id, arr)) as INTEGER.
+   */
+  @Test(dataProvider = "standaloneLateralProjections")
+  public void testShadowedLateralAliasProjectsTheExplodedElement(String sql) throws Exception {
+    Map.Entry<RelDataType, String> result = lateralPlan(sql, "v:int", Arrays.asList(LATERAL_BASE, LATERAL_OTHER));
+
+    assertTrue(result.getValue().startsWith("LogicalProject(v=[$2])"), result.getValue());
+    assertEquals(result.getKey().getFieldNames(), Collections.singletonList("v"), result.getValue());
+    assertEquals(result.getKey().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER,
+        result.getValue());
   }
 
   /**
