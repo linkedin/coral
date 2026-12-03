@@ -117,8 +117,6 @@ import com.linkedin.coral.hive.hive2rel.functions.OrdinalReturnTypeInferenceV2;
  *
  */
 public class RelToAvroSchemaConverter {
-  // The name prefix of a placeholder for a Hive scan column that has no unique field in its Avro schema.
-  private static final String UNBOUND_FIELD_PREFIX = "coral_unbound_scan_field_";
 
   @Nullable
   private final HiveMetastoreClient hiveMetastoreClient;
@@ -245,8 +243,9 @@ public class RelToAvroSchemaConverter {
     @Nullable
     private final NativeViewResolution nativeRequest;
 
-    // Scan fields of Hive tables that no field of their Avro schema corresponds to, by placeholder name.
-    private final Map<String, CoralObjectId> unboundScanFields = new HashMap<>();
+    // The slots of a native plan that carry a Hive column with no field in its table's Avro schema, until consumed.
+    @Nullable
+    private final UnavailableScanFields unavailable;
 
     // The reconciling projection of a native view: its names are the stored column names, which are kept exactly.
     @Nullable
@@ -258,6 +257,7 @@ public class RelToAvroSchemaConverter {
       this.hiveMetastoreClient = hiveMetastoreClient;
       this.nativeRequest = null;
       this.nativeRoot = null;
+      this.unavailable = null;
       this.schemaMap = schemaMap;
       this.strictMode = strictMode;
       this.forceLowercase = forceLowercase;
@@ -269,6 +269,7 @@ public class RelToAvroSchemaConverter {
       this.hiveMetastoreClient = null;
       this.nativeRequest = nativeRequest;
       this.nativeRoot = nativeRoot;
+      this.unavailable = new UnavailableScanFields(nativeRequest.getRootId());
       this.schemaMap = schemaMap;
       this.strictMode = strictMode;
       this.forceLowercase = forceLowercase;
@@ -285,20 +286,29 @@ public class RelToAvroSchemaConverter {
 
     @Override
     public RelNode visit(TableFunctionScan tableFunctionScan) {
-      // TODO: implement this method
-      return super.visit(tableFunctionScan);
+      RelNode relNode = super.visit(tableFunctionScan);
+      if (unavailable != null) {
+        unavailable.other(relNode);
+      }
+      return relNode;
     }
 
     @Override
     public RelNode visit(LogicalValues logicalValues) {
-      // TODO: implement this method
-      return super.visit(logicalValues);
+      RelNode relNode = super.visit(logicalValues);
+      if (unavailable != null) {
+        unavailable.other(relNode);
+      }
+      return relNode;
     }
 
     @Override
     public RelNode visit(LogicalFilter logicalFilter) {
       RelNode relNode = super.visit(logicalFilter);
       Schema inputSchema = schemaMap.get(logicalFilter.getInput());
+      if (unavailable != null) {
+        unavailable.filter(logicalFilter, logicalFilter.getInput(), logicalFilter.getCondition());
+      }
       schemaMap.put(logicalFilter, inputSchema);
 
       return relNode;
@@ -324,11 +334,9 @@ public class RelToAvroSchemaConverter {
       SchemaRexShuttle rexShuttle = new SchemaRexShuttle(inputSchema, logicalProject.getInput(), suggestedFieldNames,
           logicalProjectFieldAssembler);
       rexShuttle.exactNames = nativeRoot != null && logicalProject == nativeRoot;
-      if (nativeRequest != null) {
-        rexShuttle.unboundFailure = marker -> unboundScanFields.containsKey(marker) ? new NativeViewResolutionException(
-            NativeViewResolutionException.Category.INFERENCE, NativeViewResolutionException.Stage.INFER,
-            Arrays.asList(nativeRequest.getRootId(), unboundScanFields.get(marker)),
-            "a column of the base table has no unique field in its Avro schema", null) : null;
+      if (unavailable != null) {
+        unavailable.project(logicalProject, logicalProject.getInput(), logicalProject.getChildExps(),
+            logicalProject == nativeRoot);
       }
       logicalProject.accept(rexShuttle);
 
@@ -344,6 +352,9 @@ public class RelToAvroSchemaConverter {
 
       Schema leftInputSchema = schemaMap.get(logicalJoin.getLeft());
       Schema rightInputSchema = schemaMap.get(logicalJoin.getRight());
+      if (unavailable != null) {
+        unavailable.join(logicalJoin, logicalJoin.getLeft(), logicalJoin.getRight(), logicalJoin.getCondition());
+      }
 
       if (nativeRequest != null) {
         schemaMap.put(logicalJoin, nativeJoinSchema(logicalJoin, leftInputSchema, rightInputSchema));
@@ -461,6 +472,10 @@ public class RelToAvroSchemaConverter {
 
       Schema leftSchema = schemaMap.get(logicalCorrelate.getLeft());
       Schema rightSchema = schemaMap.get(logicalCorrelate.getRight());
+      if (unavailable != null) {
+        unavailable.correlate(logicalCorrelate, logicalCorrelate.getLeft(), logicalCorrelate.getRight(),
+            logicalCorrelate.getCorrelationId());
+      }
       if (nativeRequest != null) {
         schemaMap.put(logicalCorrelate, nativeCorrelateSchema(logicalCorrelate, leftSchema, rightSchema));
         return relNode;
@@ -476,6 +491,15 @@ public class RelToAvroSchemaConverter {
       RelNode relNode = super.visit(logicalUnion);
       Schema inputSchema1 = schemaMap.get(logicalUnion.getInput(0));
       Schema inputSchema2 = schemaMap.get(logicalUnion.getInput(1));
+      if (unavailable != null) {
+        unavailable.union(logicalUnion, logicalUnion.getInputs(), logicalUnion.all);
+        // A slot that one arm has no field for is merged with the field of the arm that has one; the union records it
+        // as unavailable, so it is only an error if something reads it.
+        Schema first = inputSchema1;
+        inputSchema1 =
+            fillUnavailableSlots(logicalUnion.getInput(0), inputSchema1, logicalUnion.getInput(1), inputSchema2);
+        inputSchema2 = fillUnavailableSlots(logicalUnion.getInput(1), inputSchema2, logicalUnion.getInput(0), first);
+      }
 
       Schema mergedSchema =
           SchemaUtilities.mergeUnionRecordSchema(inputSchema1, inputSchema2, strictMode, forceLowercase);
@@ -485,16 +509,35 @@ public class RelToAvroSchemaConverter {
       return relNode;
     }
 
+    private Schema fillUnavailableSlots(RelNode arm, Schema schema, RelNode other, Schema otherSchema) {
+      List<Schema.Field> fields = new ArrayList<>(schema.getFields());
+      boolean changed = false;
+      for (int i = 0; i < fields.size() && i < otherSchema.getFields().size(); i++) {
+        if (unavailable.isUnavailable(arm, i) && !unavailable.isUnavailable(other, i)) {
+          Schema.Field otherField = otherSchema.getFields().get(i);
+          fields.set(i, SchemaUtilities.copyField(otherField, otherField.schema()));
+          changed = true;
+        }
+      }
+      return changed ? SchemaUtilities.copyRecord(schema, fields) : schema;
+    }
+
     @Override
     public RelNode visit(LogicalIntersect logicalIntersect) {
-      // TODO: implement this method
-      return super.visit(logicalIntersect);
+      RelNode relNode = super.visit(logicalIntersect);
+      if (unavailable != null) {
+        unavailable.other(relNode);
+      }
+      return relNode;
     }
 
     @Override
     public RelNode visit(LogicalMinus logicalMinus) {
-      // TODO: implement this method
-      return super.visit(logicalMinus);
+      RelNode relNode = super.visit(logicalMinus);
+      if (unavailable != null) {
+        unavailable.other(relNode);
+      }
+      return relNode;
     }
 
     @Override
@@ -502,6 +545,9 @@ public class RelToAvroSchemaConverter {
       // TODO: Potential need RexShuttle
       RelNode relNode = super.visit(logicalAggregate);
       Schema inputSchema = schemaMap.get(logicalAggregate.getInput());
+      if (unavailable != null) {
+        unavailable.aggregate(logicalAggregate, logicalAggregate.getInput());
+      }
       SchemaBuilder.FieldAssembler<Schema> logicalAggregateFieldAssembler =
           SchemaBuilder.record(inputSchema.getName()).namespace(inputSchema.getNamespace()).fields();
 
@@ -527,13 +573,19 @@ public class RelToAvroSchemaConverter {
 
     @Override
     public RelNode visit(LogicalMatch logicalMatch) {
-      // TODO: implement this method
-      return super.visit(logicalMatch);
+      RelNode relNode = super.visit(logicalMatch);
+      if (unavailable != null) {
+        unavailable.other(relNode);
+      }
+      return relNode;
     }
 
     @Override
     public RelNode visit(LogicalSort logicalSort) {
       RelNode relNode = super.visit(logicalSort);
+      if (unavailable != null) {
+        unavailable.sort(logicalSort, logicalSort.getInput(), logicalSort.getCollation());
+      }
       // Ordering and limiting do not change the columns, so the input schema is the schema of the sort.
       schemaMap.put(logicalSort, schemaMap.get(logicalSort.getInput()));
 
@@ -542,8 +594,11 @@ public class RelToAvroSchemaConverter {
 
     @Override
     public RelNode visit(LogicalExchange logicalExchange) {
-      // TODO: implement this method
-      return super.visit(logicalExchange);
+      RelNode relNode = super.visit(logicalExchange);
+      if (unavailable != null) {
+        unavailable.other(relNode);
+      }
+      return relNode;
     }
 
     @Override
@@ -561,7 +616,11 @@ public class RelToAvroSchemaConverter {
 
         return relNode;
       } else {
-        return super.visit(relNode);
+        RelNode visited = super.visit(relNode);
+        if (unavailable != null) {
+          unavailable.other(visited);
+        }
+        return visited;
       }
     }
 
@@ -585,12 +644,19 @@ public class RelToAvroSchemaConverter {
      * The Avro schema of a Hive scan with its fields in the order of the scan's row type, which is how a plan refers
      * to them. Hive may return the stored Avro record as is, in the order of that record. Each scan field takes the
      * field of that name, or else the one field that matches it ignoring case, with its own schema, doc and default.
-     * A scan field with no match, or with several, gets a placeholder that fails inference of the base table as soon
-     * as the plan reads it: no other field may stand in for it, while a column that nothing reads does not matter.
+     * A scan field with no match, or with several, is unavailable: its slot holds an unnamed-by-anyone filler that
+     * only keeps the ordinals of the others, and the slot is recorded as unavailable, apart from the schema, so that
+     * consuming it fails inference of the base table while merely carrying it does not.
      */
-    private Schema alignToScanFields(Schema schema, RelDataType scanRowType, CoralObjectId baseId) {
+    private Schema alignToScanFields(Schema schema, TableScan scan, CoralObjectId baseId) {
+      List<String> taken = new ArrayList<>();
+      for (Schema.Field field : schema.getFields()) {
+        taken.add(field.name().toLowerCase(java.util.Locale.ROOT));
+      }
       List<Schema.Field> aligned = new ArrayList<>();
-      for (String name : scanRowType.getFieldNames()) {
+      List<String> columns = scan.getRowType().getFieldNames();
+      for (int ordinal = 0; ordinal < columns.size(); ordinal++) {
+        String name = columns.get(ordinal);
         Schema.Field match = schema.getField(name);
         if (match == null) {
           Schema.Field caseInsensitive = null;
@@ -604,10 +670,15 @@ public class RelToAvroSchemaConverter {
           match = matches == 1 ? caseInsensitive : null;
         }
         if (match == null) {
-          String marker = UNBOUND_FIELD_PREFIX + unboundScanFields.size();
-          unboundScanFields.put(marker, baseId);
-          match = AvroCompatibilityHelper.createSchemaField(marker, Schema.create(Schema.Type.NULL), null, null,
+          int n = 0;
+          String filler;
+          do {
+            filler = "unavailable_column_" + (n++);
+          } while (taken.contains(filler));
+          taken.add(filler);
+          match = AvroCompatibilityHelper.createSchemaField(filler, Schema.create(Schema.Type.NULL), null, null,
               Schema.Field.Order.ASCENDING);
+          unavailable.scanColumn(scan, ordinal, name, baseId);
         }
         aligned.add(match);
       }
@@ -620,7 +691,7 @@ public class RelToAvroSchemaConverter {
         try {
           CoralTable captured = nativeRequest.getBaseTable(tableScan);
           Schema schema = SchemaUtilities.getAvroSchemaForTable(captured, strictMode);
-          return captured instanceof HiveTable ? alignToScanFields(schema, tableScan.getRowType(), baseId) : schema;
+          return captured instanceof HiveTable ? alignToScanFields(schema, tableScan, baseId) : schema;
         } catch (RuntimeException e) {
           throw NativeFailures.classify(e, NativeViewResolutionException.Category.INFERENCE,
               NativeViewResolutionException.Stage.INFER, Arrays.asList(nativeRequest.getRootId(), baseId));
@@ -656,17 +727,6 @@ public class RelToAvroSchemaConverter {
     private RelNode inputNode;
     // Keep the suggested names as given instead of preserving the case of the field an expression reads.
     private boolean exactNames;
-    // Maps the name of a placeholder field to the failure of reading it, or null for any other field.
-    private java.util.function.Function<String, RuntimeException> unboundFailure;
-
-    private void checkBound(Schema.Field field) {
-      if (unboundFailure != null && field.name().startsWith(UNBOUND_FIELD_PREFIX)) {
-        RuntimeException failure = unboundFailure.apply(field.name());
-        if (failure != null) {
-          throw failure;
-        }
-      }
-    }
 
     private String fieldName(String oldName, String suggestedName) {
       return exactNames ? suggestedName : SchemaUtilities.getFieldName(oldName, suggestedName);
@@ -805,7 +865,6 @@ public class RelToAvroSchemaConverter {
       String suggestNewFieldName = suggestedFieldNames.poll();
       String newFieldName = fieldName(oldFieldName, suggestNewFieldName);
 
-      checkBound(inputSchema.getFields().get(referenceExpr.getIndex()));
       Schema topSchema = inputSchema.getFields().get(referenceExpr.getIndex()).schema();
       AccessedField accessedField = getFieldFromTopSchema(topSchema, oldFieldName, innerRecordNames);
       assert accessedField.field != null;
@@ -853,7 +912,6 @@ public class RelToAvroSchemaConverter {
 
     private void appendRexInputRefField(RexInputRef rexInputRef) {
       Schema.Field field = inputSchema.getFields().get(rexInputRef.getIndex());
-      checkBound(field);
       String oldFieldName = field.name();
       String suggestNewFieldName = suggestedFieldNames.poll();
       String newFieldName = fieldName(oldFieldName, suggestNewFieldName);
