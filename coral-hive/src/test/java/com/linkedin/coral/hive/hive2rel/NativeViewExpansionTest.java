@@ -14,13 +14,20 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.core.CorrelationId;
 import org.apache.calcite.rel.core.Join;
+import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.type.RelDataTypeField;
+import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexCorrelVariable;
+import org.apache.calcite.rex.RexFieldAccess;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.types.Types;
@@ -1242,6 +1249,179 @@ public class NativeViewExpansionTest {
     try (NativeViewResolution request =
         NativeViewResolution.open(provider, root, localView(root, "SELECT x FROM oh.db1.base", struct("x:int")))) {
       assertFailure(expectNativeFailure(request::expand), NOT_FOUND, LOOKUP, root, SHORT_TABLE);
+    }
+  }
+
+  /** The ITEM calls in each projection over a single scan, keyed by that scan's table name. */
+  private static Map<String, List<RexCall>> itemCallsByScan(RelNode rel) {
+    Map<String, List<RexCall>> calls = new java.util.HashMap<>();
+    new RelVisitor() {
+      @Override
+      public void visit(RelNode node, int ordinal, RelNode parent) {
+        if (node instanceof Project) {
+          Set<RelOptTable> tables = RelOptUtil.findTables(node);
+          if (tables.size() == 1) {
+            List<String> name = tables.iterator().next().getQualifiedName();
+            calls.computeIfAbsent(name.get(name.size() - 1), k -> new ArrayList<>()).addAll(itemCalls(node));
+          }
+        }
+        super.visit(node, ordinal, parent);
+      }
+    }.go(rel);
+    return calls;
+  }
+
+  /** The ITEM calls in one node's own expressions. */
+  private static List<RexCall> itemCalls(RelNode node) {
+    List<RexCall> calls = new ArrayList<>();
+    node.accept(new RexShuttle() {
+      @Override
+      public RexNode visitCall(RexCall call) {
+        if ("ITEM".equals(call.getOperator().getName())) {
+          calls.add(call);
+        }
+        return super.visitCall(call);
+      }
+    });
+    return calls;
+  }
+
+  private static final CoralObjectId MAP_TBL = id("oh", "db1", "map_tbl");
+  private static final CoralObjectId ARRAY_TBL = id("oh", "db1", "array_tbl");
+
+  private static NativeViewTestCatalog providerWithMapAndArray() {
+    return new NativeViewTestCatalog()
+        .put(MAP_TBL, table(MAP_TBL, "items:map<int,int>", "pos:int", "payload:struct<items:map<int,int>>"))
+        .put(ARRAY_TBL, table(ARRAY_TBL, "items:array<int>", "pos:int", "payload:struct<items:array<int>>"));
+  }
+
+  @DataProvider(name = "indexedUnionArms")
+  public Object[][] indexedUnionArms() {
+    String map = "SELECT items[0] AS x FROM map_tbl";
+    String array = "SELECT items[0] AS x FROM array_tbl";
+    String mapDynamic = "SELECT items[pos] AS x FROM map_tbl";
+    String arrayDynamic = "SELECT items[pos] AS x FROM array_tbl";
+    String mapNested = "SELECT payload.items[0] AS x FROM map_tbl";
+    String arrayNested = "SELECT payload.items[0] AS x FROM array_tbl";
+    return new Object[][] { { map + " UNION ALL " + array, "0", "1" }, { array + " UNION ALL " + map, "0", "1" },
+
+        // a dynamic index: a map key stays the position, an array index is shifted by one
+        { mapDynamic + " UNION ALL " + arrayDynamic, "$1", "+($1, 1)" },
+
+        { arrayDynamic + " UNION ALL " + mapDynamic, "$1", "+($1, 1)" },
+
+        // nested collections
+        { mapNested + " UNION ALL " + arrayNested, "0", "1" }, { arrayNested + " UNION ALL " + mapNested, "0", "1" },
+
+        // controls: each arm alone
+        { map, "0", null }, { array, null, "1" } };
+  }
+
+  /**
+   * items[0] reads map key 0 in one UNION ALL arm and array element 0 in the other. In either order, each arm's ITEM is
+   * typed by its own collection: the map key is unchanged and the array index is shifted to Coral's one-based form.
+   */
+  @Test(dataProvider = "indexedUnionArms")
+  public void testIndexedUnionArmsKeepTheirOwnCollectionType(String sql, String mapIndex, String arrayIndex)
+      throws Exception {
+    CoralObjectId root = id("oh", "db1", "root");
+    NativeViewTestCatalog provider = providerWithMapAndArray();
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      RelNode rel = request.expand();
+      Map<String, List<RexCall>> calls = itemCallsByScan(rel);
+      String plan = RelOptUtil.toString(rel);
+      for (Object[] expected : new Object[][] { { "map_tbl", mapIndex, SqlTypeName.MAP }, { "array_tbl", arrayIndex, SqlTypeName.ARRAY } }) {
+        if (expected[1] == null) {
+          continue;
+        }
+        List<RexCall> items = calls.get((String) expected[0]);
+        assertNotNull(items, plan);
+        assertEquals(items.size(), 1, plan);
+        assertEquals(items.get(0).getOperands().get(0).getType().getSqlTypeName(), expected[2], plan);
+        assertEquals(items.get(0).getOperands().get(1).toString(), expected[1], plan);
+      }
+    }
+    assertEquals(provider.reads(MAP_TBL), sql.contains("map_tbl") ? 1 : 0, sql);
+    assertEquals(provider.reads(ARRAY_TBL), sql.contains("array_tbl") ? 1 : 0, sql);
+  }
+
+  /**
+   * An inner predicate indexes the outer array o.items while the inner input also has an items column, a map. The ITEM
+   * binds the outer array through the correlation and shifts its index.
+   */
+  @Test
+  public void testCorrelatedIndexBindsTheOuterCollection() throws Exception {
+    CoralObjectId root = id("oh", "db1", "root");
+    NativeViewTestCatalog provider = providerWithMapAndArray();
+    String sql = "SELECT o.pos FROM array_tbl o WHERE EXISTS (SELECT 1 FROM map_tbl WHERE map_tbl.pos = o.items[0])";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("pos:int")))) {
+      RelNode rel = request.expand();
+      String plan = RelOptUtil.toString(rel);
+      List<RexCall> items = new ArrayList<>();
+      new RelVisitor() {
+        @Override
+        public void visit(RelNode node, int ordinal, RelNode parent) {
+          items.addAll(itemCalls(node));
+          super.visit(node, ordinal, parent);
+        }
+      }.go(rel);
+      assertEquals(items.size(), 1, plan);
+      RexNode collection = items.get(0).getOperands().get(0);
+      assertTrue(collection instanceof RexFieldAccess
+          && ((RexFieldAccess) collection).getReferenceExpr() instanceof RexCorrelVariable, plan);
+      assertEquals(collection.getType().getSqlTypeName(), SqlTypeName.ARRAY, plan);
+      assertEquals(items.get(0).getOperands().get(1).toString(), "1", plan);
+    }
+  }
+
+  @DataProvider(name = "unindexableUnionArms")
+  public Object[][] unindexableUnionArms() {
+    return new Object[][] {
+        // the second arm's table has no items column
+        { "SELECT items[0] AS x FROM map_tbl UNION ALL SELECT items[0] AS x FROM noitems" },
+
+        // the second arm's items is not a collection
+        { "SELECT items[0] AS x FROM array_tbl UNION ALL SELECT items[0] AS x FROM scalar_tbl" } };
+  }
+
+  /**
+   * Only the other UNION ALL arm has an indexable items. The invalid arm fails its own validation instead of taking the
+   * sibling's type, and each declared relation is read once.
+   */
+  @Test(dataProvider = "unindexableUnionArms")
+  public void testInvalidIndexedArmDoesNotUseItsSibling(String sql) throws Exception {
+    CoralObjectId root = id("oh", "db1", "root");
+    CoralObjectId noItems = id("oh", "db1", "noitems");
+    CoralObjectId scalar = id("oh", "db1", "scalar_tbl");
+    NativeViewTestCatalog provider =
+        providerWithMapAndArray().put(noItems, table(noItems, "pos:int")).put(scalar, table(scalar, "items:int"));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+    for (CoralObjectId id : Arrays.asList(MAP_TBL, ARRAY_TBL, noItems, scalar)) {
+      assertTrue(provider.reads(id) <= 1, id + " read more than once: " + sql);
+    }
+  }
+
+  /** A provider failure on the second arm's declared table keeps its typed category, path and cause. */
+  @Test
+  public void testIndexedArmProviderFailureKeepsItsCause() throws Exception {
+    CoralObjectId root = id("oh", "db1", "root");
+    IllegalStateException cause = new IllegalStateException("array_tbl unavailable");
+    NativeViewTestCatalog provider = providerWithMapAndArray().failOn(ARRAY_TBL, cause);
+    String sql = "SELECT items[0] AS x FROM map_tbl UNION ALL SELECT items[0] AS x FROM array_tbl";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, PROVIDER_FAILURE, LOOKUP, root, ARRAY_TBL);
+      assertSame(e.getCause(), cause);
     }
   }
 

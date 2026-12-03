@@ -884,4 +884,43 @@ public class NativeViewTrinoTranslationTest {
     assertFalse(trino.contains("\"oh\""), trino);
     assertTrue(trino.matches("(?s).*CAST\\([^()]*\"x\" AS VARCHAR.*"), trino);
   }
+
+  @DataProvider(name = "indexedUnionArms")
+  public Object[][] indexedUnionArms() {
+    String map = "SELECT items[0] AS x FROM map_tbl";
+    String array = "SELECT items[0] AS x FROM array_tbl";
+    return new Object[][] { { map + " UNION ALL " + array, true, true }, { array + " UNION ALL " + map, true, true },
+
+        // controls: each arm alone
+        { map, true, false }, { array, false, true } };
+  }
+
+  /**
+   * In either UNION ALL order, Trino reads map key 0 from the mapped map table and array position 1 from the mapped
+   * array table.
+   */
+  @Test(dataProvider = "indexedUnionArms")
+  public void testIndexedUnionArmsEmitTheirOwnElementAt(String sql, boolean hasMap, boolean hasArray) {
+    CoralObjectId map = id("oh", "db1", "map_tbl");
+    CoralObjectId array = id("oh", "db1", "array_tbl");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(map, table(map, "items:map<int,int>")).put(array,
+        table(array, "items:array<int>"));
+    String trino = translate(provider, localView(ROOT, sql, struct("x:int")),
+        mapping(map, id("trino", "db1", "map_t"), array, id("trino", "db1", "array_t"))).getSql();
+
+    List<String[]> expectations = new ArrayList<>();
+    if (hasMap) {
+      expectations.add(new String[] { "map_t", "0" });
+    }
+    if (hasArray) {
+      expectations.add(new String[] { "array_t", "1" });
+    }
+    for (String[] expected : expectations) {
+      Matcher scan = Pattern.compile("\"trino\"\\.\"db1\"\\.\"" + expected[0] + "\" AS \"([^\"]+)\"").matcher(trino);
+      assertTrue(scan.find(), trino);
+      assertEquals(count(trino, "element_at\"?\\(\\s*" + Pattern.quote("\"" + scan.group(1) + "\".\"items\"")
+          + "\\s*,\\s*" + expected[1] + "\\s*\\)"), 1, expected[0] + ": " + trino);
+    }
+    assertEquals(count(trino, "element_at"), expectations.size(), trino);
+  }
 }

@@ -76,9 +76,9 @@ public class NativeViewSparkExecutionTest {
     spark.sql("INSERT INTO db1.renamed VALUES (7), (8)");
     // A map keyed from 0 and an array, both named items.
     spark.sql("CREATE TABLE db1.map_tbl (items MAP<INT, INT>) USING parquet");
-    spark.sql("INSERT INTO db1.map_tbl VALUES (map(0, 100, 1, 101))");
+    spark.sql("INSERT INTO db1.map_tbl VALUES (map(0, 10, 1, 99))");
     spark.sql("CREATE TABLE db1.array_tbl (items ARRAY<INT>) USING parquet");
-    spark.sql("INSERT INTO db1.array_tbl VALUES (array(200, 201))");
+    spark.sql("INSERT INTO db1.array_tbl VALUES (array(20, 88))");
   }
 
   @AfterClass(alwaysRun = true)
@@ -284,17 +284,17 @@ public class NativeViewSparkExecutionTest {
   public Object[][] indexedUnionArms() {
     String map = "SELECT items[0] AS x FROM map_tbl";
     String array = "SELECT items[0] AS x FROM array_tbl";
-    return new Object[][] { { map + " UNION ALL " + array, Arrays.asList(100, 200) },
+    return new Object[][] { { map + " UNION ALL " + array, Arrays.asList(10, 20) },
 
-        { array + " UNION ALL " + map, Arrays.asList(100, 200) },
+        { array + " UNION ALL " + map, Arrays.asList(10, 20) },
 
         // controls: each arm alone
-        { map, Collections.singletonList(100) }, { array, Collections.singletonList(200) } };
+        { map, Collections.singletonList(10) }, { array, Collections.singletonList(20) } };
   }
 
   /**
-   * items[0] reads map key 0 in one UNION ALL arm and array element 0 in the other. Executed over map {0: 100, 1: 101}
-   * and array [200, 201], each arm keeps its own meaning in either order.
+   * items[0] reads map key 0 in one UNION ALL arm and array element 0 in the other. Executed over map {0: 10, 1: 99}
+   * and array [20, 88], each arm keeps its own meaning in either order.
    */
   @Test(dataProvider = "indexedUnionArms")
   public void testIndexedUnionArmsKeepTheirOwnCollectionType(String rootSql, List<Integer> expected) {
