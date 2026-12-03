@@ -251,8 +251,8 @@ final class NativeSqlValidator extends HiveSqlValidator {
       physical.removeIf(relation -> relation.explicitAlias);
       // Provider-free bound first: a frame whose inputs cannot be spelled by any prefix of this reference supports no
       // physical reading, so nothing is recognized or named for it, and an enclosing owner stays reachable.
-      physical.removeIf(relation -> !relation.couldBeSpelledWithin(longest));
-      if (physical.isEmpty()) {
+      // It only gates the frame: every unaliased input stays a candidate for the exact identity a remap names.
+      if (physical.stream().noneMatch(relation -> relation.couldBeSpelledWithin(longest))) {
         continue;
       }
       if (ambiguousCatalog == null) {
