@@ -196,7 +196,7 @@ public class RelToAvroSchemaConverter {
     Preconditions.checkNotNull(plan, "RelNode to convert cannot be null");
 
     Map<RelNode, Schema> schemaMap = new HashMap<>();
-    plan.accept(new SchemaRelShuttle(request, schemaMap, strictMode, forceLowercase));
+    plan.accept(new SchemaRelShuttle(request, plan, schemaMap, strictMode, forceLowercase));
     return schemaMap.get(plan);
   }
 
@@ -239,21 +239,27 @@ public class RelToAvroSchemaConverter {
     @Nullable
     private final NativeViewResolution nativeRequest;
 
+    // The reconciling projection of a native view: its names are the stored column names, which are kept exactly.
+    @Nullable
+    private final RelNode nativeRoot;
+
     public SchemaRelShuttle(@Nullable CoralCatalog coralCatalog, @Nullable HiveMetastoreClient hiveMetastoreClient,
         Map<RelNode, Schema> schemaMap, boolean strictMode, boolean forceLowercase) {
       this.coralCatalog = coralCatalog;
       this.hiveMetastoreClient = hiveMetastoreClient;
       this.nativeRequest = null;
+      this.nativeRoot = null;
       this.schemaMap = schemaMap;
       this.strictMode = strictMode;
       this.forceLowercase = forceLowercase;
     }
 
-    public SchemaRelShuttle(NativeViewResolution nativeRequest, Map<RelNode, Schema> schemaMap, boolean strictMode,
-        boolean forceLowercase) {
+    public SchemaRelShuttle(NativeViewResolution nativeRequest, RelNode nativeRoot, Map<RelNode, Schema> schemaMap,
+        boolean strictMode, boolean forceLowercase) {
       this.coralCatalog = null;
       this.hiveMetastoreClient = null;
       this.nativeRequest = nativeRequest;
+      this.nativeRoot = nativeRoot;
       this.schemaMap = schemaMap;
       this.strictMode = strictMode;
       this.forceLowercase = forceLowercase;
@@ -306,8 +312,10 @@ public class RelToAvroSchemaConverter {
 
       SchemaBuilder.FieldAssembler<Schema> logicalProjectFieldAssembler =
           SchemaBuilder.record(inputSchema.getName()).namespace(inputSchema.getNamespace()).fields();
-      logicalProject.accept(new SchemaRexShuttle(inputSchema, logicalProject.getInput(), suggestedFieldNames,
-          logicalProjectFieldAssembler));
+      SchemaRexShuttle rexShuttle = new SchemaRexShuttle(inputSchema, logicalProject.getInput(), suggestedFieldNames,
+          logicalProjectFieldAssembler);
+      rexShuttle.exactNames = nativeRoot != null && logicalProject == nativeRoot;
+      logicalProject.accept(rexShuttle);
 
       schemaMap.put(logicalProject, logicalProjectFieldAssembler.endRecord());
 
@@ -597,6 +605,12 @@ public class RelToAvroSchemaConverter {
     private final Queue<String> suggestedFieldNames;
     private final SchemaBuilder.FieldAssembler<Schema> fieldAssembler;
     private RelNode inputNode;
+    // Keep the suggested names as given instead of preserving the case of the field an expression reads.
+    private boolean exactNames;
+
+    private String fieldName(String oldName, String suggestedName) {
+      return exactNames ? suggestedName : SchemaUtilities.getFieldName(oldName, suggestedName);
+    }
 
     public SchemaRexShuttle(Schema inputSchema, Queue<String> suggestedFieldNames,
         SchemaBuilder.FieldAssembler<Schema> fieldAssembler) {
@@ -729,7 +743,7 @@ public class RelToAvroSchemaConverter {
         Deque<String> innerRecordNames) {
       String oldFieldName = rexFieldAccess.getField().getName();
       String suggestNewFieldName = suggestedFieldNames.poll();
-      String newFieldName = SchemaUtilities.getFieldName(oldFieldName, suggestNewFieldName);
+      String newFieldName = fieldName(oldFieldName, suggestNewFieldName);
 
       Schema topSchema = inputSchema.getFields().get(referenceExpr.getIndex()).schema();
       AccessedField accessedField = getFieldFromTopSchema(topSchema, oldFieldName, innerRecordNames);
@@ -750,7 +764,7 @@ public class RelToAvroSchemaConverter {
     private void handleUDFFieldAccess(RexFieldAccess rexFieldAccess, RexCall referenceExpr) {
       String oldFieldName = rexFieldAccess.getField().getName();
       String suggestNewFieldName = suggestedFieldNames.poll();
-      String newFieldName = SchemaUtilities.getFieldName(oldFieldName, suggestNewFieldName);
+      String newFieldName = fieldName(oldFieldName, suggestNewFieldName);
 
       RelDataType fieldType = rexFieldAccess.getType();
       boolean isNullable = SchemaUtilities.isFieldNullable(referenceExpr, inputSchema);
@@ -780,13 +794,13 @@ public class RelToAvroSchemaConverter {
       Schema.Field field = inputSchema.getFields().get(rexInputRef.getIndex());
       String oldFieldName = field.name();
       String suggestNewFieldName = suggestedFieldNames.poll();
-      String newFieldName = SchemaUtilities.getFieldName(oldFieldName, suggestNewFieldName);
+      String newFieldName = fieldName(oldFieldName, suggestNewFieldName);
 
       SchemaUtilities.appendField(newFieldName, field, fieldAssembler);
     }
 
     private void appendField(RelDataType fieldType, boolean isNullable, String doc) {
-      String fieldName = SchemaUtilities.getFieldName("", suggestedFieldNames.poll());
+      String fieldName = fieldName("", suggestedFieldNames.poll());
       SchemaUtilities.appendField(fieldName, fieldType, doc, fieldAssembler, isNullable);
     }
 

@@ -16,6 +16,7 @@ import com.linkedin.coral.common.catalog.CoralCatalog;
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.CoralViewDefinition;
+import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException.Category;
@@ -262,7 +263,24 @@ final class NativeRequestCatalog implements CoralCatalog {
     TableType type;
     Map<String, String> properties;
     java.util.Optional<CoralViewDefinition> definition;
+    org.apache.hadoop.hive.metastore.api.Table hiveCopy = null;
     try {
+      if (table instanceof HiveTable) {
+        // Owned deep copy of the whole metastore object, so that the capture keeps the SerDe and table parameters
+        // that Hive scan enrichment reads and the provider's object is never retained.
+        hiveCopy = new org.apache.hadoop.hive.metastore.api.Table(((HiveTable) table).getHiveTable());
+        // A table without a SerDe descriptor, or without parameters, has no such metadata: say so explicitly.
+        if (hiveCopy.getSd() == null) {
+          hiveCopy.setSd(new org.apache.hadoop.hive.metastore.api.StorageDescriptor());
+        }
+        if (hiveCopy.getSd().getSerdeInfo() == null) {
+          hiveCopy.getSd().setSerdeInfo(new org.apache.hadoop.hive.metastore.api.SerDeInfo());
+        }
+        if (hiveCopy.getParameters() == null) {
+          hiveCopy.setParameters(new HashMap<String, String>());
+        }
+        table = new HiveTable(hiveCopy);
+      }
       name = table.name();
       schema = table.getSchema();
       type = table.tableType();
@@ -285,6 +303,9 @@ final class NativeRequestCatalog implements CoralCatalog {
         Collections.unmodifiableMap(properties == null ? new HashMap<String, String>() : new HashMap<>(properties));
     if (definition.isPresent()) {
       return NativeCoralView.of(id, detached, copy, definition.get());
+    }
+    if (hiveCopy != null && !definition.isPresent()) {
+      return new CapturedHiveTable(hiveCopy, copy, detached);
     }
     return new CapturedTable(name, copy, type, detached);
   }
@@ -331,6 +352,40 @@ final class NativeRequestCatalog implements CoralCatalog {
   }
 
   /** A physical table's name, properties and row type, copied when the table was first read. */
+  /**
+   * A captured physical Hive table. It stays a {@link HiveTable}, so that Avro scan enrichment applies the Hive rules
+   * for partner schemas, over metadata the request owns. Consumers receive a copy of the metastore object: they may
+   * adjust it, and must not be able to change what the request captured.
+   */
+  private static final class CapturedHiveTable extends HiveTable {
+    private final org.apache.hadoop.hive.metastore.api.Table owned;
+    private final Map<String, String> properties;
+    private final StructType schema;
+
+    private CapturedHiveTable(org.apache.hadoop.hive.metastore.api.Table owned, Map<String, String> properties,
+        StructType schema) {
+      super(owned);
+      this.owned = owned;
+      this.properties = properties;
+      this.schema = schema;
+    }
+
+    @Override
+    public Map<String, String> properties() {
+      return properties;
+    }
+
+    @Override
+    public StructType getSchema() {
+      return schema;
+    }
+
+    @Override
+    public org.apache.hadoop.hive.metastore.api.Table getHiveTable() {
+      return new org.apache.hadoop.hive.metastore.api.Table(owned);
+    }
+  }
+
   private static final class CapturedTable implements CoralTable {
     private final String name;
     private final Map<String, String> properties;
