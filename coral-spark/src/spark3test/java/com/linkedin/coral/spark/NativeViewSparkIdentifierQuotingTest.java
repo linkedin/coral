@@ -114,8 +114,8 @@ public class NativeViewSparkIdentifierQuotingTest {
         // whitespace, and an embedded backtick, which is doubled inside the delimiters
         { "a b", "`a b`" }, { "we`ird", "`we``ird`" },
 
-        // control: a digit-leading name, which Spark already reads as one identifier
-        { "1st", null } };
+        // a digit-leading name that is also a numeric literal token
+        { "123L", "`123L`" } };
   }
 
   /**
@@ -133,9 +133,7 @@ public class NativeViewSparkIdentifierQuotingTest {
     assertEquals(list(project.projectList()).get(0).name(), name, spark);
     assertEquals(relation(project), Arrays.asList("spark_catalog", "db1", "base"), spark);
     assertEquals(scanAliasAndColumn(project), Arrays.asList("base", "base", "x"), spark);
-    if (rendered != null) {
-      assertTrue(spark.contains(rendered), spark);
-    }
+    assertTrue(spark.contains(rendered), spark);
     assertEquals(mapped, Collections.singletonList(BASE));
   }
 
