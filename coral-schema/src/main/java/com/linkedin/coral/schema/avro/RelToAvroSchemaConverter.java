@@ -17,6 +17,8 @@ import java.util.Queue;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
+import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
+
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
 import org.apache.calcite.rel.RelNode;
@@ -66,6 +68,7 @@ import com.linkedin.coral.common.HiveUncollect;
 import com.linkedin.coral.common.catalog.CoralCatalog;
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.CoralTable;
+import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.utils.NativeFailures;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
@@ -114,6 +117,9 @@ import com.linkedin.coral.hive.hive2rel.functions.OrdinalReturnTypeInferenceV2;
  *
  */
 public class RelToAvroSchemaConverter {
+  // The name prefix of a placeholder for a Hive scan column that has no unique field in its Avro schema.
+  private static final String UNBOUND_FIELD_PREFIX = "coral_unbound_scan_field_";
+
   @Nullable
   private final HiveMetastoreClient hiveMetastoreClient;
   @Nullable
@@ -239,6 +245,9 @@ public class RelToAvroSchemaConverter {
     @Nullable
     private final NativeViewResolution nativeRequest;
 
+    // Scan fields of Hive tables that no field of their Avro schema corresponds to, by placeholder name.
+    private final Map<String, CoralObjectId> unboundScanFields = new HashMap<>();
+
     // The reconciling projection of a native view: its names are the stored column names, which are kept exactly.
     @Nullable
     private final RelNode nativeRoot;
@@ -315,6 +324,12 @@ public class RelToAvroSchemaConverter {
       SchemaRexShuttle rexShuttle = new SchemaRexShuttle(inputSchema, logicalProject.getInput(), suggestedFieldNames,
           logicalProjectFieldAssembler);
       rexShuttle.exactNames = nativeRoot != null && logicalProject == nativeRoot;
+      if (nativeRequest != null) {
+        rexShuttle.unboundFailure = marker -> unboundScanFields.containsKey(marker) ? new NativeViewResolutionException(
+            NativeViewResolutionException.Category.INFERENCE, NativeViewResolutionException.Stage.INFER,
+            Arrays.asList(nativeRequest.getRootId(), unboundScanFields.get(marker)),
+            "a column of the base table has no unique field in its Avro schema", null) : null;
+      }
       logicalProject.accept(rexShuttle);
 
       schemaMap.put(logicalProject, logicalProjectFieldAssembler.endRecord());
@@ -566,12 +581,46 @@ public class RelToAvroSchemaConverter {
      * @return avro schema for tableScan. The schema includes partition columns if the table is partitioned.
      * @throws RuntimeException if the configured catalog/metastore cannot find the table or produce its schema.
      */
+    /**
+     * The Avro schema of a Hive scan with its fields in the order of the scan's row type, which is how a plan refers
+     * to them. Hive may return the stored Avro record as is, in the order of that record. Each scan field takes the
+     * field of that name, or else the one field that matches it ignoring case, with its own schema, doc and default.
+     * A scan field with no match, or with several, gets a placeholder that fails inference of the base table as soon
+     * as the plan reads it: no other field may stand in for it, while a column that nothing reads does not matter.
+     */
+    private Schema alignToScanFields(Schema schema, RelDataType scanRowType, CoralObjectId baseId) {
+      List<Schema.Field> aligned = new ArrayList<>();
+      for (String name : scanRowType.getFieldNames()) {
+        Schema.Field match = schema.getField(name);
+        if (match == null) {
+          Schema.Field caseInsensitive = null;
+          int matches = 0;
+          for (Schema.Field candidate : schema.getFields()) {
+            if (candidate.name().equalsIgnoreCase(name)) {
+              caseInsensitive = candidate;
+              matches++;
+            }
+          }
+          match = matches == 1 ? caseInsensitive : null;
+        }
+        if (match == null) {
+          String marker = UNBOUND_FIELD_PREFIX + unboundScanFields.size();
+          unboundScanFields.put(marker, baseId);
+          match = AvroCompatibilityHelper.createSchemaField(marker, Schema.create(Schema.Type.NULL), null, null,
+              Schema.Field.Order.ASCENDING);
+        }
+        aligned.add(match);
+      }
+      return SchemaUtilities.copyRecord(schema, aligned);
+    }
+
     private Schema getTableScanSchema(TableScan tableScan) {
       if (nativeRequest != null) {
         CoralObjectId baseId = nativeRequest.getBaseTableId(tableScan);
         try {
           CoralTable captured = nativeRequest.getBaseTable(tableScan);
-          return SchemaUtilities.getAvroSchemaForTable(captured, strictMode);
+          Schema schema = SchemaUtilities.getAvroSchemaForTable(captured, strictMode);
+          return captured instanceof HiveTable ? alignToScanFields(schema, tableScan.getRowType(), baseId) : schema;
         } catch (RuntimeException e) {
           throw NativeFailures.classify(e, NativeViewResolutionException.Category.INFERENCE,
               NativeViewResolutionException.Stage.INFER, Arrays.asList(nativeRequest.getRootId(), baseId));
@@ -607,6 +656,17 @@ public class RelToAvroSchemaConverter {
     private RelNode inputNode;
     // Keep the suggested names as given instead of preserving the case of the field an expression reads.
     private boolean exactNames;
+    // Maps the name of a placeholder field to the failure of reading it, or null for any other field.
+    private java.util.function.Function<String, RuntimeException> unboundFailure;
+
+    private void checkBound(Schema.Field field) {
+      if (unboundFailure != null && field.name().startsWith(UNBOUND_FIELD_PREFIX)) {
+        RuntimeException failure = unboundFailure.apply(field.name());
+        if (failure != null) {
+          throw failure;
+        }
+      }
+    }
 
     private String fieldName(String oldName, String suggestedName) {
       return exactNames ? suggestedName : SchemaUtilities.getFieldName(oldName, suggestedName);
@@ -745,6 +805,7 @@ public class RelToAvroSchemaConverter {
       String suggestNewFieldName = suggestedFieldNames.poll();
       String newFieldName = fieldName(oldFieldName, suggestNewFieldName);
 
+      checkBound(inputSchema.getFields().get(referenceExpr.getIndex()));
       Schema topSchema = inputSchema.getFields().get(referenceExpr.getIndex()).schema();
       AccessedField accessedField = getFieldFromTopSchema(topSchema, oldFieldName, innerRecordNames);
       assert accessedField.field != null;
@@ -792,6 +853,7 @@ public class RelToAvroSchemaConverter {
 
     private void appendRexInputRefField(RexInputRef rexInputRef) {
       Schema.Field field = inputSchema.getFields().get(rexInputRef.getIndex());
+      checkBound(field);
       String oldFieldName = field.name();
       String suggestNewFieldName = suggestedFieldNames.poll();
       String newFieldName = fieldName(oldFieldName, suggestNewFieldName);

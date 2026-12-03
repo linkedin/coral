@@ -273,6 +273,12 @@ final class NativeRequestCatalog implements CoralCatalog {
         if (hiveCopy.getSd() == null) {
           hiveCopy.setSd(new org.apache.hadoop.hive.metastore.api.StorageDescriptor());
         }
+        if (hiveCopy.getSd().getCols() == null) {
+          hiveCopy.getSd().setCols(new ArrayList<org.apache.hadoop.hive.metastore.api.FieldSchema>());
+        }
+        if (hiveCopy.getPartitionKeys() == null) {
+          hiveCopy.setPartitionKeys(new ArrayList<org.apache.hadoop.hive.metastore.api.FieldSchema>());
+        }
         if (hiveCopy.getSd().getSerdeInfo() == null) {
           hiveCopy.getSd().setSerdeInfo(new org.apache.hadoop.hive.metastore.api.SerDeInfo());
         }
