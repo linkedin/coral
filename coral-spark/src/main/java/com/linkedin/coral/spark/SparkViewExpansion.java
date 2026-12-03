@@ -26,7 +26,7 @@ public final class SparkViewExpansion {
     this.sql = Objects.requireNonNull(sql, "sql");
     List<SparkUDFInfo> copy = new ArrayList<>();
     for (SparkUDFInfo udf : udfs) {
-      copy.add(new SparkUDFInfo(udf.getClassName(), udf.getFunctionName(),
+      copy.add(SparkUDFInfo.forNativeExpansion(udf.getClassName(), udf.getFunctionName(),
           Collections.unmodifiableList(new ArrayList<>(udf.getArtifactoryUrls())), udf.getUdfType()));
     }
     this.udfs = Collections.unmodifiableList(copy);

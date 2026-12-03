@@ -28,6 +28,8 @@ public class SparkUDFInfo {
   private final String functionName;
   private final List<URI> artifactoryUrls;
   private final UDFTYPE udfType;
+  // Presentation only: not part of the identity of the requirement.
+  private final boolean redactArtifactsInDiagnostics;
 
   /**
    * @param className Class name of a Spark UDF
@@ -42,10 +44,25 @@ public class SparkUDFInfo {
    *
    */
   public SparkUDFInfo(String className, String functionName, List<URI> artifactoryUrls, UDFTYPE udfType) {
+    this(className, functionName, artifactoryUrls, udfType, false);
+  }
+
+  private SparkUDFInfo(String className, String functionName, List<URI> artifactoryUrls, UDFTYPE udfType,
+      boolean redactArtifactsInDiagnostics) {
     this.className = className;
     this.functionName = functionName;
     this.artifactoryUrls = artifactoryUrls;
     this.udfType = udfType;
+    this.redactArtifactsInDiagnostics = redactArtifactsInDiagnostics;
+  }
+
+  /**
+   * A requirement for the result of a native view expansion. It is equal to an ordinary requirement with the same
+   * fields and keeps the artifact URIs available for registration, but its string representation omits them.
+   */
+  public static SparkUDFInfo forNativeExpansion(String className, String functionName, List<URI> artifactoryUrls,
+      UDFTYPE udfType) {
+    return new SparkUDFInfo(className, functionName, artifactoryUrls, udfType, true);
   }
 
   /**
@@ -92,8 +109,10 @@ public class SparkUDFInfo {
 
   @Override
   public String toString() {
+    String artifacts =
+        redactArtifactsInDiagnostics ? "<omitted:" + artifactoryUrls.size() + ">" : artifactoryUrls.toString();
     return "SparkUDFInfo{" + "className='" + className + '\'' + ", functionName='" + functionName + '\''
-        + ", artifactoryUrls='" + artifactoryUrls + '\'' + ", udfType='" + udfType + '\'' + '}';
+        + ", artifactoryUrls='" + artifacts + '\'' + ", udfType='" + udfType + '\'' + '}';
   }
 
   @Override
