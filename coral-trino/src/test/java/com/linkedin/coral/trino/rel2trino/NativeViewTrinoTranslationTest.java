@@ -923,4 +923,34 @@ public class NativeViewTrinoTranslationTest {
     }
     assertEquals(count(trino, "element_at"), expectations.size(), trino);
   }
+
+  @DataProvider(name = "havingProjectionAliases")
+  public Object[][] havingProjectionAliases() {
+    String select = "SELECT db1.base.x AS k2, count(*) AS n FROM db1.base GROUP BY db1.base.x";
+    return new Object[][] { { select + " HAVING k2 > 0" },
+
+        // control: HAVING on the grouped column
+        { select + " HAVING db1.base.x > 0" } };
+  }
+
+  /**
+   * HAVING references the alias of a qualified projection. Executed over db1.base x {-1, 1, 1, 2}, the positive groups
+   * are kept with their counts.
+   */
+  @Test(dataProvider = "havingProjectionAliases")
+  public void testHavingAliasOfAQualifiedProjection(String sql) throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+    String trino = translate(provider, localView(ROOT, sql, struct("k2:int", "n:bigint")),
+        mapping(BASE, id("trino", "db1", "base"))).getSql();
+
+    Map<List<String>, List<Integer>> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "base"), Arrays.asList(-1, 1, 1, 2));
+    List<String> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.run(trino, tables)) {
+      actual.add(row.get(0) + "," + row.get(1));
+    }
+    Collections.sort(actual);
+    assertEquals(actual, Arrays.asList("1,2", "2,1"), trino);
+    assertEquals(provider.totalReads(), 1, trino);
+  }
 }

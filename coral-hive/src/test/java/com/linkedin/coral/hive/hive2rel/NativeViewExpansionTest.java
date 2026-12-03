@@ -1430,6 +1430,71 @@ public class NativeViewExpansionTest {
     }
   }
 
+  @DataProvider(name = "outOfScopeHavingAliases")
+  public Object[][] outOfScopeHavingAliases() {
+    String select = "SELECT oh.DB1.base.x AS k2, count(*) AS n FROM oh.db1.base GROUP BY oh.db1.base.x";
+    return new Object[][] { { select + " HAVING k2 > 0" },
+
+        // control: the same projection without HAVING
+        { select } };
+  }
+
+  /**
+   * The projection names the case-distinct oh.DB1.base, which is not in FROM. Referencing its alias from HAVING still
+   * fails validation, and the out-of-scope relation is never read.
+   */
+  @Test(dataProvider = "outOfScopeHavingAliases")
+  public void testHavingAliasOfAnOutOfScopeProjectionFails(String sql) throws Exception {
+    CoralObjectId inScope = id("oh", "db1", "base");
+    CoralObjectId outOfScope = id("oh", "DB1", "base");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(inScope, table(inScope, "x:int")).put(outOfScope, table(outOfScope, "x:int"))
+            .failOn(outOfScope, new IllegalStateException("sentinel: the out-of-scope relation must not be read"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("k2:int", "n:bigint")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+    assertEquals(provider.reads(outOfScope), 0, sql);
+  }
+
+  @DataProvider(name = "unknownColumnsBesideIndexes")
+  public Object[][] unknownColumnsBesideIndexes() {
+    return new Object[][] { { "SELECT arr[0] AS v FROM base WHERE nosuch = 1" },
+
+        // control: the same unknown column beside a plain projection
+        { "SELECT x AS v FROM base WHERE nosuch = 1" } };
+  }
+
+  /** An unknown column is invalid SQL, also when an array index in the projection triggers type derivation. */
+  @Test(dataProvider = "unknownColumnsBesideIndexes")
+  public void testUnknownColumnBesideAnArrayIndexIsInvalidSql(String sql) throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int", "arr:array<int>"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:int")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+  }
+
+  /** Control: the same array index with a valid predicate expands to the shifted INT element. */
+  @Test
+  public void testArrayIndexWithAValidPredicateExpands() throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int", "arr:array<int>"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root,
+        localView(root, "SELECT arr[0] AS v FROM base WHERE x = 1", struct("v:int")))) {
+      RelNode rel = request.expand();
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
+      assertTrue(RelOptUtil.toString(rel).contains("ITEM($1, 1)"), RelOptUtil.toString(rel));
+    }
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
