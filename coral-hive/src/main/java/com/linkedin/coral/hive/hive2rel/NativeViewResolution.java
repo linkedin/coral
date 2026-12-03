@@ -233,14 +233,20 @@ public final class NativeViewResolution implements AutoCloseable {
 
   /** Returns the spelling of the catalog {@code name} refers to, or null if no recognized catalog does. */
   String recognizedCatalog(String name) {
-    for (String known : implicitCatalogs) {
-      if (known.equalsIgnoreCase(name)) {
-        return known;
-      }
-    }
+    // An exact spelling always wins, so catalogs that differ only in case stay distinct.
     List<String> names = catalog.getCatalogNames();
     for (String known : names) {
       if (known.equals(name)) {
+        return known;
+      }
+    }
+    for (String known : implicitCatalogs) {
+      if (known.equals(name)) {
+        return known;
+      }
+    }
+    for (String known : implicitCatalogs) {
+      if (known.equalsIgnoreCase(name)) {
         return known;
       }
     }
