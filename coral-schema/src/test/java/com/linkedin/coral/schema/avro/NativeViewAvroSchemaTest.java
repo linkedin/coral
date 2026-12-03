@@ -979,19 +979,26 @@ public class NativeViewAvroSchemaTest {
   @DataProvider(name = "unionArmsWithUnavailableField")
   public Object[][] unionArmsWithUnavailableField() {
     String union = " FROM (SELECT x, y FROM base UNION ALL SELECT x, y FROM other) u";
+    // arms with distinct labels, and with each other's labels crossed: slots still pair by ordinal
+    String distinct = " FROM (SELECT x AS a, y AS b FROM base UNION ALL SELECT x AS c, y AS d FROM other) u";
+    String crossed = " FROM (SELECT x AS a, y AS b FROM base UNION ALL SELECT x AS b, y AS a FROM other) u";
     List<Object[]> rows = new ArrayList<>();
     for (boolean strict : new boolean[] { true, false }) {
       // y is only carried by the union
       rows.add(new Object[] { "SELECT x" + union, "x:int", true, strict });
       // y is read, and one arm does not have it
       rows.add(new Object[] { "SELECT y" + union, "y:int", false, strict });
+      for (String aliased : new String[] { distinct, crossed }) {
+        rows.add(new Object[] { "SELECT a AS x" + aliased, "x:int", true, strict });
+        rows.add(new Object[] { "SELECT b AS y" + aliased, "y:int", false, strict });
+      }
     }
     return rows.toArray(new Object[0][]);
   }
 
   /**
    * A UNION ALL of base, whose partner has X and Y, and other, whose partner has only X: a union that only carries y
-   * infers, and reading y fails on the arm that lacks it.
+   * infers, and reading y fails on the arm that lacks it, also when the arms label their columns differently.
    */
   @Test(dataProvider = "unionArmsWithUnavailableField")
   public void testUnavailablePartnerFieldThroughUnionArms(String sql, String stored, boolean infers, boolean strict)
@@ -1010,6 +1017,86 @@ public class NativeViewAvroSchemaTest {
           OTHER_T);
     }
     assertEquals(provider.totalReads(), 2);
+  }
+
+  private static final CoralObjectId SECOND_T = id("oh", "db1", "second_t");
+
+  @DataProvider(name = "unionArmLabels")
+  public Object[][] unionArmLabels() {
+    return new Object[][] {
+        // arms that label the same column differently, and alike
+        { "SELECT x AS left_name FROM base UNION ALL SELECT x AS right_name FROM second_t" },
+
+        { "SELECT x AS left_name FROM base UNION ALL SELECT x AS left_name FROM second_t" } };
+  }
+
+  /** A UNION ALL infers its stored column from the arms' columns at the same position, whatever the arms call them. */
+  @Test(dataProvider = "unionArmLabels")
+  public void testUnionArmsPairColumnsByPosition(String sql) throws Exception {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, table(BASE, "x:int")).put(SECOND_T, table(SECOND_T, "x:int"));
+
+    Schema schema = inferFromCapture(provider, localView(ROOT, sql, struct("stored_v:int")), false);
+
+    assertEquals(fieldNames(schema), Collections.singletonList("stored_v"), schema.toString());
+    assertNullableField(schema, "stored_v", Schema.Type.INT);
+    assertEquals(provider.totalReads(), 2);
+  }
+
+  /**
+   * Arms whose labels are crossed pair by position: the first output takes both arms' INT x and the second their STRING
+   * y, under the stored mixed-case names.
+   */
+  @Test
+  public void testUnionArmsWithCrossedLabelsPairByPosition() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int", "y:string"))
+        .put(SECOND_T, table(SECOND_T, "x:int", "y:string"));
+    String sql = "SELECT x AS a, y AS b FROM base UNION ALL SELECT x AS b, y AS a FROM second_t";
+
+    Schema schema = inferFromCapture(provider, localView(ROOT, sql, struct("Out_A:int", "out_B:string")), false);
+
+    assertEquals(fieldNames(schema), Arrays.asList("Out_A", "out_B"), schema.toString());
+    assertNullableField(schema, "Out_A", Schema.Type.INT);
+    assertNullableField(schema, "out_B", Schema.Type.STRING);
+    assertEquals(provider.totalReads(), 2);
+  }
+
+  /**
+   * Strict inference over two Hive tables whose partner records share a namespace infers a UNION ALL whose arms label
+   * x differently, from the partners' INT X.
+   */
+  @Test
+  public void testStrictUnionOfHivePartnersWithDifferentLabels() throws Exception {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, hiveIntTable("base", Collections.singletonList("x"), "X")).put(SECOND_T,
+            hiveIntTable("second_t", Collections.singletonList("x"), "X"));
+    String sql = "SELECT x AS left_name FROM base UNION ALL SELECT x AS right_name FROM second_t";
+
+    Schema schema = inferFromCapture(provider, localView(ROOT, sql, struct("stored_v:int")), true);
+
+    assertEquals(fieldNames(schema), Collections.singletonList("stored_v"), schema.toString());
+    assertEquals(nonNull(schema.getField("stored_v").schema()).getType(), Schema.Type.INT, schema.toString());
+    assertEquals(provider.totalReads(), 2);
+  }
+
+  /**
+   * Control: strict inference still rejects a UNION ALL whose arms' partner records are in different namespaces, even
+   * with identical labels.
+   */
+  @Test
+  public void testStrictUnionOfHivePartnersInDifferentNamespacesIsRejected() {
+    Table hive = hiveTable(new HashMap<>(),
+        literal(AVRO_LITERAL, "{\"type\":\"record\",\"name\":\"base\",\"namespace\":\"other_ns\",\"fields\":"
+            + "[{\"name\":\"X\",\"type\":\"int\",\"default\":0,\"doc\":\"X doc\"}]}"),
+        false);
+    hive.setTableName("second_t");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog()
+        .put(BASE, hiveIntTable("base", Collections.singletonList("x"), "X")).put(SECOND_T, new HiveTable(hive));
+    String sql = "SELECT x AS left_name FROM base UNION ALL SELECT x AS left_name FROM second_t";
+
+    assertFailure(
+        expectNativeFailure(() -> inferFromCapture(provider, localView(ROOT, sql, struct("stored_v:int")), true)),
+        INFERENCE, INFER, ROOT);
   }
 
   @DataProvider(name = "strictModes")
