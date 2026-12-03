@@ -231,18 +231,41 @@ public final class NativeViewResolution implements AutoCloseable {
     return catalog;
   }
 
-  /** Returns the spelling of the catalog {@code name} refers to, or null if no recognized catalog does. */
+  /**
+   * Returns the spelling of the catalog {@code name} refers to, or null if no recognized catalog does. A name that
+   * matches several catalogs case-insensitively and none exactly is ambiguous and fails the request.
+   */
   String recognizedCatalog(String name) {
+    Set<String> candidates = catalogCandidates(name);
+    if (candidates.size() > 1) {
+      throw catalog.failure(Category.INVALID_SQL, Stage.EXPAND, null,
+          "the catalog name matches more than one catalog and is ambiguous", null);
+    }
+    return candidates.isEmpty() ? null : candidates.iterator().next();
+  }
+
+  /** Like {@link #recognizedCatalog}, but an ambiguous name is reported as unrecognized instead of failing. */
+  String uniqueRecognizedCatalog(String name) {
+    Set<String> candidates = catalogCandidates(name);
+    return candidates.size() == 1 ? candidates.iterator().next() : null;
+  }
+
+  /** True if {@code name} matches some recognized catalog, exactly or case-insensitively. */
+  boolean isCatalogName(String name) {
+    return !catalogCandidates(name).isEmpty();
+  }
+
+  private Set<String> catalogCandidates(String name) {
     // An exact spelling always wins, so catalogs that differ only in case stay distinct.
     List<String> names = catalog.getCatalogNames();
     for (String known : names) {
       if (known.equals(name)) {
-        return known;
+        return Collections.singleton(known);
       }
     }
     for (String known : implicitCatalogs) {
       if (known.equals(name)) {
-        return known;
+        return Collections.singleton(known);
       }
     }
     // No exact spelling: a case-insensitive match is accepted only if it is unique, never picked arbitrarily.
@@ -257,14 +280,7 @@ public final class NativeViewResolution implements AutoCloseable {
         candidates.add(known);
       }
     }
-    if (candidates.size() > 1) {
-      throw catalog.failure(Category.INVALID_SQL, Stage.EXPAND, null,
-          "the catalog name matches more than one catalog and is ambiguous", null);
-    }
-    if (candidates.size() == 1) {
-      return candidates.iterator().next();
-    }
-    return null;
+    return candidates;
   }
 
   RelDataType viewRowType(CoralObjectId id) {

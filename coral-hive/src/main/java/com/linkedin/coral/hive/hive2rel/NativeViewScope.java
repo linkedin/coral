@@ -112,7 +112,7 @@ final class NativeViewScope implements AutoCloseable {
   /** Parses {@code definition} and applies the Hive-to-Coral SQL tree conversions that need type derivation. */
   SqlNode parse(CoralViewDefinition definition) {
     SqlNode sqlNode = parseTreeBuilder.processNative(trimParenthesis(definition.getSql()), definition);
-    new NativeRelationQualifier(this::qualifyRelation, relationNames).qualify(sqlNode);
+    new NativeRelationQualifier(this, relationNames).qualify(sqlNode);
     TypeDerivationUtil typeDerivation = TypeDerivationUtil.forNativeView(validator, sqlNode, Stage.EXPAND, viewId);
     return sqlNode.accept(new HiveSqlNodeToCoralSqlNodeConverter(typeDerivation));
   }
@@ -122,9 +122,21 @@ final class NativeViewScope implements AutoCloseable {
     return converter.convertQuery(sqlNode, true, true);
   }
 
-  private List<String> qualifyRelation(List<String> names) {
+  /** The fully qualified names of a relation as written, catalog first. */
+  List<String> qualifyRelation(List<String> names) {
+    return qualify(names, names.size() > 1 ? request.recognizedCatalog(names.get(0)) : null);
+  }
+
+  /**
+   * The fully qualified names a physical path written inside an expression stands for. Unlike a relation, such a
+   * path may be an ordinary column reference, so a catalog name that is ambiguous is simply not a catalog here.
+   */
+  List<String> qualifyReference(List<String> names) {
+    return qualify(names, request.uniqueRecognizedCatalog(names.get(0)));
+  }
+
+  private List<String> qualify(List<String> names, String explicitCatalog) {
     List<String> complete = new ArrayList<>();
-    String explicitCatalog = names.size() > 1 ? request.recognizedCatalog(names.get(0)) : null;
     if (explicitCatalog != null) {
       complete.add(explicitCatalog);
       complete.addAll(names.subList(1, names.size()));
@@ -136,6 +148,15 @@ final class NativeViewScope implements AutoCloseable {
       complete.addAll(names);
     }
     return complete;
+  }
+
+  boolean isCatalogName(String name) {
+    return request.isCatalogName(name);
+  }
+
+  /** The failure for a reference that names no relation visible where it is written. */
+  NativeViewResolutionException invalidReference(String detail) {
+    return request.requestCatalog().failure(Category.INVALID_SQL, Stage.EXPAND, null, detail, null);
   }
 
   /**
