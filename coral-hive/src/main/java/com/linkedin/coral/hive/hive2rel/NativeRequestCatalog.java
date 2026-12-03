@@ -105,11 +105,11 @@ final class NativeRequestCatalog implements CoralCatalog {
       return capture(canonicalId);
     } catch (NativeViewResolutionException e) {
       failed.put(canonicalId, e);
-      throw e;
+      throw replay(e);
     }
   }
 
-  /** The failure to throw again for an outcome that was already reached, restoring an interrupt it carried. */
+  /** The terminal failure to throw, on its first throw and on every replay, restoring an interrupt it carried. */
   static NativeViewResolutionException replay(NativeViewResolutionException outcome) {
     Throwable t = outcome;
     for (int depth = 0; t != null && depth < 32; depth++, t = t.getCause()) {

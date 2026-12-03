@@ -178,7 +178,7 @@ public final class NativeViewResolution implements AutoCloseable {
       return resolve(rootId).plan;
     } catch (NativeViewResolutionException e) {
       terminalFailure = e;
-      throw e;
+      throw NativeRequestCatalog.replay(e);
     }
   }
 
