@@ -28,6 +28,7 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.CoralViewUdf;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
@@ -1133,5 +1134,290 @@ public class NativeViewTrinoTranslationTest {
     assertEquals(discoveries, Collections.emptyList(), trino);
     assertEquals(new HashSet<>(mapped), new HashSet<>(Arrays.asList(BASE, deeper)), trino);
     assertEquals(runOverCollidingTargets(trino), Collections.singletonList("2s|p2"), trino);
+  }
+
+  /** A provider that records, and rejects, any name it is asked about that carries a generated '$' label. */
+  private static final class LabelRejectingCatalog extends NativeViewTestCatalog {
+    private final List<String> generatedNames = new ArrayList<>();
+
+    private void check(String what, List<String> components) {
+      for (String component : components) {
+        if (component.contains("$")) {
+          generatedNames.add(what + " " + components);
+          throw new IllegalStateException("generated name reached the provider: " + components);
+        }
+      }
+    }
+
+    private static List<String> components(CoralObjectId id) {
+      List<String> all = new ArrayList<>(id.getNamespace());
+      all.add(0, id.getCatalog());
+      all.add(id.getName());
+      return all;
+    }
+
+    @Override
+    public CoralTable getTable(CoralObjectId id) throws InterruptedException {
+      check("getTable", components(id));
+      return super.getTable(id);
+    }
+
+    @Override
+    public CoralObjectId canonicalize(CoralObjectId id) {
+      check("canonicalize", components(id));
+      return super.canonicalize(id);
+    }
+
+    @Override
+    public List<List<String>> getNamespaces(String catalog) {
+      check("getNamespaces", Collections.singletonList(catalog));
+      return super.getNamespaces(catalog);
+    }
+
+    @Override
+    public List<String> getTableNames(String catalog, List<String> namespace) {
+      List<String> path = new ArrayList<>(namespace);
+      path.add(0, catalog);
+      check("getTableNames", path);
+      return super.getTableNames(catalog, namespace);
+    }
+  }
+
+  private static final CoralObjectId EVENTS_1 = id("oh", "db1", "events");
+  private static final CoralObjectId EVENTS_2 = id("oh", "db2", "events");
+
+  @DataProvider(name = "sameBasenameStructFields")
+  public Object[][] sameBasenameStructFields() {
+    String join = " FROM db1.events JOIN db2.events ON db1.events.k = db2.events.k";
+    return new Object[][] { { "SELECT db1.events.payload.id AS v" + join, "v:int", Collections.singletonList("20") },
+
+        { "SELECT db2.events.payload.id AS v" + join, "v:int", Collections.singletonList("99") },
+
+        // the bound field reused through a HAVING alias
+        { "SELECT db1.events.payload.id AS v, count(*) AS n" + join
+            + " GROUP BY db1.events.payload.id HAVING v > 0", "v:int;n:bigint", Collections.singletonList("20|1") },
+
+        // controls: explicit aliases, and an authored alias that contains '$'
+        { "SELECT a.payload.id AS v FROM db1.events a JOIN db2.events b ON a.k = b.k", "v:int", Collections
+            .singletonList("20") },
+
+        { "SELECT `e$1`.payload.id AS v FROM db1.events `e$1` JOIN db2.events b ON `e$1`.k = b.k", "v:int", Collections
+            .singletonList("20") } };
+  }
+
+  /**
+   * A struct field under one of two same-named join inputs binds to that input, also when a later validation pass sees
+   * it again, without any generated alias reaching the provider. Executed over db1.events (k, payload.id) {(1, 10),
+   * (2, 20)} and db2.events {(2, 99), (3, 77)}, the selected side's value is returned.
+   */
+  @Test(dataProvider = "sameBasenameStructFields")
+  public void testStructFieldOfASameBasenameInputDoesNotExposeGeneratedAliases(String sql, String stored,
+      List<String> expected) throws Exception {
+    LabelRejectingCatalog provider = new LabelRejectingCatalog();
+    provider.put(EVENTS_1, table(EVENTS_1, "k:int", "payload:struct<id:int>")).put(EVENTS_2,
+        table(EVENTS_2, "k:int", "payload:struct<id:int>"));
+    String trino = translate(provider, localView(ROOT, sql, struct(stored.split(";"))),
+        mapping(EVENTS_1, id("trino", "db1", "events"), EVENTS_2, id("trino", "db2", "events"))).getSql();
+
+    assertEquals(provider.generatedNames, Collections.emptyList(), trino);
+    assertEquals(provider.reads(EVENTS_1), 1, trino);
+    assertEquals(provider.reads(EVENTS_2), 1, trino);
+    Function<RelDataTypeFactory, RelDataType> events = factory -> factory.builder().add("k", SqlTypeName.INTEGER)
+        .add("payload", factory.builder().add("id", SqlTypeName.INTEGER).build()).build();
+    Map<List<String>, EmittedTrinoSqlRunner.Table> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "events"), new EmittedTrinoSqlRunner.Table(events,
+        Arrays.asList(new Object[] { 1, new Object[] { 10 } }, new Object[] { 2, new Object[] { 20 } })));
+    tables.put(Arrays.asList("trino", "db2", "events"), new EmittedTrinoSqlRunner.Table(events,
+        Arrays.asList(new Object[] { 2, new Object[] { 99 } }, new Object[] { 3, new Object[] { 77 } })));
+    List<String> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.runTyped(trino, tables)) {
+      List<String> values = new ArrayList<>();
+      for (Object value : row) {
+        values.add(String.valueOf(value));
+      }
+      actual.add(String.join("|", values));
+    }
+    assertEquals(actual, expected, trino);
+  }
+
+  /**
+   * A raw qualifier spelled like a generated alias does not bind to the occurrence it would label: it fails as invalid
+   * SQL, and no generated name reaches the provider.
+   */
+  @Test
+  public void testGuessedGeneratedQualifierDoesNotBind() {
+    LabelRejectingCatalog provider = new LabelRejectingCatalog();
+    provider.put(EVENTS_1, table(EVENTS_1, "k:int", "payload:struct<id:int>")).put(EVENTS_2,
+        table(EVENTS_2, "k:int", "payload:struct<id:int>"));
+    String sql = "SELECT `events$1`.payload.id AS v FROM db1.events JOIN db2.events ON db1.events.k = db2.events.k";
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> translate(provider, localView(ROOT, sql, struct("v:int")),
+            mapping(EVENTS_1, id("trino", "db1", "events"), EVENTS_2, id("trino", "db2", "events"))));
+    assertFailure(e, INVALID_SQL, EXPAND, ROOT);
+    assertEquals(provider.generatedNames, Collections.emptyList());
+  }
+
+  /** A struct value the in-memory engine can dereference in any plan shape. */
+  public static final class FOnly {
+    public final Integer f;
+
+    public FOnly(Integer f) {
+      this.f = f;
+    }
+  }
+
+  @DataProvider(name = "localStructFieldsBesideOuterAlias")
+  public Object[][] localStructFieldsBesideOuterAlias() {
+    String outer = "SELECT s.x AS v FROM db1.outer_t s WHERE EXISTS (SELECT 1 FROM ";
+    return new Object[][] {
+        // s.f is the inner struct column s and its field f, not the outer alias s and its column f
+        { outer + "db1.inner_t WHERE s.f = 1)", Arrays.asList(1, 2) },
+
+        // control: the explicitly qualified inner field
+        { outer + "db1.inner_t WHERE inner_t.s.f = 1)", Arrays.asList(1, 2) },
+
+        // control: without a local s, s.f is the outer column, a real correlation
+        { outer + "db1.plain_t WHERE s.f = 1)", Collections.singletonList(2) } };
+  }
+
+  /**
+   * A two-part reference binds to a local struct column before an outer alias of the same name. Executed over
+   * outer_t (x, f) {(1, 0), (2, 1)} and inner_t s.f {1}, the local predicate holds for both outer rows, while binding
+   * it to the outer f keeps only 2, as the correlated control without a local s shows.
+   */
+  @Test(dataProvider = "localStructFieldsBesideOuterAlias")
+  public void testLocalStructFieldBindsBeforeOuterAlias(String sql, List<Integer> expected) throws Exception {
+    CoralObjectId outer = id("oh", "db1", "outer_t");
+    CoralObjectId inner = id("oh", "db1", "inner_t");
+    CoralObjectId plain = id("oh", "db1", "plain_t");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(outer, table(outer, "x:int", "f:int"))
+        .put(inner, table(inner, "s:struct<f:int>")).put(plain, table(plain, "y:int"));
+    String trino =
+        translate(provider, localView(ROOT, sql, struct("v:int")), mapping(outer, id("trino", "db1", "outer_t"), inner,
+            id("trino", "db1", "inner_t"), plain, id("trino", "db1", "plain_t"))).getSql();
+
+    Map<List<String>, EmittedTrinoSqlRunner.Table> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "outer_t"),
+        new EmittedTrinoSqlRunner.Table(
+            factory -> factory.builder().add("x", SqlTypeName.INTEGER).add("f", SqlTypeName.INTEGER).build(),
+            Arrays.asList(new Object[] { 1, 0 }, new Object[] { 2, 1 })));
+    tables.put(Arrays.asList("trino", "db1", "inner_t"),
+        new EmittedTrinoSqlRunner.Table(factory -> factory.builder()
+            .add("s", ((org.apache.calcite.adapter.java.JavaTypeFactory) factory).createStructType(FOnly.class))
+            .build(), Collections.singletonList(new Object[] { new FOnly(1) })));
+    tables.put(Arrays.asList("trino", "db1", "plain_t"),
+        new EmittedTrinoSqlRunner.Table(factory -> factory.builder().add("y", SqlTypeName.INTEGER).build(),
+            Collections.singletonList(new Object[] { 7 })));
+    List<Integer> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.runTyped(trino, tables)) {
+      actual.add((Integer) row.get(0));
+    }
+    Collections.sort(actual);
+    assertEquals(actual, expected, trino);
+  }
+
+  /** A local s claims s.g even though its field g does not exist; the outer s.g is not tried, so this is invalid SQL. */
+  @Test
+  public void testInvalidFieldOfALocalStructDoesNotFallBackToTheOuterAlias() {
+    CoralObjectId outer = id("oh", "db1", "outer_t");
+    CoralObjectId inner = id("oh", "db1", "inner_t");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(outer, table(outer, "x:int", "f:int", "g:int"))
+        .put(inner, table(inner, "s:struct<f:int>"));
+    String sql = "SELECT s.x AS v FROM db1.outer_t s WHERE EXISTS (SELECT 1 FROM db1.inner_t WHERE s.g = 1)";
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> translate(provider, localView(ROOT, sql, struct("v:int")),
+            mapping(outer, id("trino", "db1", "outer_t"), inner, id("trino", "db1", "inner_t"))));
+    assertFailure(e, INVALID_SQL, EXPAND, ROOT);
+  }
+
+  @DataProvider(name = "conflictingUdfDeclarations")
+  public Object[][] conflictingUdfDeclarations() {
+    CoralViewUdf upper = CoralViewUdf.of("Fn", UDF_CLASS, UDF_ARTIFACTS);
+    CoralViewUdf lower = CoralViewUdf.of("fn", OTHER_UDF_CLASS, OTHER_ARTIFACTS);
+    CoralViewUdf sameClassOtherArtifacts = CoralViewUdf.of("fn", UDF_CLASS, OTHER_ARTIFACTS);
+    return new Object[][] {
+        // different classes, in both orders
+        { new CoralViewUdf[] { upper, lower } }, { new CoralViewUdf[] { lower, upper } },
+
+        // the same class with different artifacts, in both orders
+        { new CoralViewUdf[] { upper, sameClassOtherArtifacts } },
+
+        { new CoralViewUdf[] { sameClassOtherArtifacts, upper } } };
+  }
+
+  /**
+   * Declarations that name the same function under case-insensitive naming but with different requirements are
+   * conflicting metadata in either order, reported before any target mapping.
+   */
+  @Test(dataProvider = "conflictingUdfDeclarations")
+  public void testConflictingUdfDeclarationsAreInvalidMetadata(CoralViewUdf[] declarations) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+    NativeCoralView root = localView(ROOT, "SELECT fn(x) AS v FROM base", struct("v:int"), declarations);
+    List<CoralObjectId> mapped = new ArrayList<>();
+
+    NativeViewResolutionException e = expectNativeFailure(() -> translate(provider, root, source -> {
+      mapped.add(source);
+      return Optional.of(id("tc", "ts", "base"));
+    }));
+    assertFailure(e, INVALID_METADATA, EXPAND, ROOT);
+    assertEquals(mapped, Collections.emptyList());
+  }
+
+  /** A conflict in a child view's declarations is attributed to the child. */
+  @Test
+  public void testConflictingUdfDeclarationsInAChildView() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+    provider.add(CHILD, localView(CHILD, "SELECT fn(x) AS v FROM base", struct("v:int"),
+        CoralViewUdf.of("Fn", UDF_CLASS, UDF_ARTIFACTS), CoralViewUdf.of("fn", OTHER_UDF_CLASS, OTHER_ARTIFACTS)));
+    NativeCoralView root = localView(ROOT, "SELECT v FROM child", struct("v:int"));
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> translate(provider, root, mapping(BASE, id("tc", "ts", "base"))));
+    assertFailure(e, INVALID_METADATA, EXPAND, ROOT, CHILD);
+  }
+
+  @DataProvider(name = "unambiguousUdfDeclarations")
+  public Object[][] unambiguousUdfDeclarations() {
+    return new Object[][] {
+        // a single declaration in either spelling
+        { "SELECT fn(x) AS v FROM base", new CoralViewUdf[] { CoralViewUdf.of("Fn", UDF_CLASS,
+            UDF_ARTIFACTS) }, UDF_CLASS },
+
+        { "SELECT fn(x) AS v FROM base", new CoralViewUdf[] { CoralViewUdf.of("fn", OTHER_UDF_CLASS,
+            OTHER_ARTIFACTS) }, OTHER_UDF_CLASS },
+
+        // equivalent declarations that differ only in name case
+        { "SELECT fn(x) AS v FROM base", new CoralViewUdf[] { CoralViewUdf.of("Fn", UDF_CLASS,
+            UDF_ARTIFACTS), CoralViewUdf.of("fn", UDF_CLASS, UDF_ARTIFACTS) }, UDF_CLASS },
+
+        // distinct names, one of them used
+        { "SELECT fn(x) AS v FROM base", new CoralViewUdf[] { CoralViewUdf.of("gn", UDF_CLASS,
+            UDF_ARTIFACTS), CoralViewUdf.of("fn", OTHER_UDF_CLASS, OTHER_ARTIFACTS) }, OTHER_UDF_CLASS },
+
+        // conflicting declarations that are not used
+        { "SELECT x AS v FROM base", new CoralViewUdf[] { CoralViewUdf.of("Fn", UDF_CLASS, UDF_ARTIFACTS), CoralViewUdf
+            .of("fn", OTHER_UDF_CLASS, OTHER_ARTIFACTS) }, null },
+
+        // conflicting declarations of a built-in name: the built-in is used
+        { "SELECT abs(x) AS v FROM base", new CoralViewUdf[] { CoralViewUdf.of("Abs", UDF_CLASS,
+            UDF_ARTIFACTS), CoralViewUdf.of("abs", OTHER_UDF_CLASS, OTHER_ARTIFACTS) }, null } };
+  }
+
+  /** Control: unambiguous or unused declarations bind as before, and built-ins keep precedence. */
+  @Test(dataProvider = "unambiguousUdfDeclarations")
+  public void testUnambiguousUdfDeclarationBinds(String sql, CoralViewUdf[] declarations, String implementation) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+    NativeCoralView root = localView(ROOT, sql, struct("v:int"), declarations);
+
+    TrinoViewTranslation translation = translate(provider, root, mapping(BASE, id("tc", "ts", "base")));
+
+    if (implementation == null) {
+      assertEquals(translation.getUdfs(), Collections.emptyList(), translation.getSql());
+    } else {
+      assertEquals(translation.getUdfs().size(), 1, translation.getSql());
+      assertEquals(translation.getUdfs().get(0).getImplementationClass(), implementation, translation.getSql());
+    }
   }
 }
