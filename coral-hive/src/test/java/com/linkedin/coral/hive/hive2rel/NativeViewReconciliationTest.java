@@ -5,8 +5,8 @@
  */
 package com.linkedin.coral.hive.hive2rel;
 
+import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 
 import org.apache.calcite.plan.RelOptUtil;
@@ -20,8 +20,10 @@ import org.testng.annotations.Test;
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.common.types.ArrayType;
 import com.linkedin.coral.common.types.CoralDataType;
 import com.linkedin.coral.common.types.CoralTypeKind;
+import com.linkedin.coral.common.types.MapType;
 import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.common.types.StructType;
 
@@ -352,7 +354,10 @@ public class NativeViewReconciliationTest {
         { "array<struct<a:int>>", "array<" + OLD_INFO + ">" },
 
         // added fields that differ only by case are ambiguous under case-insensitive naming
-        { "struct<a:int,B:string,b:string,c:double>", OLD_INFO } };
+        { "struct<a:int,B:string,b:string,c:double>", OLD_INFO },
+
+        // the same ambiguity inside a wholly added struct subtree
+        { "struct<a:int,extra:struct<B:string,b:string>,c:double>", OLD_INFO } };
   }
 
   @Test(dataProvider = "incompatibleNestedChanges")
@@ -361,22 +366,94 @@ public class NativeViewReconciliationTest {
     assertFailure(expandFailure(provider("id:int", "info:" + baseType), root), UNSUPPORTED, RECONCILE, ROOT);
   }
 
+  /** Control: a wholly added struct subtree with distinct field names passes through whole. */
+  @Test
+  public void testAddedStructSubtreePassesThrough() {
+    NativeCoralView root = localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:" + OLD_INFO));
+    RelNode rel = expand(provider("id:int", "info:struct<a:int,extra:struct<b:string,d:string>,c:double>"), root);
+
+    RelDataType info = rel.getRowType().getFieldList().get(1).getType();
+    assertEquals(info.getFieldNames(), Arrays.asList("a", "extra", "c"));
+    assertEquals(info.getFieldList().get(1).getType().getFieldNames(), Arrays.asList("b", "d"));
+    assertFalse(RelOptUtil.toString(rel).contains("CAST("), RelOptUtil.toString(rel));
+  }
+
+  /** A type Coral does not support; the type converter maps it to ANY. */
+  private static final CoralDataType UNSUPPORTED_TYPE = new CoralDataType() {
+    @Override
+    public CoralTypeKind getKind() {
+      return CoralTypeKind.TIME;
+    }
+
+    @Override
+    public boolean isNullable() {
+      return true;
+    }
+  };
+
+  private static StructType fields(Object... nameAndType) {
+    List<StructField> fields = new ArrayList<>();
+    for (int i = 0; i < nameAndType.length; i += 2) {
+      fields.add(StructField.of((String) nameAndType[i], (CoralDataType) nameAndType[i + 1]));
+    }
+    return StructType.of(fields, true);
+  }
+
+  private static StructType infoWithAddedUnsupported() {
+    return fields("a", type("int"), "extra", UNSUPPORTED_TYPE, "c", type("double"));
+  }
+
+  @DataProvider(name = "nestedUnsupportedTypes")
+  public Object[][] nestedUnsupportedTypes() {
+    return new Object[][] {
+        // the same unsupported nested type on both sides
+        { fields("a", UNSUPPORTED_TYPE), fields("a", UNSUPPORTED_TYPE) },
+
+        // an unsupported type in a wholly added field
+        { infoWithAddedUnsupported(), type(OLD_INFO) },
+
+        // ... inside array elements
+        { ArrayType.of(infoWithAddedUnsupported(), true), type("array<" + OLD_INFO + ">") },
+
+        // ... inside map values
+        { MapType.of(type("string"), infoWithAddedUnsupported(), true), type("map<string," + OLD_INFO + ">") } };
+  }
+
+  /** Unsupported types are rejected at any depth, including in added subtrees that are not matched against storage. */
+  @Test(dataProvider = "nestedUnsupportedTypes")
+  public void testNestedUnsupportedTypesFailClosed(CoralDataType baseType, CoralDataType storedType) {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, fields("id", type("int"), "info", baseType)));
+    NativeCoralView root = localView(ROOT, "SELECT id, info FROM base", fields("id", type("int"), "info", storedType));
+
+    assertFailure(expandFailure(provider, root), UNSUPPORTED, RECONCILE, ROOT);
+  }
+
+  /** A NULL literal cannot bind to a stored struct containing an unsupported type. */
+  @Test
+  public void testNullCannotBindToANestedUnsupportedStoredType() {
+    NativeCoralView root =
+        localView(ROOT, "SELECT NULL AS info FROM base", fields("info", fields("a", UNSUPPORTED_TYPE)));
+
+    assertFailure(expandFailure(provider("x:int"), root), UNSUPPORTED, RECONCILE, ROOT);
+  }
+
+  /** Control: NULL becomes a typed nullable struct for a supported stored struct. */
+  @Test
+  public void testNullBindsToASupportedStoredStruct() {
+    RelNode rel =
+        expand(provider("x:int"), localView(ROOT, "SELECT NULL AS info FROM base", struct("info:struct<a:int>")));
+
+    RelDataType info = rel.getRowType().getFieldList().get(0).getType();
+    assertTrue(info.isStruct(), info.toString());
+    assertTrue(info.isNullable(), info.toString());
+    assertEquals(info.getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
+  }
+
   /** A stored column of a type Coral does not support cannot be bound, not even to a NULL literal. */
   @Test
   public void testNullCannotBindToAnUnsupportedStoredType() {
-    CoralDataType unsupported = new CoralDataType() {
-      @Override
-      public CoralTypeKind getKind() {
-        return CoralTypeKind.TIME;
-      }
-
-      @Override
-      public boolean isNullable() {
-        return true;
-      }
-    };
-    NativeCoralView root = localView(ROOT, "SELECT NULL AS a FROM base",
-        StructType.of(Collections.singletonList(StructField.of("a", unsupported)), true));
+    NativeCoralView root = localView(ROOT, "SELECT NULL AS a FROM base", fields("a", UNSUPPORTED_TYPE));
 
     assertFailure(expandFailure(provider("x:int"), root), UNSUPPORTED, RECONCILE, ROOT);
   }

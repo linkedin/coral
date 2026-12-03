@@ -221,6 +221,84 @@ public class NativeViewExpansionTest {
     }
   }
 
+  @DataProvider(name = "qualifiedColumns")
+  public Object[][] qualifiedColumns() {
+    return new Object[][] {
+        // namespace-qualified column
+        { "SELECT db1.base.x FROM db1.base" },
+
+        { "SELECT db1.base.x FROM db1.other JOIN db1.base ON other.k = base.x" },
+
+        // a qualifier spelled in another case than the relation names the same relation
+        { "SELECT oh.DB1.BASE.x FROM oh.db1.other JOIN oh.db1.base ON other.k = base.x" },
+
+        // control: catalog-qualified column
+        { "SELECT oh.db1.base.x FROM oh.db1.other JOIN oh.db1.base ON other.k = base.x" } };
+  }
+
+  /** A qualified column binds to the named relation; the other join input has a differently typed x. */
+  @Test(dataProvider = "qualifiedColumns")
+  public void testQualifiedColumnBindsToTheNamedRelation(String sql) throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    CoralObjectId other = id("oh", "db1", "other");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int"));
+    provider.put(other, table(other, "k:int", "x:string"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      RelNode rel = request.expand();
+      assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("x"), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+    }
+  }
+
+  @DataProvider(name = "selfJoinQualifiedStars")
+  public Object[][] selfJoinQualifiedStars() {
+    return new Object[][] {
+        // the unaliased occurrence is the preserved left input; the aliased one is null-extended
+        { "SELECT oh.db1.base.* FROM oh.db1.base LEFT JOIN oh.db1.base z ON base.x = z.x" },
+
+        // the unaliased occurrence is the preserved right input; the aliased one is null-extended
+        { "SELECT oh.db1.base.* FROM oh.db1.base z RIGHT JOIN oh.db1.base ON z.x = base.x" } };
+  }
+
+  /**
+   * In a self-join only the unaliased occurrence is visible as base. The qualified star must bind to that occurrence,
+   * whichever join side it is on: its columns are required, while the other occurrence's are nullable.
+   */
+  @Test(dataProvider = "selfJoinQualifiedStars")
+  public void testQualifiedStarBindsToTheVisibleSelfJoinOccurrence(String sql) throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(base, table(base, "x:int not null", "y:string not null"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int", "y:string")))) {
+      RelNode rel = request.expand();
+      assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("x", "y"), sql);
+      for (RelDataTypeField field : rel.getRowType().getFieldList()) {
+        assertFalse(field.getType().isNullable(), sql + ": " + rel.getRowType().getFullTypeString());
+      }
+      assertEquals(scanIds(request, rel), Arrays.asList(base, base), sql);
+    }
+  }
+
+  /** When every occurrence is aliased, the table name is hidden and cannot pick one of the occurrences. */
+  @Test
+  public void testQualifiedStarDoesNotBindToAnAliasedOccurrence() throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int", "y:string"));
+    CoralObjectId root = id("oh", "db1", "root");
+    String sql = "SELECT oh.db1.base.* FROM oh.db1.base a JOIN oh.db1.base z ON a.x = z.x";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int", "y:string")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+  }
+
   @DataProvider(name = "cteNameCases")
   public Object[][] cteNameCases() {
     return new Object[][] { { "WITH Sub AS (SELECT x FROM src) SELECT x FROM sub" },
@@ -276,6 +354,38 @@ public class NativeViewExpansionTest {
       RelNode rel = request.expand();
       assertEquals(scanIds(request, rel), Collections.singletonList(expected), sql);
       assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), type, sql);
+    }
+  }
+
+  /**
+   * Neither distinct catalog oh nor OH matches oH exactly, and both match it case-insensitively. The reference is
+   * ambiguous and must fail rather than read either table.
+   */
+  @Test
+  public void testAmbiguousCaseInsensitiveCatalogFails() throws Exception {
+    CoralObjectId lower = id("oh", "db1", "t");
+    CoralObjectId upper = id("OH", "db1", "t");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(lower, table(lower, "x:int"));
+    provider.put(upper, table(upper, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, "SELECT x FROM oH.db1.t", struct("x:int")))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertEquals(e.getIdentityPath().get(0), root, e.toString());
+    }
+  }
+
+  /** Control: a single case-insensitive catalog candidate still resolves. */
+  @Test
+  public void testUniqueCaseInsensitiveCatalogResolves() throws Exception {
+    CoralObjectId lower = id("oh", "db1", "t");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(lower, table(lower, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, "SELECT x FROM oH.db1.t", struct("x:int")))) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(lower));
     }
   }
 

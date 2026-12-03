@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.apache.avro.Schema;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
@@ -283,6 +284,79 @@ public class NativeViewAvroSchemaTest {
     }
     assertTrue(isNullable(x), x.toString());
     assertEquals(nonNull(x).getType(), Schema.Type.INT);
+  }
+
+  @DataProvider(name = "partnerOuterJoinFields")
+  public Object[][] partnerOuterJoinFields() {
+    return new Object[][] {
+        // a required partner field with a default
+        { "int", "\"int\",\"default\":7", 7 },
+
+        // a single-branch partner union with a default
+        { "int", "[\"int\"],\"default\":7", 7 },
+
+        // a Hive union whose partner union already contains null in the middle
+        { "struct<tag:int,field0:int,field1:string>", "[\"int\",\"null\",\"string\"]", null } };
+  }
+
+  private static Schema.Field joinedPartnerField(String coralType, String avroType, String join) {
+    String avro = "{\"type\":\"record\",\"name\":\"right_t\",\"namespace\":\"db1\",\"fields\":["
+        + "{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"y\",\"type\":" + avroType + "}]}";
+    NativeViewTestCatalog provider = provider("id:int not null");
+    provider.put(id("oh", "db1", "right_t"),
+        new PartnerAvroTable(struct("id:int not null", "y:" + coralType + " not null"),
+            Collections.singletonMap("avro.schema.literal", avro)));
+    NativeCoralView root = localView(ROOT, "SELECT l.id, r.y FROM base l " + join + " right_t r ON l.id = r.id",
+        struct("id:int", "y:" + coralType));
+    return infer(provider, root).getField("y");
+  }
+
+  private static List<Schema> nonNullBranches(Schema schema) {
+    List<Schema> branches = new ArrayList<>();
+    for (Schema branch : schema.getType() == Schema.Type.UNION ? schema.getTypes()
+        : Collections.singletonList(schema)) {
+      if (branch.getType() != Schema.Type.NULL) {
+        branches.add(branch);
+      }
+    }
+    return branches;
+  }
+
+  /** Control: through an inner join the partner field keeps its default and its branches. */
+  @Test(dataProvider = "partnerOuterJoinFields")
+  public void testInnerJoinKeepsPartnerField(String coralType, String avroType, Integer partnerDefault) {
+    Schema.Field y = joinedPartnerField(coralType, avroType, "JOIN");
+
+    assertEquals(y.defaultVal(), partnerDefault, y.toString());
+    assertFalse(nonNullBranches(y.schema()).isEmpty(), y.toString());
+  }
+
+  /**
+   * Through a LEFT JOIN the partner field gains exactly one null without nesting unions. A union that already
+   * contains null keeps its branches and order, and a partner default is kept with its own type as first branch.
+   */
+  @Test(dataProvider = "partnerOuterJoinFields")
+  public void testLeftJoinKeepsPartnerDefaultAndExistingNull(String coralType, String avroType,
+      Integer partnerDefault) {
+    Schema inner = joinedPartnerField(coralType, avroType, "JOIN").schema();
+    Schema.Field field = joinedPartnerField(coralType, avroType, "LEFT JOIN");
+    Schema y = field.schema();
+
+    assertEquals(y.getType(), Schema.Type.UNION, y.toString());
+    int nulls = 0;
+    for (Schema branch : y.getTypes()) {
+      assertNotEquals(branch.getType(), Schema.Type.UNION, y.toString());
+      nulls += branch.getType() == Schema.Type.NULL ? 1 : 0;
+    }
+    assertEquals(nulls, 1, y.toString());
+    assertEquals(nonNullBranches(y), nonNullBranches(inner), y.toString());
+    if (inner.getType() == Schema.Type.UNION && inner.getTypes().size() > nonNullBranches(inner).size()) {
+      assertEquals(y, inner);
+    }
+    if (partnerDefault != null) {
+      assertEquals(field.defaultVal(), partnerDefault, y.toString());
+      assertEquals(y.getTypes().get(0).getType(), Schema.Type.INT, y.toString());
+    }
   }
 
   @Test
