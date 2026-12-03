@@ -80,6 +80,9 @@ final class NativeViewReconciler {
       RexNode ref = rexBuilder.makeInputRef(input, actualField.getIndex());
       RelDataType actual = actualField.getType();
       RelDataType target = CoralTypeToRelDataTypeConverter.convert(storedField.getType(), typeFactory);
+      if (target.getSqlTypeName() == SqlTypeName.ANY) {
+        throw new ReconciliationException(i, "the stored type is not supported");
+      }
       if (needsCast(i, target, actual)) {
         RelDataType castType = typeFactory.createTypeWithNullability(target, actual.isNullable() || isNull(actual));
         ref = rexBuilder.makeCast(castType, ref);
@@ -150,6 +153,13 @@ final class NativeViewReconciler {
   }
 
   private static boolean structFieldsContained(List<RelDataTypeField> stored, List<RelDataTypeField> actual) {
+    // Names are matched case-insensitively, so two fields that differ only in case, added or not, are ambiguous.
+    java.util.Set<String> seen = new java.util.HashSet<>();
+    for (RelDataTypeField field : actual) {
+      if (!seen.add(field.getName().toLowerCase(Locale.ROOT))) {
+        return false;
+      }
+    }
     int next = 0;
     for (RelDataTypeField storedField : stored) {
       int match = -1;

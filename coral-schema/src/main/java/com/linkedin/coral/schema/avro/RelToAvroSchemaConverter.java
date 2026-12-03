@@ -5,6 +5,7 @@
  */
 package com.linkedin.coral.schema.avro;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
@@ -373,8 +374,15 @@ public class RelToAvroSchemaConverter {
       }
       Schema schema = field.schema();
       if (forceNullable && !AvroSerdeUtils.isNullableType(schema)) {
-        assembler.name(name).doc(field.doc())
-            .type(Schema.createUnion(Arrays.asList(Schema.create(Schema.Type.NULL), schema))).noDefault();
+        // Null joins the branches of an existing union; a union may not directly contain another union.
+        List<Schema> branches = new ArrayList<>();
+        branches.add(Schema.create(Schema.Type.NULL));
+        if (schema.getType() == Schema.Type.UNION) {
+          branches.addAll(schema.getTypes());
+        } else {
+          branches.add(schema);
+        }
+        SchemaUtilities.appendField(name, field, Schema.createUnion(branches), assembler);
       } else {
         SchemaUtilities.appendField(name, field, assembler);
       }
