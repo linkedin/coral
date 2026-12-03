@@ -630,29 +630,49 @@ public class NativeViewFailureTest {
     }
   }
 
+  private static IllegalStateException readFailure(java.io.InterruptedIOException inner) {
+    return new IllegalStateException("synthetic provider read failed", inner);
+  }
+
+  private static java.io.UncheckedIOException ioFailure(java.io.IOException inner) {
+    return new java.io.UncheckedIOException(inner);
+  }
+
   @DataProvider(name = "wrappedInterruptedIo")
   public Object[][] wrappedInterruptedIo() {
     return new Object[][] {
         // a socket timeout is not an interruption of the request
-        { new java.net.SocketTimeoutException("synthetic timeout"), false },
+        { readFailure(new java.net.SocketTimeoutException("synthetic timeout")), false },
 
         // control: a genuine interrupted I/O is
-        { new java.io.InterruptedIOException("synthetic interrupted read"), true },
+        { readFailure(new java.io.InterruptedIOException("synthetic interrupted read")), true },
 
         // a timeout caused by an actual interruption still counts as one
-        { (java.io.InterruptedIOException) new java.net.SocketTimeoutException("synthetic timeout")
-            .initCause(new InterruptedException("synthetic interrupt")), true } };
+        { readFailure((java.io.InterruptedIOException) new java.net.SocketTimeoutException("synthetic timeout")
+            .initCause(new InterruptedException("synthetic interrupt"))), true },
+
+        // a client connect timeout that extends interrupted I/O directly, not through a socket timeout, is not one
+        { ioFailure(new org.apache.http.conn.ConnectTimeoutException("synthetic connect timeout")), false },
+
+        // controls: a connect timeout that is a socket timeout, plain interrupted I/O and a closed-by-interrupt channel
+        { ioFailure(new org.apache.hadoop.net.ConnectTimeoutException("synthetic connect timeout")), false },
+
+        { ioFailure(new java.io.InterruptedIOException("synthetic interrupted read")), true },
+
+        { ioFailure(new java.nio.channels.ClosedByInterruptException()), true },
+
+        // the walk continues past the client connect timeout to the interruption that caused it
+        { ioFailure((java.io.IOException) new org.apache.http.conn.ConnectTimeoutException("synthetic connect timeout")
+            .initCause(new InterruptedException("synthetic interrupt"))), true } };
   }
 
   /**
-   * A provider failure caused by a socket timeout leaves the interrupt flag clear on the first expansion and its
-   * replay, while one caused by a genuine interrupted I/O sets it on both; either way the typed failure keeps the
-   * provider's exception as its direct cause, and the dependency is fetched once.
+   * A provider failure caused by a timeout leaves the interrupt flag clear on the first expansion and its replay, while
+   * one caused by genuine interrupted I/O, or by a timeout that an interruption caused, sets it on both; either way the
+   * typed failure keeps the provider's exception as its direct cause, and the dependency is fetched once.
    */
   @Test(dataProvider = "wrappedInterruptedIo")
-  public void testProviderTimeoutIsNotAnInterruption(java.io.InterruptedIOException inner, boolean interrupts)
-      throws Exception {
-    IllegalStateException failure = new IllegalStateException("synthetic provider read failed", inner);
+  public void testProviderTimeoutIsNotAnInterruption(RuntimeException failure, boolean interrupts) throws Exception {
     NativeViewTestCatalog provider =
         joinProvider(new IllegalStateException("unused")).clearFailures().failOn(LEFT, failure);
 
@@ -665,6 +685,7 @@ public class NativeViewFailureTest {
       assertSame(first.getCause(), failure);
       provider.clearFailures();
 
+      assertFalse(Thread.interrupted());
       assertSameFailure(expectNativeFailure(request::expand), first);
       assertEquals(Thread.interrupted(), interrupts, "interrupt flag after the replay");
       assertEquals(provider.reads(LEFT), 1);
