@@ -265,7 +265,10 @@ final class NativeRequestCatalog implements CoralCatalog {
     java.util.Optional<CoralViewDefinition> definition;
     org.apache.hadoop.hive.metastore.api.Table hiveCopy = null;
     try {
-      if (table instanceof HiveTable) {
+      // The original object decides what it is: a native view definition is read from it before any normalization
+      // that is only for physical Hive tables, so an adapter that supplies one is never replaced by a plain copy.
+      definition = table.getNativeViewDefinition();
+      if (definition != null && !definition.isPresent() && table instanceof HiveTable) {
         // Owned deep copy of the whole metastore object, so that the capture keeps the SerDe and table parameters
         // that Hive scan enrichment reads and the provider's object is never retained.
         hiveCopy = new org.apache.hadoop.hive.metastore.api.Table(((HiveTable) table).getHiveTable());
@@ -291,7 +294,6 @@ final class NativeRequestCatalog implements CoralCatalog {
       schema = table.getSchema();
       type = table.tableType();
       properties = table.properties();
-      definition = table.getNativeViewDefinition();
     } catch (NativeViewResolutionException e) {
       throw e;
     } catch (RuntimeException e) {
