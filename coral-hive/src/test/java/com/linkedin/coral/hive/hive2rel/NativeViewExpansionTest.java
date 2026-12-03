@@ -1944,6 +1944,109 @@ public class NativeViewExpansionTest {
     }
   }
 
+  /** A native view supplied through the generic {@link CoralTable} capability rather than {@link NativeCoralView}. */
+  private static final class DefinitionOnlyView implements CoralTable {
+    private final StructType stored;
+    private final CoralViewDefinition definition;
+
+    private DefinitionOnlyView(NativeCoralView view) {
+      this.stored = (StructType) view.getSchema();
+      this.definition = view.getNativeViewDefinition().get();
+    }
+
+    @Override
+    public String name() {
+      return "view";
+    }
+
+    @Override
+    public Map<String, String> properties() {
+      return Collections.emptyMap();
+    }
+
+    @Override
+    public TableType tableType() {
+      return TableType.VIEW;
+    }
+
+    @Override
+    public CoralDataType getSchema() {
+      return stored;
+    }
+
+    @Override
+    public Optional<CoralViewDefinition> getNativeViewDefinition() {
+      return Optional.of(definition);
+    }
+  }
+
+  private static final CoralObjectId STORED_BASE = id("oh", "db1", "base");
+  private static final CoralObjectId STORED_CHILD = id("oh", "db1", "child");
+
+  @DataProvider(name = "duplicateStoredNames")
+  public Object[][] duplicateStoredNames() {
+    List<Object[]> rows = new ArrayList<>();
+    for (StructType stored : new StructType[] { struct("a:int", "A:int"), struct("a:int", "a:int") }) {
+      for (boolean generic : new boolean[] { false, true }) {
+        rows.add(new Object[] { stored, generic });
+      }
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  /**
+   * Stored output names that are equal, exactly or ignoring case, are invalid metadata of the captured root, before
+   * anything else is read, whether the view is a NativeCoralView or another object with a native definition.
+   */
+  @Test(dataProvider = "duplicateStoredNames")
+  public void testDuplicateStoredNamesOfTheRootAreInvalidMetadata(StructType stored, boolean generic) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(STORED_BASE, table(STORED_BASE, "x:int", "y:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+    NativeCoralView view = localView(root, "SELECT x, y FROM base", stored);
+
+    NativeViewResolutionException e = expectNativeFailure(
+        () -> NativeViewResolution.open(provider, root, generic ? new DefinitionOnlyView(view) : view).close());
+    assertFailure(e, INVALID_METADATA, OPEN, root);
+    assertEquals(provider.totalReads(), 0);
+  }
+
+  /** The same stored names in a child are invalid metadata of the child, captured before it is expanded. */
+  @Test(dataProvider = "duplicateStoredNames")
+  public void testDuplicateStoredNamesOfAChildAreInvalidMetadata(StructType stored, boolean generic) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(STORED_BASE, table(STORED_BASE, "x:int", "y:int"));
+    NativeCoralView child = localView(STORED_CHILD, "SELECT x, y FROM base", stored);
+    provider.put(STORED_CHILD, generic ? new DefinitionOnlyView(child) : child);
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, "SELECT a FROM child", struct("a:int")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_METADATA, LOOKUP, root, STORED_CHILD);
+    }
+    assertEquals(provider.reads(STORED_BASE), 0);
+  }
+
+  @DataProvider(name = "distinctStoredNames")
+  public Object[][] distinctStoredNames() {
+    return new Object[][] { { struct("lower:int", "UPPER:string"), Arrays.asList("lower", "UPPER") }, { struct("a:int",
+        "a1:string"), Arrays.asList("a", "a1") } };
+  }
+
+  /** Control: distinct stored names, including mixed case and names like a uniquifier's, are kept exactly. */
+  @Test(dataProvider = "distinctStoredNames")
+  public void testDistinctStoredNamesAreKeptExactly(StructType stored, List<String> names) throws Exception {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(STORED_BASE, table(STORED_BASE, "x:int", "y:string"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, "SELECT x, y FROM base", stored))) {
+      RelNode rel = request.expand();
+      assertEquals(rel.getRowType().getFieldNames(), names);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
+      assertEquals(rel.getRowType().getFieldList().get(1).getType().getSqlTypeName(), SqlTypeName.VARCHAR);
+    }
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
