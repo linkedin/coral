@@ -1155,6 +1155,14 @@ class SchemaUtilities {
     return copy;
   }
 
+  /** A copy of {@code field} under the name {@code name}, with its own schema, doc, default, order and properties. */
+  static Schema.Field copyFieldAs(String name, Schema.Field field) {
+    Schema.Field copy = AvroCompatibilityHelper.createSchemaField(name, field.schema(), field.doc(),
+        defaultValue(field), field.order());
+    replicateFieldProps(field, copy);
+    return copy;
+  }
+
   static String makeCompatibleName(String name) {
     if (!validAvroName(name)) {
       return sanitize(name);

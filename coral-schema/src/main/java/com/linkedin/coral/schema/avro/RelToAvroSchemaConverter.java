@@ -493,6 +493,10 @@ public class RelToAvroSchemaConverter {
       RelNode relNode = super.visit(logicalUnion);
       Schema inputSchema1 = schemaMap.get(logicalUnion.getInput(0));
       Schema inputSchema2 = schemaMap.get(logicalUnion.getInput(1));
+      if (nativeRequest != null) {
+        // Before any slot is filled from the other arm, so that a filled slot carries the name its ordinal has here.
+        inputSchema2 = alignUnionArm(inputSchema1, inputSchema2, logicalUnion.getRowType().getFieldCount());
+      }
       if (unavailable != null) {
         unavailable.union(logicalUnion, logicalUnion.getInputs(), logicalUnion.all);
         // A slot that one arm has no field for is merged with the field of the arm that has one; the union records it
@@ -509,6 +513,23 @@ public class RelToAvroSchemaConverter {
       schemaMap.put(logicalUnion, mergedSchema);
 
       return relNode;
+    }
+
+    /**
+     * The arms of a SQL union match by output ordinal, not by the names their projections gave the slots. The fields of
+     * {@code right} take the names of the {@code left} fields at the same ordinal, with their own schema and
+     * properties, so the name-based merge pairs each slot with its counterpart. Arms that do not both have exactly the
+     * output's width are left as they are.
+     */
+    private Schema alignUnionArm(Schema left, Schema right, int width) {
+      if (left.getFields().size() != width || right.getFields().size() != width) {
+        return right;
+      }
+      List<Schema.Field> fields = new ArrayList<>(width);
+      for (int i = 0; i < width; i++) {
+        fields.add(SchemaUtilities.copyFieldAs(left.getFields().get(i).name(), right.getFields().get(i)));
+      }
+      return SchemaUtilities.copyRecord(right, fields);
     }
 
     private Schema fillUnavailableSlots(RelNode arm, Schema schema, RelNode other, Schema otherSchema) {
