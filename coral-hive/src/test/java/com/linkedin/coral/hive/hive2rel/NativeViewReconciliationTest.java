@@ -510,12 +510,17 @@ public class NativeViewReconciliationTest {
         // in a struct leaf, and in a scalar map key
         { fields("x", timestampLeaf(6)), fields("v", timestampLeaf(3)) },
 
-        { fields("x", timestampKeys(6)), fields("v", timestampKeys(3)) } };
+        { fields("x", timestampKeys(6)), fields("v", timestampKeys(3)) },
+
+        // a struct map key keeps exact key equality, even where its leaf precision is lower than the stored one
+        { fields("x", MapType.of(timestampLeaf(3), type("int"), true)), fields("v",
+            MapType.of(timestampLeaf(6), type("int"), true)) } };
   }
 
   /**
    * A computed TIMESTAMP whose explicit precision exceeds the stored explicit precision would be narrowed, which is
-   * not a supported reconciliation, at top level, in a struct leaf or in a map key.
+   * not a supported reconciliation, at top level, in a struct leaf or in a map key. A struct map key must equal the
+   * stored one exactly, whatever the precision of its timestamp leaf.
    */
   @Test(dataProvider = "explicitTimestampNarrowing")
   public void testExplicitTimestampNarrowingIsUnsupported(StructType base, StructType stored) {

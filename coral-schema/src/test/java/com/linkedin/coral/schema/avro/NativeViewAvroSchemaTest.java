@@ -1325,10 +1325,10 @@ public class NativeViewAvroSchemaTest {
    */
   @Test(dataProvider = "timestampLogicalTypes")
   public void testTimestampAvroLogicalTypeFollowsTheComputedPrecision(String sql, StructType base, StructType stored,
-      boolean leaf, String logicalType) {
+      boolean leaf, String logicalType) throws Exception {
     NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, base));
 
-    Schema schema = infer(provider, localView(ROOT, sql, stored));
+    Schema schema = inferFromCapture(provider, localView(ROOT, sql, stored), false);
     assertEquals(fieldNames(schema), Collections.singletonList("v"), schema.toString());
     Schema timestamp = fieldType(schema, "v");
     if (leaf) {
@@ -1336,7 +1336,7 @@ public class NativeViewAvroSchemaTest {
     }
     assertEquals(timestamp.getType(), Schema.Type.LONG, schema.toString());
     assertEquals(timestamp.getProp("logicalType"), logicalType, schema.toString());
-    assertEquals(provider.reads(BASE), 1);
+    assertEquals(provider.totalReads(), 1);
   }
 
   @DataProvider(name = "binaryWidthMismatches")
