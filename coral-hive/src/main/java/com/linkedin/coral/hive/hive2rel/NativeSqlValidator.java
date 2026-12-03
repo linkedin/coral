@@ -193,8 +193,10 @@ final class NativeSqlValidator extends HiveSqlValidator {
     SqlNameMatcher matcher = getCatalogReader().nameMatcher();
     String first = names.get(0);
     int longest = star ? parts : parts - 1;
-    // An ambiguous catalog is never read as a namespace of the default catalog, nor offered to the provider.
-    boolean ambiguousCatalog = physicalPath && scope.isAmbiguousCatalogName(first);
+    // Catalogs are recognized only once a frame has no lexical owner and offers an unaliased physical input. An
+    // ambiguous catalog is never read as a namespace of the default catalog, nor offered to the provider.
+    Boolean ambiguousCatalog = null;
+    boolean physicalConsidered = false;
     CoralObjectId[] targets = new CoralObjectId[longest + 1];
     NativeViewResolution.NamedRelation[] named = new NativeViewResolution.NamedRelation[longest + 1];
     for (SqlValidatorScope frame = sqlScope; frame != null; frame = parentOf(frame)) {
@@ -243,11 +245,18 @@ final class NativeSqlValidator extends HiveSqlValidator {
         lexical.addAll(names);
         return new BoundIdentifier(ImmutableList.copyOf(lexical), identifier.getParserPosition());
       }
-      if (!physicalPath || ambiguousCatalog) {
+      if (!physicalPath) {
         continue;
       }
       physical.removeIf(relation -> relation.explicitAlias);
       if (physical.isEmpty()) {
+        continue;
+      }
+      if (ambiguousCatalog == null) {
+        ambiguousCatalog = scope.isAmbiguousCatalogName(first);
+      }
+      physicalConsidered = true;
+      if (ambiguousCatalog) {
         continue;
       }
       boolean catalogQualified = scope.startsWithCatalog(names);
@@ -299,7 +308,8 @@ final class NativeSqlValidator extends HiveSqlValidator {
       }
     }
     // A path that names no input of the scope is never left for Calcite to look up as a relation.
-    if (ambiguousCatalog || physicalPath && (longest >= 2 && scope.isCatalogName(first) || star)) {
+    if (Boolean.TRUE.equals(ambiguousCatalog)
+        || physicalPath && (star || physicalConsidered && longest >= 2 && scope.isCatalogName(first))) {
       throw notFound(identifier);
     }
     return identifier;
