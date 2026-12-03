@@ -1673,11 +1673,20 @@ public class NativeViewTrinoTranslationTest {
 
     // neither a generated label nor the authored derived or CTE name reaches the provider
     for (CoralObjectId named : provider.named) {
-      assertFalse(named.toString().contains("$") || named.getName().equalsIgnoreCase("outer_src")
-          || named.getName().equalsIgnoreCase("a"), "named " + provider.named);
+      List<String> components = new ArrayList<>(named.getNamespace());
+      components.add(0, named.getCatalog());
+      components.add(named.getName());
+      for (String component : components) {
+        assertFalse(
+            component.contains("$") || component.equalsIgnoreCase("outer_src") || component.equalsIgnoreCase("a"),
+            "named " + provider.named);
+      }
     }
-    provider.assertNoDiscoveryOf("$");
-    provider.assertNoDiscoveryOf("outer_src");
+    // only the declared tables' catalog and namespace may be discovered
+    for (String call : provider.discovered) {
+      assertTrue(call.equals("getCatalogNames") || call.equals("getNamespaces oh") || call.endsWith(" oh [db1]"),
+          "discovered " + provider.discovered);
+    }
     assertEquals(new HashSet<>(mapped), new HashSet<>(Arrays.asList(member, connections)), trino);
     assertEquals(provider.reads(member), 1, trino);
     assertEquals(provider.reads(connections), 1, trino);
