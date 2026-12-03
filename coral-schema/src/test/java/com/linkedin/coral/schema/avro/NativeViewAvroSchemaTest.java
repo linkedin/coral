@@ -9,13 +9,18 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import org.apache.avro.Schema;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.common.catalog.TableType;
+import com.linkedin.coral.common.types.CoralDataType;
+import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
 
@@ -234,6 +239,46 @@ public class NativeViewAvroSchemaTest {
     assertEquals(fieldType(schema, "w").getType(), Schema.Type.DOUBLE);
   }
 
+  private static final String RIGHT_PARTNER_AVRO = "{\"type\":\"record\",\"name\":\"right_t\",\"namespace\":\"db1\","
+      + "\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"x\",\"type\":[\"int\"]}]}";
+
+  /** A right table whose required x carries the single-branch partner Avro union ["int"]. */
+  private static NativeViewTestCatalog providerWithPartnerUnion() {
+    CoralObjectId right = id("oh", "db1", "right_t");
+    NativeViewTestCatalog provider = provider("id:int not null");
+    provider.put(right, new PartnerAvroTable(struct("id:int not null", "x:int not null"),
+        Collections.singletonMap("avro.schema.literal", RIGHT_PARTNER_AVRO)));
+    return provider;
+  }
+
+  /** Control: through an inner join the partner union stays non-null. */
+  @Test
+  public void testInnerJoinKeepsPartnerUnion() {
+    NativeCoralView root =
+        localView(ROOT, "SELECT l.id, r.x FROM base l JOIN right_t r ON l.id = r.id", struct("id:int", "x:int"));
+
+    Schema x = infer(providerWithPartnerUnion(), root).getField("x").schema();
+
+    assertFalse(isNullable(x), x.toString());
+    assertEquals(nonNull(x).getType(), Schema.Type.INT);
+  }
+
+  /** Through a LEFT JOIN, null is added to the partner union's branches, never as a nested union. */
+  @Test
+  public void testLeftJoinAddsNullToPartnerUnionWithoutNesting() {
+    NativeCoralView root =
+        localView(ROOT, "SELECT l.id, r.x FROM base l LEFT JOIN right_t r ON l.id = r.id", struct("id:int", "x:int"));
+
+    Schema x = infer(providerWithPartnerUnion(), root).getField("x").schema();
+
+    assertEquals(x.getType(), Schema.Type.UNION, x.toString());
+    for (Schema branch : x.getTypes()) {
+      assertNotEquals(branch.getType(), Schema.Type.UNION, x.toString());
+    }
+    assertTrue(isNullable(x), x.toString());
+    assertEquals(nonNull(x).getType(), Schema.Type.INT);
+  }
+
   @Test
   public void testInferenceUsesCapturesOnly() {
     NativeViewTestCatalog provider = provider("x:int");
@@ -245,5 +290,36 @@ public class NativeViewAvroSchemaTest {
     assertEquals(provider.reads(ROOT), 0);
     assertEquals(provider.reads(CHILD), 1);
     assertEquals(provider.reads(BASE), 1);
+  }
+
+  /** A metadata-only physical table with partner Avro in its properties. */
+  private static final class PartnerAvroTable implements CoralTable {
+    private final StructType schema;
+    private final Map<String, String> properties;
+
+    private PartnerAvroTable(StructType schema, Map<String, String> properties) {
+      this.schema = schema;
+      this.properties = properties;
+    }
+
+    @Override
+    public String name() {
+      return "db1.right_t";
+    }
+
+    @Override
+    public Map<String, String> properties() {
+      return properties;
+    }
+
+    @Override
+    public TableType tableType() {
+      return TableType.TABLE;
+    }
+
+    @Override
+    public CoralDataType getSchema() {
+      return schema;
+    }
   }
 }

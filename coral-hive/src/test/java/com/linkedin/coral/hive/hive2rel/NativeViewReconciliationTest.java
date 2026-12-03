@@ -6,6 +6,7 @@
 package com.linkedin.coral.hive.hive2rel;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import org.apache.calcite.plan.RelOptUtil;
@@ -19,6 +20,9 @@ import org.testng.annotations.Test;
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.common.types.CoralDataType;
+import com.linkedin.coral.common.types.CoralTypeKind;
+import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.common.types.StructType;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
@@ -345,13 +349,45 @@ public class NativeViewReconciliationTest {
         { "struct<c:double,a:int>", OLD_INFO },
 
         // removal inside an array element
-        { "array<struct<a:int>>", "array<" + OLD_INFO + ">" } };
+        { "array<struct<a:int>>", "array<" + OLD_INFO + ">" },
+
+        // added fields that differ only by case are ambiguous under case-insensitive naming
+        { "struct<a:int,B:string,b:string,c:double>", OLD_INFO } };
   }
 
   @Test(dataProvider = "incompatibleNestedChanges")
   public void testIncompatibleNestedChangesFailClosed(String baseType, String storedType) {
     NativeCoralView root = localView(ROOT, "SELECT id, info FROM base", struct("id:int", "info:" + storedType));
     assertFailure(expandFailure(provider("id:int", "info:" + baseType), root), UNSUPPORTED, RECONCILE, ROOT);
+  }
+
+  /** A stored column of a type Coral does not support cannot be bound, not even to a NULL literal. */
+  @Test
+  public void testNullCannotBindToAnUnsupportedStoredType() {
+    CoralDataType unsupported = new CoralDataType() {
+      @Override
+      public CoralTypeKind getKind() {
+        return CoralTypeKind.TIME;
+      }
+
+      @Override
+      public boolean isNullable() {
+        return true;
+      }
+    };
+    NativeCoralView root = localView(ROOT, "SELECT NULL AS a FROM base",
+        StructType.of(Collections.singletonList(StructField.of("a", unsupported)), true));
+
+    assertFailure(expandFailure(provider("x:int"), root), UNSUPPORTED, RECONCILE, ROOT);
+  }
+
+  /** Control: NULL becomes a typed nullable expression for a supported stored type. */
+  @Test
+  public void testNullBindsToASupportedStoredType() {
+    RelNode rel = expand(provider("x:int"), localView(ROOT, "SELECT NULL AS a FROM base", struct("a:int")));
+
+    assertFields(rel, "a", "INTEGER");
+    assertTrue(rel.getRowType().getFieldList().get(0).getType().isNullable());
   }
 
   /**
