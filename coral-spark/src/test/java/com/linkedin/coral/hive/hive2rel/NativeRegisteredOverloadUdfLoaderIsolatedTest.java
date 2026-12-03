@@ -22,12 +22,16 @@ import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.runtime.CalciteContextException;
+import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlOperandTypeChecker;
 import org.apache.calcite.sql.type.SqlReturnTypeInference;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.util.SqlBasicVisitor;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -40,6 +44,7 @@ import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunctio
 import com.linkedin.coral.spark.CoralSpark;
 import com.linkedin.coral.spark.SparkViewExpansion;
 import com.linkedin.coral.spark.containers.SparkUDFInfo;
+import com.linkedin.coral.trino.rel2trino.DataTypeDerivedSqlCallConverter;
 import com.linkedin.coral.trino.rel2trino.RelToTrinoConverter;
 import com.linkedin.coral.trino.rel2trino.TrinoUdfRequirement;
 import com.linkedin.coral.trino.rel2trino.TrinoViewTranslation;
@@ -480,5 +485,191 @@ public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
     assertFailure(e, TRANSLATION, TRANSLATE, ROOT);
     assertTrue(e.getMessage().contains("incompatible requirements"), e.getMessage());
     assertTrue(e.getMessage().contains(trinoName), e.getMessage());
+  }
+
+  private static int groupCount(RelNode rel) {
+    RelNode node = rel;
+    while (!(node instanceof Aggregate)) {
+      assertFalse(node.getInputs().isEmpty(), "no grouping in " + RelOptUtil.toString(rel));
+      node = node.getInput(0);
+    }
+    return ((Aggregate) node).getGroupCount();
+  }
+
+  private static final CoralViewUdf ALIAS_A = CoralViewUdf.of("alias_a", SINGLE, COORDINATES);
+  private static final CoralViewUdf ALIAS_B = CoralViewUdf.of("alias_b", SINGLE, OTHER_COORDINATES);
+
+  @DataProvider(name = "groupedSingleCandidateDeclarations")
+  public Object[][] groupedSingleCandidateDeclarations() {
+    String grouped = "SELECT alias_a(x) AS a, alias_b(x) AS b FROM base GROUP BY alias_a(x), alias_b(x)";
+    return new Object[][] { { grouped, "a:int;b:int", OTHER_COORDINATES }, { "SELECT alias_b(x) AS b, alias_a(x) AS a FROM base GROUP BY alias_b(x), alias_a(x)", "b:int;a:int", OTHER_COORDINATES },
+
+        // coordinates that differ only by case are different declarations too
+        { grouped, "a:int;b:int", Collections.singletonList("ivy://com.example:SYNTHETIC-OVERLOAD:1.0") } };
+  }
+
+  /**
+   * Two declarations of a class registered with one candidate, with different coordinates, stay two group keys and two
+   * unequal calls of that candidate, each output with its own declaration: Spark requires each, and Trino, which emits
+   * both under one function name, fails on their incompatible requirements.
+   */
+  @Test(dataProvider = "groupedSingleCandidateDeclarations")
+  public void testGroupedDeclarationsOfOneRegisteredCandidateStayDistinct(String sql, String stored,
+      List<String> bCoordinates) {
+    CoralViewUdf[] udfs = { ALIAS_A, CoralViewUdf.of("alias_b", SINGLE, bCoordinates) };
+    boolean aFirst = stored.startsWith("a");
+
+    RelNode rel = expand(sql, stored, udfs);
+    assertEquals(groupCount(rel), 2, RelOptUtil.toString(rel));
+    assertDeclaredCall(rel, aFirst ? 0 : 1, "alias_a", SINGLE, COORDINATES, SINGLE_CHECKER, SINGLE_RETURN, 1,
+        SqlTypeName.INTEGER);
+    assertDeclaredCall(rel, aFirst ? 1 : 0, "alias_b", SINGLE, bCoordinates, SINGLE_CHECKER, SINGLE_RETURN, 1,
+        SqlTypeName.INTEGER);
+    assertNotEquals(callOf(rel, 0), callOf(rel, 1), RelOptUtil.toString(rel));
+
+    SparkViewExpansion spark = emit(sql, stored, NativeRegisteredOverloadUdfLoaderIsolatedTest::spark, udfs).output;
+    assertEquals(count(spark.getSql(), "alias_a(base.x) a"), 1, spark.getSql());
+    assertEquals(count(spark.getSql(), "alias_b(base.x) b"), 1, spark.getSql());
+    List<SparkUDFInfo> requirements = fixtureRequirements(spark);
+    assertEquals(requirements.size(), 2, String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement(SINGLE, "alias_a", COORDINATES)), String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement(SINGLE, "alias_b", bCoordinates)), String.valueOf(requirements));
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> emit(sql, stored, NativeRegisteredOverloadUdfLoaderIsolatedTest::trino, udfs));
+    assertFailure(e, TRANSLATION, TRANSLATE, ROOT);
+    assertTrue(e.getMessage().contains("incompatible requirements"), e.getMessage());
+    assertTrue(e.getMessage().contains("single_overload_udf"), e.getMessage());
+  }
+
+  /** Projecting only the second of two grouped declarations of one registered candidate keeps that declaration. */
+  @Test
+  public void testProjectedSecondGroupedRegisteredDeclarationIsKept() {
+    String sql = "SELECT alias_b(x) AS b FROM base GROUP BY alias_a(x), alias_b(x)";
+
+    RelNode rel = expand(sql, "b:int", ALIAS_A, ALIAS_B);
+    assertEquals(groupCount(rel), 2, RelOptUtil.toString(rel));
+    assertDeclaredCall(rel, 0, "alias_b", SINGLE, OTHER_COORDINATES, SINGLE_CHECKER, SINGLE_RETURN, 1,
+        SqlTypeName.INTEGER);
+
+    SparkViewExpansion spark =
+        emit(sql, "b:int", NativeRegisteredOverloadUdfLoaderIsolatedTest::spark, ALIAS_A, ALIAS_B).output;
+    assertEquals(count(spark.getSql(), "alias_b(base.x) b"), 1, spark.getSql());
+    List<SparkUDFInfo> requirements = fixtureRequirements(spark);
+    assertEquals(requirements.size(), 2, String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement(SINGLE, "alias_b", OTHER_COORDINATES)),
+        String.valueOf(requirements));
+  }
+
+  @DataProvider(name = "repeatedRegisteredDeclaration")
+  public Object[][] repeatedRegisteredDeclaration() {
+    return new Object[][] { { "SELECT alias_a(x) AS a, alias_a(x) AS b FROM base GROUP BY alias_a(x), alias_a(x)" },
+
+        // matched case-insensitively
+        { "SELECT alias_a(x) AS a, ALIAS_A(x) AS b FROM base GROUP BY Alias_A(x)" } };
+  }
+
+  /**
+   * Control: calls of one declaration of a registered candidate on the same operand, however the name is spelled, are
+   * one group key, and each emitter requires the declaration once.
+   */
+  @Test(dataProvider = "repeatedRegisteredDeclaration")
+  public void testRepeatedRegisteredDeclarationSharesItsGroupKey(String sql) {
+    RelNode rel = expand(sql, "a:int;b:int", ALIAS_A, ALIAS_B);
+    String plan = RelOptUtil.toString(rel);
+    assertEquals(groupCount(rel), 1, plan);
+    for (int i = 0; i < 2; i++) {
+      RexCall call = callOf(rel, i);
+      assertTrue(call.getOperator() instanceof VersionedSqlUserDefinedFunction, plan);
+      VersionedSqlUserDefinedFunction udf = (VersionedSqlUserDefinedFunction) call.getOperator();
+      // a registered call keeps the spelling it was called with
+      assertTrue(udf.getOriginalViewTextFunctionName().equalsIgnoreCase("alias_a"), plan);
+      assertEquals(udf.getIvyDependencies(), COORDINATES, plan);
+      assertSame(udf.getOperandTypeChecker(), SINGLE_CHECKER, plan);
+      assertEquals(call.getType().getSqlTypeName(), SqlTypeName.INTEGER, plan);
+    }
+
+    SparkViewExpansion spark =
+        emit(sql, "a:int;b:int", NativeRegisteredOverloadUdfLoaderIsolatedTest::spark, ALIAS_A, ALIAS_B).output;
+    List<SparkUDFInfo> requirements = fixtureRequirements(spark);
+    assertEquals(requirements.size(), 1, String.valueOf(requirements));
+    assertTrue(requirements.get(0).getFunctionName().equalsIgnoreCase("alias_a"), String.valueOf(requirements));
+    assertEquals(requirements.get(0).getArtifactoryUrls(), Collections.singletonList(URI.create(COORDINATES.get(0))));
+    TrinoViewTranslation trino =
+        emit(sql, "a:int;b:int", NativeRegisteredOverloadUdfLoaderIsolatedTest::trino, ALIAS_A, ALIAS_B).output;
+    assertEquals(trino.getUdfs(),
+        Collections.singletonList(new TrinoUdfRequirement("single_overload_udf", SINGLE, COORDINATES)));
+  }
+
+  private static final String HAVING_B = " FROM base GROUP BY alias_a(x), alias_b(x) HAVING alias_b(x) > 0";
+
+  /**
+   * A HAVING condition on the second of two grouped declarations of one registered candidate is validated against its
+   * own group key, also by Spark's generated validation of an extract_union over the grouped result.
+   */
+  @Test
+  public void testHavingOnSecondGroupedRegisteredDeclarationInSpark() {
+    String sql = "SELECT extract_union(named_struct('tag', 0, 'field0', b)) AS b FROM (SELECT alias_b(x) AS b"
+        + HAVING_B + ") t";
+
+    RelNode rel = expand(sql, "b:struct<tag_0:int>", ALIAS_A, ALIAS_B);
+    assertEquals(groupCount(rel), 2, RelOptUtil.toString(rel));
+    Emitted<SparkViewExpansion> emitted =
+        emit(sql, "b:struct<tag_0:int>", NativeRegisteredOverloadUdfLoaderIsolatedTest::spark, ALIAS_A, ALIAS_B);
+    String spark = emitted.output.getSql();
+    assertTrue(emitted.candidates > 0, "no generated candidate was validated");
+    assertEquals(count(spark, "coalesce_struct(named_struct('tag', 0, 'field0', alias_b(base.x)), 'uniontype<int>') b"),
+        1, spark);
+    List<SparkUDFInfo> requirements = fixtureRequirements(emitted.output);
+    assertEquals(requirements.size(), 2, String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement(SINGLE, "alias_b", OTHER_COORDINATES)),
+        String.valueOf(requirements));
+  }
+
+  /** The Trino type-derived rewrite of the bound plan, before its operators are lowered and registered. */
+  private static SqlNode trinoTypeDerived(NativeViewResolution request) {
+    SqlNode sql =
+        new NativeEmitterUdfLoaderIsolatedTest.CanonicalScanSqlConverter(request).convertToSqlNode(request.expand());
+    return sql.accept(new DataTypeDerivedSqlCallConverter(request.newSourceValidation(), sql, ROOT));
+  }
+
+  /** The declarations of the declared calls among the operands of the single concat in {@code sql}. */
+  private static List<String> concatDeclarations(SqlNode sql) {
+    List<SqlCall> concats = new ArrayList<>();
+    sql.accept(new SqlBasicVisitor<Void>() {
+      @Override
+      public Void visit(SqlCall call) {
+        if (call.getOperator().getName().equalsIgnoreCase("concat")) {
+          concats.add(call);
+        }
+        return super.visit(call);
+      }
+    });
+    assertEquals(concats.size(), 1, String.valueOf(sql));
+    List<String> declarations = new ArrayList<>();
+    for (SqlNode operand : concats.get(0).getOperandList()) {
+      SqlNode call = operand.getKind() == SqlKind.CAST ? ((SqlCall) operand).operand(0) : operand;
+      if (call instanceof SqlCall && ((SqlCall) call).getOperator() instanceof VersionedSqlUserDefinedFunction) {
+        VersionedSqlUserDefinedFunction udf = (VersionedSqlUserDefinedFunction) ((SqlCall) call).getOperator();
+        declarations.add(udf.getOriginalViewTextFunctionName() + " " + udf.getIvyDependencies());
+      }
+    }
+    return declarations;
+  }
+
+  /**
+   * A HAVING condition on the second of two grouped declarations of one registered candidate is validated against its
+   * own group key, also by Trino's generated validation, which casts that declaration's call for concat before the
+   * shared function name is registered.
+   */
+  @Test
+  public void testHavingOnSecondGroupedRegisteredDeclarationInTrinoTypeDerivation() {
+    String sql = "SELECT concat(alias_b(x), 'k') AS b" + HAVING_B;
+
+    Emitted<SqlNode> emitted =
+        emit(sql, "b:string", NativeRegisteredOverloadUdfLoaderIsolatedTest::trinoTypeDerived, ALIAS_A, ALIAS_B);
+    assertTrue(emitted.candidates > 0, "no generated candidate was validated");
+    assertEquals(concatDeclarations(emitted.output), Collections.singletonList("alias_b " + OTHER_COORDINATES),
+        String.valueOf(emitted.output));
   }
 }
