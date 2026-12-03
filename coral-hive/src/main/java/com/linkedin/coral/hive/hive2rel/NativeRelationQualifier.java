@@ -55,6 +55,8 @@ final class NativeRelationQualifier {
   private final NativeViewScope scope;
   private final List<Occurrence> occurrences = new ArrayList<>();
   private final List<Frame> frames = new ArrayList<>();
+  private final List<AliasInput> aliasInputs = new ArrayList<>();
+  private final Map<SqlNode, NativeViewScope.Transport> transports = new IdentityHashMap<>();
   private final Set<String> allNames = new HashSet<>();
 
   /**
@@ -94,6 +96,26 @@ final class NativeRelationQualifier {
         occurrence.wrap(occurrence.alias);
       }
     }
+    for (AliasInput input : aliasInputs) {
+      // The input is registered, not the shared declaration of a common table expression, and only its alias operand
+      // changes, so a list of column aliases that follows stays as written. A name shared inside the block is not
+      // relabeled: that duplicate stays invalid.
+      if (input.frame.descendantNames.contains(lower(input.alias))
+          && input.frame.nameCounts.get(lower(input.alias)) == 1) {
+        int n = 0;
+        String alias;
+        do {
+          alias = input.alias + "$" + (++n);
+        } while (!allNames.add(lower(alias)));
+        input.as.setOperand(1, new SqlIdentifier(alias, SqlParserPos.ZERO));
+        transports.put(input.declaration, new NativeViewScope.Transport(input.alias, alias));
+      }
+    }
+  }
+
+  /** The derived and common table expression inputs whose registered alias differs from the one written. */
+  Map<SqlNode, NativeViewScope.Transport> transports() {
+    return transports;
   }
 
   /** The catalog relations the definition reads, keyed by the identity of their relation node. */
@@ -251,6 +273,7 @@ final class NativeRelationQualifier {
         String declared = declared(relation, commonTableExpressions);
         if (declared != null) {
           relation.setNames(ImmutableList.of(declared), null);
+          registerAliasInput(frame, operand, as, alias);
         } else {
           List<String> authored = ImmutableList.copyOf(relation.names);
           CoralObjectId id = qualifyRelation(relation);
@@ -262,10 +285,32 @@ final class NativeRelationQualifier {
           }
         }
       } else {
+        registerAliasInput(frame, operand, as, alias);
         bodies.add(() -> visit(operand, commonTableExpressions, frame));
       }
     } else {
       bodies.add(() -> visit(from, commonTableExpressions, frame));
+    }
+  }
+
+  /** A derived table or common table expression input that an explicit alias names, not a catalog relation. */
+  private void registerAliasInput(Frame frame, SqlNode declaration, SqlBasicCall as, String alias) {
+    if (alias != null) {
+      aliasInputs.add(new AliasInput(frame, declaration, as, alias));
+    }
+  }
+
+  private static final class AliasInput {
+    final Frame frame;
+    final SqlNode declaration;
+    final SqlBasicCall as;
+    final String alias;
+
+    AliasInput(Frame frame, SqlNode declaration, SqlBasicCall as, String alias) {
+      this.frame = frame;
+      this.declaration = declaration;
+      this.as = as;
+      this.alias = alias;
     }
   }
 

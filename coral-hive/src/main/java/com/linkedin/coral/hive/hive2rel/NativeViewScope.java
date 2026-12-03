@@ -68,6 +68,7 @@ final class NativeViewScope implements AutoCloseable {
   private final HiveSqlToRelConverter converter;
   private final ParseTreeBuilder parseTreeBuilder;
   private Map<SqlNode, VisibleRelation> relations = new IdentityHashMap<>();
+  private Map<SqlNode, Transport> transports = new IdentityHashMap<>();
 
   /**
    * @param viewId the view whose definition this scope serves
@@ -115,6 +116,7 @@ final class NativeViewScope implements AutoCloseable {
     NativeRelationQualifier qualifier = new NativeRelationQualifier(this);
     qualifier.qualify(sqlNode);
     relations = qualifier.relations();
+    transports = qualifier.transports();
     return sqlNode;
   }
 
@@ -219,6 +221,25 @@ final class NativeViewScope implements AutoCloseable {
   /** The names that the physical relation {@code id}, declared by this definition, is bound under in validation. */
   List<String> handleNames(CoralObjectId id) {
     return ImmutableList.of(NativeCalciteSchemas.HANDLE_SCHEMA, request.registerHandle(id));
+  }
+
+  /**
+   * A derived table or common table expression input whose alias was changed for registration because a nested block
+   * declares the same name again: the name as written, and the one the validator registers it under.
+   */
+  static final class Transport {
+    final String authored;
+    final String registered;
+
+    Transport(String authored, String registered) {
+      this.authored = authored;
+      this.registered = registered;
+    }
+  }
+
+  /** The transport of the input that a declaration node stands for, or null if it was not renamed. */
+  Transport transportOf(SqlNode node) {
+    return transports.get(node);
   }
 
   /** The catalog relation that a relation node of the definition declares, or null if it declares none. */

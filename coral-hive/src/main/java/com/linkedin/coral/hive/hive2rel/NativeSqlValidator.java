@@ -203,6 +203,11 @@ final class NativeSqlValidator extends HiveSqlValidator {
       List<NativeViewScope.VisibleRelation> physical = new ArrayList<>();
       List<String> claimed = new ArrayList<>();
       for (SqlValidatorNamespace input : inputs.getChildren()) {
+        NativeViewScope.Transport transport = scope.transportOf(declarationOf(input));
+        if (transport != null && matcher.matches(transport.authored, first)) {
+          // A derived or common table expression input that was registered under another name than the one written.
+          claimed.add(transport.registered);
+        }
         NativeViewScope.VisibleRelation relation = scope.relationOf(declarationOf(input));
         if (relation != null) {
           physical.add(relation);
