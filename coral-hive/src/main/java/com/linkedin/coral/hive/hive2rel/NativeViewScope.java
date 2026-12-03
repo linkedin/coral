@@ -267,6 +267,10 @@ final class NativeViewScope implements AutoCloseable {
     return complete;
   }
 
+  boolean isAmbiguousCatalogName(String name) {
+    return request.isAmbiguousCatalogName(name);
+  }
+
   boolean isCatalogName(String name) {
     return request.isCatalogName(name);
   }

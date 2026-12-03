@@ -435,6 +435,11 @@ public final class NativeViewResolution implements AutoCloseable {
     return candidates.isEmpty() ? name : candidates.iterator().next();
   }
 
+  /** True if {@code name} matches several catalogs case-insensitively and none exactly. */
+  boolean isAmbiguousCatalogName(String name) {
+    return catalogCandidates(name).size() > 1;
+  }
+
   /** True if {@code name} matches some recognized catalog, exactly or case-insensitively. */
   boolean isCatalogName(String name) {
     return !catalogCandidates(name).isEmpty();

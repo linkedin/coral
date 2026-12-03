@@ -193,6 +193,8 @@ final class NativeSqlValidator extends HiveSqlValidator {
     SqlNameMatcher matcher = getCatalogReader().nameMatcher();
     String first = names.get(0);
     int longest = star ? parts : parts - 1;
+    // An ambiguous catalog is never read as a namespace of the default catalog, nor offered to the provider.
+    boolean ambiguousCatalog = physicalPath && scope.isAmbiguousCatalogName(first);
     CoralObjectId[] targets = new CoralObjectId[longest + 1];
     NativeViewResolution.NamedRelation[] named = new NativeViewResolution.NamedRelation[longest + 1];
     for (SqlValidatorScope frame = sqlScope; frame != null; frame = parentOf(frame)) {
@@ -241,7 +243,7 @@ final class NativeSqlValidator extends HiveSqlValidator {
         lexical.addAll(names);
         return new BoundIdentifier(ImmutableList.copyOf(lexical), identifier.getParserPosition());
       }
-      if (!physicalPath) {
+      if (!physicalPath || ambiguousCatalog) {
         continue;
       }
       physical.removeIf(relation -> relation.explicitAlias);
@@ -297,7 +299,7 @@ final class NativeSqlValidator extends HiveSqlValidator {
       }
     }
     // A path that names no input of the scope is never left for Calcite to look up as a relation.
-    if (physicalPath && (longest >= 2 && scope.isCatalogName(first) || star)) {
+    if (ambiguousCatalog || physicalPath && (longest >= 2 && scope.isCatalogName(first) || star)) {
       throw notFound(identifier);
     }
     return identifier;
