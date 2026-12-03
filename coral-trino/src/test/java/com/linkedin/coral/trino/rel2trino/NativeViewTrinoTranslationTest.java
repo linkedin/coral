@@ -1610,6 +1610,77 @@ public class NativeViewTrinoTranslationTest {
     }
   }
 
+  @DataProvider(name = "shadowedDerivedOuterAliases")
+  public Object[][] shadowedDerivedOuterAliases() {
+    String derived = "SELECT a.id AS v FROM (SELECT id, s FROM db1.member) AS a WHERE EXISTS (SELECT 1 FROM "
+        + "db1.connections AS ";
+    String cte = "WITH outer_src AS (SELECT id, s FROM db1.member) SELECT a.id AS v FROM outer_src AS a WHERE EXISTS "
+        + "(SELECT 1 FROM db1.connections AS ";
+    List<Object[]> rows = new ArrayList<>();
+    for (String outer : new String[] { derived, cte }) {
+      rows.add(new Object[] { outer + "a WHERE s.f = 1)", "member:struct<urn:string>", true, false });
+      rows.add(new Object[] { outer + "a WHERE s.F = 1)", "member:struct<urn:string>", true, false });
+      rows.add(new Object[] { outer + "a WHERE s.f = 1 AND a.owner_id = 1)", "member:struct<urn:string>", true, true });
+      rows.add(new Object[] { outer + "q WHERE s.f = 1)", "member:struct<urn:string>", true, false });
+      rows.add(new Object[] { outer + "a WHERE s.f = 1)", "s:struct<f:bigint>", false, false });
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  /**
+   * An outer derived or CTE input whose alias an inner input reuses keeps its struct field in translation: the one
+   * s.f comparison reads the outer input, not the connections scan, inner references stay on connections, no generated
+   * name reaches the provider, the same-named catalog table outer_src is never read, and the mapper sees only the two
+   * actual tables. A local s is uncorrelated and runs: over member s.f {1, 0} and connections s.f {0}, no row.
+   */
+  @Test(dataProvider = "shadowedDerivedOuterAliases")
+  public void testFieldOfAShadowedDerivedOuterAliasTranslatesAgainstItsOwner(String sql, String innerColumn,
+      boolean outerField, boolean innerOwner) throws Exception {
+    CoralObjectId member = id("oh", "db1", "member");
+    CoralObjectId connections = id("oh", "db1", "connections");
+    CoralObjectId decoy = id("oh", "db1", "outer_src");
+    LabelRejectingCatalog provider = new LabelRejectingCatalog();
+    provider.put(member, table(member, "id:bigint", "s:struct<f:bigint>"))
+        .put(connections, table(connections, "owner_id:bigint", innerColumn))
+        .put(decoy, table(decoy, "id:bigint", "s:struct<f:bigint>"))
+        .failOn(decoy, new IllegalStateException("sentinel: the CTE must win over the catalog table"));
+    List<CoralObjectId> mapped = new ArrayList<>();
+    String trino = translate(provider, localView(ROOT, sql, struct("v:bigint")), source -> {
+      mapped.add(source);
+      return Optional.of(id("trino", source.getNamespace().get(0), source.getName()));
+    }).getSql();
+
+    assertEquals(provider.generatedNames, Collections.emptyList(), trino);
+    assertEquals(new HashSet<>(mapped), new HashSet<>(Arrays.asList(member, connections)), trino);
+    assertEquals(provider.reads(member), 1, trino);
+    assertEquals(provider.reads(connections), 1, trino);
+    assertEquals(provider.reads(decoy), 0, trino);
+    String innerAlias = scanAlias(trino, "connections");
+    Matcher comparison = Pattern.compile("(\"[^\"]+\")\\.\"s\"\\.\"f\" = 1").matcher(trino);
+    assertTrue(comparison.find(), trino);
+    if (outerField) {
+      assertNotEquals(comparison.group(1), innerAlias, trino);
+    } else {
+      assertEquals(comparison.group(1), innerAlias, trino);
+    }
+    assertFalse(comparison.find(), trino);
+    if (innerOwner) {
+      assertEquals(count(trino, Pattern.quote(innerAlias + ".\"owner_id\" = 1")), 1, trino);
+    }
+    if (!outerField) {
+      Map<List<String>, EmittedTrinoSqlRunner.Table> tables = new HashMap<>();
+      tables.put(Arrays.asList("trino", "db1", "member"),
+          new EmittedTrinoSqlRunner.Table(factory -> factory.builder().add("id", SqlTypeName.BIGINT)
+              .add("s", ((org.apache.calcite.adapter.java.JavaTypeFactory) factory).createStructType(FLong.class))
+              .build(), Arrays.asList(new Object[] { 1L, new FLong(1L) }, new Object[] { 2L, new FLong(0L) })));
+      tables.put(Arrays.asList("trino", "db1", "connections"),
+          new EmittedTrinoSqlRunner.Table(factory -> factory.builder().add("owner_id", SqlTypeName.BIGINT)
+              .add("s", ((org.apache.calcite.adapter.java.JavaTypeFactory) factory).createStructType(FLong.class))
+              .build(), Collections.singletonList(new Object[] { 1L, new FLong(0L) })));
+      assertEquals(EmittedTrinoSqlRunner.runTyped(trino, tables), Collections.emptyList(), trino);
+    }
+  }
+
   /** The alias of the single scan of trino.db1.<name> in emitted SQL. */
   private static String scanAlias(String trino, String name) {
     Matcher scan = Pattern.compile("\"trino\"\\.\"db1\"\\.\"" + name + "\" AS (\"[^\"]+\")").matcher(trino);

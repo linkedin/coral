@@ -2047,6 +2047,86 @@ public class NativeViewExpansionTest {
     assertEquals(provider.totalReads(), provider.reads(MEMBER) + provider.reads(CONNECTIONS));
   }
 
+  private static final CoralObjectId OUTER_SRC_DECOY = id("oh", "db1", "outer_src");
+  private static final String DERIVED_OUTER = "SELECT a.id AS v FROM (SELECT id, s FROM db1.member) AS a WHERE EXISTS ";
+  private static final String CTE_OUTER =
+      "WITH outer_src AS (SELECT id, s FROM db1.member) SELECT a.id AS v FROM outer_src AS a WHERE EXISTS ";
+
+  @DataProvider(name = "shadowedDerivedOuterAliases")
+  public Object[][] shadowedDerivedOuterAliases() {
+    String outerStruct = "(?s).*=\\(\\$cor\\d+\\.s\\.f, 1\\).*";
+    List<Object[]> rows = new ArrayList<>();
+    for (String outer : new String[] { DERIVED_OUTER, CTE_OUTER }) {
+      // the inner alias a hides an outer derived or CTE input a, but only the outer input has s
+      rows.add(new Object[] { outer
+          + "(SELECT 1 FROM db1.connections AS a WHERE s.f = 1)", "member:struct<urn:string>", outerStruct });
+      rows.add(new Object[] { outer
+          + "(SELECT 1 FROM db1.connections AS a WHERE s.F = 1)", "member:struct<urn:string>", outerStruct });
+      // an authored inner a.owner_id stays local beside the outer s.f
+      rows.add(new Object[] { outer
+          + "(SELECT 1 FROM db1.connections AS a WHERE s.f = 1 AND a.owner_id = 1)", "member:struct<urn:string>", outerStruct });
+      // controls: an inner alias that does not shadow the outer one
+      rows.add(new Object[] { outer
+          + "(SELECT 1 FROM db1.connections AS q WHERE s.f = 1)", "member:struct<urn:string>", outerStruct });
+      rows.add(new Object[] { outer
+          + "(SELECT 1 FROM db1.connections AS q WHERE s.F = 1)", "member:struct<urn:string>", outerStruct });
+      // when the inner a has its own s, s.f is local and nothing is correlated
+      rows.add(
+          new Object[] { outer + "(SELECT 1 FROM db1.connections AS a WHERE s.f = 1)", "s:struct<f:bigint>", null });
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  /**
+   * An unqualified struct field owned only by an outer derived or CTE input stays bound to it when an inner input reuses
+   * its alias. A CTE wins over the same-named catalog table oh.db1.outer_src, which is never read, and only the two
+   * actual tables are read, once each.
+   */
+  @Test(dataProvider = "shadowedDerivedOuterAliases")
+  public void testFieldOfAShadowedDerivedOuterAliasKeepsItsOwner(String sql, String innerColumn, String correlation)
+      throws Exception {
+    NativeViewTestCatalog provider = memberAndConnections(innerColumn);
+    provider.put(OUTER_SRC_DECOY, table(OUTER_SRC_DECOY, "id:bigint", "s:struct<f:bigint>")).failOn(OUTER_SRC_DECOY,
+        new IllegalStateException("sentinel: the CTE must win over the catalog table"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:bigint")))) {
+      RelNode rel = request.expand();
+      String plan = RelOptUtil.toString(rel);
+      assertEquals(scanIds(request, rel), Arrays.asList(MEMBER, CONNECTIONS), plan);
+      if (correlation != null) {
+        assertTrue(plan.matches(correlation), plan);
+        assertFalse(plan.contains(".owner_id"), plan);
+      } else {
+        assertFalse(plan.contains("$cor"), plan);
+      }
+    }
+    assertEquals(provider.reads(MEMBER), 1, sql);
+    assertEquals(provider.reads(CONNECTIONS), 1, sql);
+    assertEquals(provider.reads(OUTER_SRC_DECOY), 0, sql);
+    assertEquals(provider.totalReads(), 2, sql);
+  }
+
+  @DataProvider(name = "derivedOuterForms")
+  public Object[][] derivedOuterForms() {
+    return new Object[][] { { DERIVED_OUTER }, { CTE_OUTER } };
+  }
+
+  /** An authored inner a.s.f names the inner a, which has no s; it does not fall back to an outer derived or CTE a. */
+  @Test(dataProvider = "derivedOuterForms")
+  public void testQualifiedFieldOfAnInnerAliasShadowingADerivedInputDoesNotFallBack(String outer) {
+    NativeViewTestCatalog provider = memberAndConnections("member:struct<urn:string>");
+    CoralObjectId root = id("oh", "db1", "root");
+    String sql = outer + "(SELECT 1 FROM db1.connections AS a WHERE a.s.f = 1)";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:bigint")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+    assertEquals(provider.totalReads(), provider.reads(MEMBER) + provider.reads(CONNECTIONS));
+  }
+
   private static final CoralObjectId ADAPTER_ROOT = id("oh", "db1", "root");
   private static final CoralObjectId ADAPTER_CHILD = id("oh", "db1", "child");
   private static final CoralObjectId ADAPTER_BASE = id("oh", "db2", "base");
