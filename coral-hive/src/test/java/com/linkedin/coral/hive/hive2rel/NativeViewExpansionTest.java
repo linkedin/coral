@@ -907,23 +907,35 @@ public class NativeViewExpansionTest {
 
   @DataProvider(name = "canonicalizedImplicitAliases")
   public Object[][] canonicalizedImplicitAliases() {
-    return new Object[][] { { "SELECT base_alias.x FROM base_alias" }, { "SELECT base_alias.* FROM base_alias" },
+    return new Object[][] {
+        // the authored implicit name
+        { "SELECT base_alias.x FROM base_alias" }, { "SELECT base_alias.* FROM base_alias" },
 
         { "SELECT db1.base_alias.x FROM db1.base_alias" },
+
+        // a namespace- or catalog-qualified path to the same canonical identity
+        { "SELECT db1.base.x FROM base_alias" }, { "SELECT oh.db1.base.x FROM base_alias" },
 
         // control: an explicit alias
         { "SELECT b.x FROM base_alias b" } };
   }
 
+  /** A provider that canonicalizes base_alias to oh.db1.base. */
+  private static NativeViewTestCatalog providerWithCanonicalAlias() {
+    CoralObjectId base = id("oh", "db1", "base");
+    return new NativeViewTestCatalog().canonicalizeWith(id -> "base_alias".equals(id.getName()) ? base : id).put(base,
+        table(base, "x:int"));
+  }
+
   /**
-   * The provider canonicalizes base_alias to base. The relation is still visible under its authored implicit name
-   * base_alias, so qualified columns and stars bind to it, and only the canonical identity is read.
+   * The provider canonicalizes base_alias to base. The relation is visible under its authored implicit name
+   * base_alias, and a physical qualifier that resolves to the same canonical identity also binds to it; only the
+   * canonical identity is read.
    */
   @Test(dataProvider = "canonicalizedImplicitAliases")
   public void testCanonicalizedRelationKeepsItsAuthoredImplicitAlias(String sql) throws Exception {
     CoralObjectId base = id("oh", "db1", "base");
-    NativeViewTestCatalog provider = new NativeViewTestCatalog()
-        .canonicalizeWith(id -> "base_alias".equals(id.getName()) ? base : id).put(base, table(base, "x:int"));
+    NativeViewTestCatalog provider = providerWithCanonicalAlias();
     CoralObjectId root = id("oh", "db1", "root");
 
     try (NativeViewResolution request =
@@ -933,6 +945,27 @@ public class NativeViewExpansionTest {
       assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
     }
     assertEquals(provider.totalReads(), 1, sql);
+  }
+
+  @DataProvider(name = "canonicalNamesNotVisible")
+  public Object[][] canonicalNamesNotVisible() {
+    return new Object[][] {
+        // the canonical table name is not the authored implicit name
+        { "SELECT base.x FROM base_alias" },
+
+        // an explicit alias hides the physical path
+        { "SELECT db1.base.x FROM base_alias AS b" } };
+  }
+
+  /** The canonical name is not an implicit alias, and an explicit alias hides even a matching physical path. */
+  @Test(dataProvider = "canonicalNamesNotVisible")
+  public void testCanonicalNameIsNotAnImplicitAlias(String sql) throws Exception {
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(providerWithCanonicalAlias(), root, localView(root, sql, struct("x:int")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
   }
 
   @DataProvider(name = "siblingScopeQualifiers")
@@ -945,7 +978,9 @@ public class NativeViewExpansionTest {
             + "JOIN (SELECT db2.base.x AS y FROM db1.base) b ON a.x = b.y", id("oh", "db2", "base") },
 
         // the second branch names db1.base, which only the first branch reads
-        { "SELECT db1.base.x FROM db1.base UNION ALL SELECT db1.base.x FROM db2.base", null } };
+        { "SELECT db1.base.x FROM db1.base UNION ALL SELECT db1.base.x FROM db2.base", null },
+
+        { "SELECT b.x FROM (SELECT db1.base.x FROM db1.base) a JOIN (SELECT db1.base.x FROM db2.base) b ON TRUE", null } };
   }
 
   /**
@@ -970,6 +1005,43 @@ public class NativeViewExpansionTest {
     if (unread != null) {
       assertEquals(provider.reads(unread), 0, sql);
     }
+  }
+
+  @DataProvider(name = "nestedFieldsUnderQualifiedRelations")
+  public Object[][] nestedFieldsUnderQualifiedRelations() {
+    return new Object[][] { { "SELECT oh.db1.base.s.x FROM db1.base" }, { "SELECT db1.base.s.x FROM db1.base" },
+
+        // control: a table-name qualifier
+        { "SELECT base.s.x FROM db1.base" } };
+  }
+
+  /**
+   * A nested field under a qualified relation binds to the registered input. The longer prefix oh.db1.base.s names no
+   * namespace, and the provider, which rejects table listings of a nonexistent namespace, is never asked for one.
+   */
+  @Test(dataProvider = "nestedFieldsUnderQualifiedRelations")
+  public void testNestedFieldDoesNotProbeANonexistentNamespace(String sql) throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    List<List<String>> missingListings = new ArrayList<>();
+    NativeViewTestCatalog provider = new NativeViewTestCatalog() {
+      @Override
+      public List<String> getTableNames(String catalog, List<String> namespace) {
+        if (!getNamespaces(catalog).contains(namespace)) {
+          missingListings.add(namespace);
+          throw new IllegalStateException("no such namespace: " + catalog + "." + namespace);
+        }
+        return super.getTableNames(catalog, namespace);
+      }
+    }.put(base, table(base, "s:struct<x:int>"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Collections.singletonList(base), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+    }
+    assertEquals(missingListings, Collections.emptyList(), sql);
   }
 
   /** A quoted name containing a dot is one component, not a namespace separator. */

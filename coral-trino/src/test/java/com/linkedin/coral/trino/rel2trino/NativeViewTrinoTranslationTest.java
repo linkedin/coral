@@ -704,4 +704,27 @@ public class NativeViewTrinoTranslationTest {
     Collections.sort(actual);
     assertEquals(actual, expected, trino);
   }
+
+  @DataProvider(name = "laterUnionArmRewrites")
+  public Object[][] laterUnionArmRewrites() {
+    return new Object[][] { { "SELECT 'k' AS v FROM db1.other UNION ALL SELECT concat(s.x, 'k') AS v FROM db1.base" },
+
+        // control: the type-dependent arm alone
+        { "SELECT concat(s.x, 'k') AS v FROM db1.base" } };
+  }
+
+  /**
+   * The Trino type-dependent rewrite of concat over an INT struct field casts it to VARCHAR, also in a later UNION ALL
+   * arm whose type derivation first tries the other arm's scope.
+   */
+  @Test(dataProvider = "laterUnionArmRewrites")
+  public void testTypeDependentRewriteInALaterUnionArm(String sql) {
+    CoralObjectId other = id("oh", "db1", "other");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, table(BASE, "s:struct<x:int>")).put(other, table(other, "x:int"));
+    String trino = translate(provider, localView(ROOT, sql, struct("v:string")),
+        mapping(BASE, id("trino", "db1", "base"), other, id("trino", "db1", "other"))).getSql();
+
+    assertTrue(trino.matches("(?s).*CAST\\([^()]*\"s\"\\.\"x\" AS VARCHAR.*"), trino);
+  }
 }
