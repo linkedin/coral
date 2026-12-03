@@ -808,6 +808,51 @@ public class NativeViewAvroSchemaTest {
     assertPartnerField(yx, "x", Schema.Type.INT, "X doc", 1);
   }
 
+  private static String keyPartner(String... fields) {
+    List<String> json = new ArrayList<>();
+    for (int i = 0; i < fields.length; i++) {
+      json.add(
+          "{\"name\":\"" + fields[i] + "\",\"type\":\"int\",\"default\":" + i + ",\"doc\":\"" + fields[i] + " doc\"}");
+    }
+    return "{\"type\":\"record\",\"name\":\"base\",\"namespace\":\"db1\",\"fields\":[" + String.join(",", json) + "]}";
+  }
+
+  @DataProvider(name = "hivePartnerKeyMatches")
+  public Object[][] hivePartnerKeyMatches() {
+    List<Object[]> rows = new ArrayList<>();
+    for (boolean strict : new boolean[] { true, false }) {
+      // an exact match wins over an earlier case-insensitive one
+      rows.add(new Object[] { "Key,key", "key doc", strict });
+      // two case-insensitive matches and no exact one are ambiguous
+      rows.add(new Object[] { "Key,KEY", null, strict });
+      // no match: the field at the same ordinal is not used
+      rows.add(new Object[] { "other", null, strict });
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  /**
+   * The Hive column key takes the AvroSerDe partner field with exactly its name before a unique case-insensitive one;
+   * an ambiguous or missing match fails inference on the base table instead of attaching another field.
+   */
+  @Test(dataProvider = "hivePartnerKeyMatches")
+  public void testHivePartnerFieldMatchPrefersExactNameAndRejectsOthers(String partnerFields, String expectedDoc,
+      boolean strict) throws Exception {
+    Table hive = hiveTable(new HashMap<>(), literal(AVRO_LITERAL, keyPartner(partnerFields.split(","))), false);
+    hive.getSd().setCols(new ArrayList<>(Collections.singletonList(new FieldSchema("key", "int", null))));
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new HiveTable(hive));
+    NativeCoralView root = localView(ROOT, "SELECT key FROM base", struct("key:int"));
+
+    if (expectedDoc == null) {
+      assertFailure(expectNativeFailure(() -> inferFromCapture(provider, root, strict)), INFERENCE, INFER, ROOT, BASE);
+    } else {
+      Schema schema = inferFromCapture(provider, root, strict);
+      assertEquals(fieldNames(schema), Collections.singletonList("key"), schema.toString());
+      assertPartnerField(schema, "key", Schema.Type.INT, expectedDoc, 1);
+    }
+    assertEquals(provider.totalReads(), 1);
+  }
+
   @Test
   public void testInferenceUsesCapturesOnly() {
     NativeViewTestCatalog provider = provider("x:int");
