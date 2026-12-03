@@ -129,11 +129,44 @@ final class NativeViewScope implements AutoCloseable {
   }
 
   /**
-   * The identity a physical path written inside an expression stands for. Unlike a relation, such a path may be an
-   * ordinary column reference, so a catalog name that is ambiguous is simply not a catalog here.
+   * The complete names, catalog first, of a physical path written inside an expression. Unlike a relation, such a path
+   * may be an ordinary column reference, so a catalog name that is ambiguous is simply not a catalog here.
    */
-  CoralObjectId qualifyReference(List<String> names) {
-    return request.resolveRelation(qualify(names, request.uniqueRecognizedCatalog(names.get(0))));
+  List<String> qualifiedReference(List<String> names) {
+    return qualify(names, request.uniqueRecognizedCatalog(names.get(0)));
+  }
+
+  /**
+   * True if a name has the form of an alias this definition may allocate for one of its relations, a name it writes
+   * followed by {@code $} and a number. Such a name is an internal label, so it is never offered to the provider.
+   */
+  boolean isInternalLabelShape(String name) {
+    int dollar = name.lastIndexOf('$');
+    if (dollar <= 0 || dollar == name.length() - 1) {
+      return false;
+    }
+    for (int i = dollar + 1; i < name.length(); i++) {
+      if (!Character.isDigit(name.charAt(i))) {
+        return false;
+      }
+    }
+    String base = name.substring(0, dollar);
+    for (VisibleRelation relation : relations.values()) {
+      if (relation.visibleName.equalsIgnoreCase(base)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** The provider's naming of a physical path written inside an expression; nothing is discovered. */
+  NativeViewResolution.NamedRelation nameReference(List<String> names) {
+    return request.nameRelation(qualifiedReference(names));
+  }
+
+  /** Resolves a path that the provider does not rename, discovering the names it keeps. */
+  CoralObjectId discoverReference(List<String> names, NativeViewResolution.NamedRelation named) {
+    return request.resolveRelation(qualifiedReference(names), named);
   }
 
   /**

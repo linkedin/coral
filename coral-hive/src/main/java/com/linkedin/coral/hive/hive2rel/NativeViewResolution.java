@@ -359,13 +359,39 @@ public final class NativeViewResolution implements AutoCloseable {
    * keeps its spelling, so that absence is reported where the relation is read.
    */
   CoralObjectId resolveRelation(List<String> complete) {
+    return resolveRelation(complete, nameRelation(complete));
+  }
+
+  /** The provider's own naming of a relation, which is all that is known without discovering anything. */
+  static final class NamedRelation {
+    final CoralObjectId asWritten;
+    final CoralObjectId canonical;
+
+    private NamedRelation(CoralObjectId asWritten, CoralObjectId canonical) {
+      this.asWritten = asWritten;
+      this.canonical = canonical;
+    }
+
+    /** True if the provider names the relation something other than the spelling it was given. */
+    boolean remapped() {
+      return !canonical.equals(asWritten);
+    }
+  }
+
+  /** Applies only the provider's naming rules to the names of a relation, catalog first. */
+  NamedRelation nameRelation(List<String> complete) {
+    CoralObjectId asWritten =
+        CoralObjectId.of(complete.get(0), complete.subList(1, complete.size() - 1), complete.get(complete.size() - 1));
+    return new NamedRelation(asWritten, catalog.canonical(asWritten));
+  }
+
+  /** Resolves the names of a relation that {@link #nameRelation} found the provider does not rename. */
+  CoralObjectId resolveRelation(List<String> complete, NamedRelation named) {
+    if (named.remapped()) {
+      return named.canonical;
+    }
     String catalogName = complete.get(0);
     List<String> authored = complete.subList(1, complete.size() - 1);
-    CoralObjectId asWritten = CoralObjectId.of(catalogName, authored, complete.get(complete.size() - 1));
-    CoralObjectId canonical = catalog.canonical(asWritten);
-    if (!canonical.equals(asWritten)) {
-      return canonical;
-    }
     List<String> namespace = new ArrayList<>();
     boolean reachable = true;
     for (String component : authored) {

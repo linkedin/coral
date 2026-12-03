@@ -194,6 +194,7 @@ final class NativeSqlValidator extends HiveSqlValidator {
     String first = names.get(0);
     int longest = star ? parts : parts - 1;
     CoralObjectId[] targets = new CoralObjectId[longest + 1];
+    NativeViewResolution.NamedRelation[] named = new NativeViewResolution.NamedRelation[longest + 1];
     for (SqlValidatorScope frame = sqlScope; frame != null; frame = parentOf(frame)) {
       if (!(frame instanceof ListScope)) {
         continue;
@@ -252,18 +253,30 @@ final class NativeSqlValidator extends HiveSqlValidator {
         }
       }
       for (int length : lengths) {
-        // Only a prefix in the namespace of an input can denote it, under any name the provider gives that input;
-        // no other namespace is canonicalized or looked up.
-        boolean sameNamespace = false;
-        for (NativeViewScope.VisibleRelation relation : physical) {
-          sameNamespace |=
-              relation.sameNamespace(names, length, catalogQualified, scope.startsWithCatalog(relation.authored));
-        }
-        if (!sameNamespace) {
+        // The provider's naming alone says what a prefix stands for, even in a namespace no input is written in.
+        // The internal labels of this definition are not names the provider knows.
+        if (names.subList(0, length).stream().anyMatch(scope::isInternalLabelShape)) {
           continue;
         }
-        if (targets[length] == null) {
-          targets[length] = scope.qualifyReference(names.subList(0, length));
+        if (named[length] == null) {
+          named[length] = scope.nameReference(names.subList(0, length));
+        }
+        if (!named[length].remapped()) {
+          // Only a prefix in the namespace of an input can denote it by its own spelling; no other namespace is
+          // looked up, and a frame whose inputs are elsewhere says nothing about the next frame.
+          boolean sameNamespace = false;
+          for (NativeViewScope.VisibleRelation relation : physical) {
+            sameNamespace |=
+                relation.sameNamespace(names, length, catalogQualified, scope.startsWithCatalog(relation.authored));
+          }
+          if (!sameNamespace) {
+            continue;
+          }
+          if (targets[length] == null) {
+            targets[length] = scope.discoverReference(names.subList(0, length), named[length]);
+          }
+        } else {
+          targets[length] = named[length].canonical;
         }
         NativeViewScope.VisibleRelation match = null;
         for (NativeViewScope.VisibleRelation relation : physical) {
