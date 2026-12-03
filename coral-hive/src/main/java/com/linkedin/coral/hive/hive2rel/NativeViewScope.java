@@ -165,6 +165,39 @@ final class NativeViewScope implements AutoCloseable {
      * those of the names it was written with, in the form of a reference that does ({@code catalogQualified}) or does
      * not start with a catalog.
      */
+    /**
+     * True if the first {@code length - 1} names of a reference, which precede the name of a relation, are the
+     * catalog and namespace of this relation, as its identity or its names as written spell them.
+     */
+    boolean sameNamespace(List<String> names, int length, boolean catalogQualified,
+        boolean authoredNamesStartWithCatalog) {
+      List<String> canonical = new ArrayList<>();
+      if (catalogQualified) {
+        canonical.add(id.getCatalog());
+      }
+      canonical.addAll(id.getNamespace());
+      if (canonical.size() == length - 1 && matches(names, canonical)) {
+        return true;
+      }
+      List<String> written = new ArrayList<>(authored.subList(authoredNamesStartWithCatalog ? 1 : 0, authored.size()));
+      if (catalogQualified) {
+        written.add(0, id.getCatalog());
+      }
+      // the last name written is the relation's own
+      written.remove(written.size() - 1);
+      return written.size() == length - 1 && !written.isEmpty() && matches(names, written);
+    }
+
+    private static boolean matches(List<String> names, List<String> expected) {
+      for (int i = 0; i < expected.size(); i++) {
+        // A prefilter only: the exact identity is compared after canonicalization.
+        if (!expected.get(i).equalsIgnoreCase(names.get(i))) {
+          return false;
+        }
+      }
+      return true;
+    }
+
     Set<Integer> pathLengths(boolean catalogQualified, boolean authoredNamesStartWithCatalog) {
       Set<Integer> lengths = new HashSet<>();
       lengths.add(id.getNamespace().size() + 1 + (catalogQualified ? 1 : 0));

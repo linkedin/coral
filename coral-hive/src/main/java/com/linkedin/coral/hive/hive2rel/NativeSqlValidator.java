@@ -246,13 +246,14 @@ final class NativeSqlValidator extends HiveSqlValidator {
         }
       }
       for (int length : lengths) {
-        // Only a prefix that ends in the name of an input can denote it; no other spelling is looked up.
-        String last = names.get(length - 1);
-        boolean named = false;
+        // Only a prefix in the namespace of an input can denote it, under any name the provider gives that input;
+        // no other namespace is canonicalized or looked up.
+        boolean sameNamespace = false;
         for (NativeViewScope.VisibleRelation relation : physical) {
-          named |= last.equalsIgnoreCase(relation.id.getName()) || last.equalsIgnoreCase(relation.visibleName);
+          sameNamespace |=
+              relation.sameNamespace(names, length, catalogQualified, scope.startsWithCatalog(relation.authored));
         }
-        if (!named) {
+        if (!sameNamespace) {
           continue;
         }
         if (targets[length] == null) {
