@@ -39,7 +39,18 @@ public class ArtifactsResolver {
   private static final String IVY_SETTINGS_FILE_NAME = "ivy.settings.xml";
   private static final String IVY_LOG_LEVEL = "IVY_LOG_LEVEL";
   private final Ivy _ivyInstance;
+  private final boolean logProblemDetails;
+
   public ArtifactsResolver() {
+    this(true);
+  }
+
+  /**
+   * @param logProblemDetails whether to log what Ivy reports about a failed resolution, which names the artifact
+   *                          coordinates and so may carry credentials
+   */
+  public ArtifactsResolver(boolean logProblemDetails) {
+    this.logProblemDetails = logProblemDetails;
     // Ivy spews a lot of junk on the console. Hiding it
     Message.setDefaultLogger(new DefaultMessageLogger(Message.MSG_ERR));
     final IvySettings settings = setupIvySettings();
@@ -128,7 +139,11 @@ public class ArtifactsResolver {
     try {
       final ResolveReport report = _ivyInstance.resolve(md, resolveOptions);
       if (report.hasError()) {
-        LOG.warn("Unable to fetch dependencies for UDF {}: {}", udfClassName, report.getAllProblemMessages());
+        if (logProblemDetails) {
+          LOG.warn("Unable to fetch dependencies for UDF {}: {}", udfClassName, report.getAllProblemMessages());
+        } else {
+          LOG.warn("Unable to fetch dependencies for UDF {}", udfClassName);
+        }
       }
       return report;
     } catch (ParseException | IOException e) {

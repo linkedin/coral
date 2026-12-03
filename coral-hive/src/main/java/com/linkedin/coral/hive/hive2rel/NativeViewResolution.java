@@ -50,8 +50,8 @@ import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException.Category;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
 import com.linkedin.coral.common.functions.UnknownSqlFunctionException;
-import com.linkedin.coral.common.types.CoralDataType;
 import com.linkedin.coral.common.types.StructType;
+import com.linkedin.coral.common.utils.NativeFailures;
 import com.linkedin.coral.hive.hive2rel.parsetree.UnexpectedASTChildCountException;
 import com.linkedin.coral.hive.hive2rel.parsetree.UnhandledASTTokenException;
 import com.linkedin.coral.hive.hive2rel.parsetree.UnsupportedASTException;
@@ -135,16 +135,11 @@ public final class NativeViewResolution implements AutoCloseable {
     if (capturedRoot == null) {
       throw catalog.failure(Category.NOT_FOUND, Stage.OPEN, rootId, "the root view was not captured", null);
     }
-    if (!capturedRoot.getNativeViewDefinition().isPresent()) {
+    CoralTable snapshot = catalog.seed(rootId, capturedRoot);
+    if (!snapshot.getNativeViewDefinition().isPresent()) {
       throw catalog.failure(Category.INVALID_METADATA, Stage.OPEN, rootId,
           "the captured root carries no native view definition", null);
     }
-    CoralDataType schema = capturedRoot.getSchema();
-    if (!(schema instanceof StructType)) {
-      throw catalog.failure(Category.INVALID_METADATA, Stage.OPEN, rootId,
-          "the captured root's stored row type is not a struct", null);
-    }
-    catalog.seed(rootId, capturedRoot);
   }
 
   /**
@@ -391,6 +386,10 @@ public final class NativeViewResolution implements AutoCloseable {
       return typed;
     }
     Throwable cause = unwrapCalcite(t);
+    Throwable hidden = NativeFailures.hiddenTerminal(t);
+    if (hidden != null) {
+      cause = hidden;
+    }
     if (cause instanceof Error) {
       throw (Error) cause;
     }

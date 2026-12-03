@@ -6,7 +6,9 @@
 package com.linkedin.coral.hive.hive2rel;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import com.google.common.collect.ImmutableList;
@@ -64,6 +66,8 @@ final class NativeViewScope implements AutoCloseable {
   private final NativeSqlValidator validator;
   private final HiveSqlToRelConverter converter;
   private final ParseTreeBuilder parseTreeBuilder;
+  // The fully qualified names of the relations of the definition, as this scope rewrote them before validation.
+  private final Set<List<String>> relationNames = new HashSet<>();
 
   /**
    * @param viewId the view whose definition this scope serves, or null for qualified-only validation
@@ -74,7 +78,6 @@ final class NativeViewScope implements AutoCloseable {
       CalciteConnectionConfig connectionConfig) {
     this.request = request;
     this.viewId = viewId;
-    List<List<String>> schemaPaths = new ArrayList<>();
     if (definition == null) {
       this.defaultCatalog = null;
       this.defaultNamespace = ImmutableList.of();
@@ -82,15 +85,11 @@ final class NativeViewScope implements AutoCloseable {
       this.defaultCatalog =
           definition.getDefaultCatalog() != null ? definition.getDefaultCatalog() : viewId.getCatalog();
       this.defaultNamespace = ImmutableList.copyOf(definition.getDefaultNamespace());
-      List<String> inDefaultNamespace = new ArrayList<>();
-      inDefaultNamespace.add(defaultCatalog);
-      inDefaultNamespace.addAll(defaultNamespace);
-      schemaPaths.add(inDefaultNamespace);
-      schemaPaths.add(ImmutableList.of(defaultCatalog));
     }
-    schemaPaths.add(ImmutableList.<String> of());
+    // Relations are qualified before validation, so resolution never completes a name from a default path.
+    List<List<String>> schemaPaths = ImmutableList.<List<String>> of(ImmutableList.<String> of());
 
-    this.functionResolver = new HiveFunctionResolver(new StaticHiveFunctionRegistry(), new ConcurrentHashMap<>());
+    this.functionResolver = new HiveFunctionResolver(new StaticHiveFunctionRegistry(), new ConcurrentHashMap<>(), true);
     SqlOperatorTable operatorTable =
         ChainedSqlOperatorTable.of(SqlStdOperatorTable.instance(), new DaliOperatorTable(functionResolver));
     CalciteCatalogReader catalogReader =
@@ -98,7 +97,7 @@ final class NativeViewScope implements AutoCloseable {
     this.validator = new NativeSqlValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL, this);
     this.converter =
         new HiveSqlToRelConverter(NO_VIEW_EXPANDER, validator, catalogReader, cluster, new CoralConvertletTable(),
-            SqlToRelConverter.configBuilder().withRelBuilderFactory(HiveRelBuilder.LOGICAL_BUILDER).build());
+            SqlToRelConverter.configBuilder().withRelBuilderFactory(HiveRelBuilder.LOGICAL_BUILDER).build(), false);
     this.parseTreeBuilder = new ParseTreeBuilder(functionResolver);
   }
 
@@ -113,6 +112,7 @@ final class NativeViewScope implements AutoCloseable {
   /** Parses {@code definition} and applies the Hive-to-Coral SQL tree conversions that need type derivation. */
   SqlNode parse(CoralViewDefinition definition) {
     SqlNode sqlNode = parseTreeBuilder.processNative(trimParenthesis(definition.getSql()), definition);
+    new NativeRelationQualifier(this::qualifyRelation, relationNames).qualify(sqlNode);
     TypeDerivationUtil typeDerivation = TypeDerivationUtil.forNativeView(validator, sqlNode, Stage.EXPAND, viewId);
     return sqlNode.accept(new HiveSqlNodeToCoralSqlNodeConverter(typeDerivation));
   }
@@ -122,31 +122,40 @@ final class NativeViewScope implements AutoCloseable {
     return converter.convertQuery(sqlNode, true, true);
   }
 
-  /**
-   * The failure for a relation Calcite could not find after trying every candidate. It names the qualified identity
-   * that the definition's own defaults select for the relation.
-   */
-  NativeViewResolutionException missingRelation(SqlIdentifier relation) {
-    CoralObjectId attempted = request.requestCatalog().canonical(attemptedId(relation.names));
-    return request.requestCatalog().failure(Category.NOT_FOUND, Stage.LOOKUP, attempted,
-        "the referenced table or view was not found", null);
+  private List<String> qualifyRelation(List<String> names) {
+    List<String> complete = new ArrayList<>();
+    String explicitCatalog = names.size() > 1 ? request.recognizedCatalog(names.get(0)) : null;
+    if (explicitCatalog != null) {
+      complete.add(explicitCatalog);
+      complete.addAll(names.subList(1, names.size()));
+    } else {
+      complete.add(defaultCatalog);
+      if (names.size() == 1) {
+        complete.addAll(defaultNamespace);
+      }
+      complete.addAll(names);
+    }
+    return complete;
   }
 
-  private CoralObjectId attemptedId(List<String> names) {
-    String name = names.get(names.size() - 1);
-    List<String> qualifier = names.subList(0, names.size() - 1);
-    String catalog = defaultCatalog;
-    List<String> namespace = defaultNamespace;
-    if (!qualifier.isEmpty()) {
-      String explicitCatalog = request.recognizedCatalog(qualifier.get(0));
-      if (explicitCatalog != null) {
-        catalog = explicitCatalog;
-        namespace = qualifier.subList(1, qualifier.size());
-      } else {
-        namespace = qualifier;
-      }
+  /**
+   * The typed failure for a relation of this definition that is confirmed to be absent: the provider reported its
+   * exact identity missing, or its namespace does not exist, so it can only be reported as that missing identity.
+   * Returns null for anything else, so that Calcite's own error is used: a node that is not one of this
+   * definition's relations, and a relation that was found or that has not been confirmed absent.
+   */
+  NativeViewResolutionException confirmedMissing(SqlIdentifier node) {
+    if (!relationNames.contains(node.names)) {
+      return null;
     }
-    return CoralObjectId.of(catalog, namespace, name);
+    List<String> names = node.names;
+    CoralObjectId id = request.requestCatalog()
+        .canonical(CoralObjectId.of(names.get(0), names.subList(1, names.size() - 1), names.get(names.size() - 1)));
+    if (!request.requestCatalog().isConfirmedAbsent(id)) {
+      return null;
+    }
+    return request.requestCatalog().failure(Category.NOT_FOUND, Stage.LOOKUP, id,
+        "the referenced table or view was not found", null);
   }
 
   @Override

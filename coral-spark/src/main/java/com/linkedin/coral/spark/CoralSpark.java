@@ -8,7 +8,10 @@ package com.linkedin.coral.spark;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -254,15 +257,22 @@ public class CoralSpark {
     SqlNode mapped = NativeScanTargets.apply(sparkSqlNode, rel2sql.getNativeScans(), targetNameMapper, rootId,
         Category.EMISSION, Stage.EMIT_SPARK, -1);
 
-    List<SparkUDFInfo> udfs = new ArrayList<>(sparkUDFInfos);
-    udfs.sort(Comparator.comparing(SparkUDFInfo::getFunctionName).thenComparing(SparkUDFInfo::getClassName)
+    List<SparkUDFInfo> ordered = new ArrayList<>(sparkUDFInfos);
+    ordered.sort(Comparator.comparing(SparkUDFInfo::getFunctionName).thenComparing(SparkUDFInfo::getClassName)
         .thenComparing(udf -> udf.getUdfType().name()).thenComparing(udf -> udf.getArtifactoryUrls().toString()));
-    for (int i = 1; i < udfs.size(); i++) {
-      if (udfs.get(i).getFunctionName().equals(udfs.get(i - 1).getFunctionName())) {
+    // Spark registers and looks up function names case-insensitively, so one registration key is one function: the
+    // same requirement may be called under several spellings, but two different ones cannot share it.
+    Map<String, SparkUDFInfo> byRegistrationKey = new LinkedHashMap<>();
+    for (SparkUDFInfo udf : ordered) {
+      SparkUDFInfo previous = byRegistrationKey.putIfAbsent(udf.getFunctionName().toLowerCase(Locale.ROOT), udf);
+      if (previous != null
+          && !(previous.getClassName().equals(udf.getClassName()) && previous.getUdfType() == udf.getUdfType()
+              && previous.getArtifactoryUrls().equals(udf.getArtifactoryUrls()))) {
         throw new NativeViewResolutionException(Category.EMISSION, Stage.EMIT_SPARK, Collections.singletonList(rootId),
-            "incompatible requirements would bind the emitted function " + udfs.get(i).getFunctionName(), null);
+            "incompatible requirements would bind the emitted function " + udf.getFunctionName(), null);
       }
     }
+    List<SparkUDFInfo> udfs = new ArrayList<>(byRegistrationKey.values());
     return new SparkViewExpansion(constructSparkSQL(mapped), udfs);
   }
 

@@ -6,6 +6,7 @@
 package com.linkedin.coral.common.utils;
 
 import java.io.InterruptedIOException;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.channels.ClosedByInterruptException;
 import java.util.ArrayList;
 import java.util.List;
@@ -47,6 +48,10 @@ public final class NativeFailures {
       return typed;
     }
     Throwable cause = unwrapCalcite(failure);
+    Throwable hidden = hiddenTerminal(failure);
+    if (hidden != null) {
+      cause = hidden;
+    }
     if (cause instanceof Error) {
       throw (Error) cause;
     }
@@ -56,6 +61,23 @@ public final class NativeFailures {
           new ArrayList<>(path), "interrupted", cause);
     }
     return new NativeViewResolutionException(untypedCategory, stage, new ArrayList<>(path), null, failure);
+  }
+
+  /**
+   * Finds an {@link Error} or an interruption that a reflective call hid in an {@link InvocationTargetException},
+   * which callers usually wrap again. Returns null if there is none.
+   */
+  public static Throwable hiddenTerminal(Throwable failure) {
+    Throwable current = failure;
+    for (int depth = 0; current != null && depth < MAX_CAUSE_DEPTH; depth++, current = current.getCause()) {
+      if (current instanceof InvocationTargetException) {
+        Throwable target = ((InvocationTargetException) current).getTargetException();
+        if (target instanceof Error || isInterruption(target)) {
+          return target;
+        }
+      }
+    }
+    return null;
   }
 
   public static boolean isInterruption(Throwable t) {

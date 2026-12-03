@@ -22,6 +22,7 @@ import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.util.SqlShuttle;
 import org.apache.calcite.sql.validate.SqlValidator;
+import org.apache.calcite.sql.validate.SqlValidatorException;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
@@ -138,6 +139,10 @@ public class TypeDerivationUtil {
     if (nativeStage == null) {
       return t;
     }
+    Throwable hidden = NativeFailures.hiddenTerminal(t);
+    if (hidden instanceof Error) {
+      throw (Error) hidden;
+    }
     for (Throwable current = t; current != null; current = current.getCause()) {
       if (current instanceof NativeViewResolutionException) {
         throw (NativeViewResolutionException) current;
@@ -146,15 +151,38 @@ public class TypeDerivationUtil {
         throw (Error) current;
       }
       if (isInterruption(current)) {
-        Thread.currentThread().interrupt();
-        throw new NativeViewResolutionException(NativeViewResolutionException.Category.INTERRUPTED, nativeStage,
-            Collections.singletonList(nativeRootId), "interrupted while deriving a data type", current);
+        throw interrupted(current);
       }
       if (!(current instanceof CalciteContextException)) {
         break;
       }
     }
+    if (hidden != null) {
+      throw interrupted(hidden);
+    }
+    if (!isCandidateMiss(t)) {
+      // Not a validation rejection of this candidate: another candidate would not make it any less unexpected.
+      if (t instanceof RuntimeException) {
+        throw (RuntimeException) t;
+      }
+      throw new IllegalStateException("unexpected failure while deriving a data type", t);
+    }
     return t;
+  }
+
+  private NativeViewResolutionException interrupted(Throwable cause) {
+    Thread.currentThread().interrupt();
+    return new NativeViewResolutionException(NativeViewResolutionException.Category.INTERRUPTED, nativeStage,
+        Collections.singletonList(nativeRootId), "interrupted while deriving a data type", cause);
+  }
+
+  /** A candidate miss is a validator rejection, which Calcite reports directly or in a {@link CalciteContextException}. */
+  private static boolean isCandidateMiss(Throwable t) {
+    Throwable current = t;
+    while (current instanceof CalciteContextException && current.getCause() != null) {
+      current = current.getCause();
+    }
+    return current instanceof SqlValidatorException;
   }
 
   private static boolean isInterruption(Throwable t) {

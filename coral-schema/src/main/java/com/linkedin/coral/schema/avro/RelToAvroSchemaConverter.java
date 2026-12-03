@@ -21,6 +21,7 @@ import org.apache.avro.SchemaBuilder;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelShuttleImpl;
 import org.apache.calcite.rel.core.AggregateCall;
+import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.TableFunctionScan;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.logical.LogicalAggregate;
@@ -315,6 +316,11 @@ public class RelToAvroSchemaConverter {
       Schema leftInputSchema = schemaMap.get(logicalJoin.getLeft());
       Schema rightInputSchema = schemaMap.get(logicalJoin.getRight());
 
+      if (nativeRequest != null) {
+        schemaMap.put(logicalJoin, nativeJoinSchema(logicalJoin, leftInputSchema, rightInputSchema));
+        return relNode;
+      }
+
       List<Schema.Field> leftInputSchemaFields = leftInputSchema.getFields();
       List<Schema.Field> rightInputSchemaFields = rightInputSchema.getFields();
 
@@ -331,6 +337,47 @@ public class RelToAvroSchemaConverter {
       schemaMap.put(logicalJoin, logicalJoinFieldAssembler.endRecord());
 
       return relNode;
+    }
+
+    /**
+     * The schema of a join of a native view: the input fields in order, each with its own captured type and
+     * properties. A name already taken by an earlier field takes the unique name of the join's own row type, and the
+     * fields of the side that an outer join pads with nulls become nullable.
+     */
+    private Schema nativeJoinSchema(LogicalJoin join, Schema leftSchema, Schema rightSchema) {
+      SchemaBuilder.FieldAssembler<Schema> assembler =
+          SchemaBuilder.record(leftSchema.getName()).namespace(leftSchema.getNamespace()).fields();
+      List<RelDataTypeField> joinFields = join.getRowType().getFieldList();
+      java.util.Set<String> used = new java.util.HashSet<>();
+      boolean leftNullable = join.getJoinType() == JoinRelType.RIGHT || join.getJoinType() == JoinRelType.FULL;
+      boolean rightNullable = join.getJoinType() == JoinRelType.LEFT || join.getJoinType() == JoinRelType.FULL;
+      int ordinal = 0;
+      for (Schema.Field field : leftSchema.getFields()) {
+        appendJoinField(assembler, field, joinFields.get(ordinal++).getName(), used, leftNullable);
+      }
+      for (Schema.Field field : rightSchema.getFields()) {
+        appendJoinField(assembler, field, joinFields.get(ordinal++).getName(), used, rightNullable);
+      }
+      return assembler.endRecord();
+    }
+
+    private void appendJoinField(SchemaBuilder.FieldAssembler<Schema> assembler, Schema.Field field, String joinName,
+        java.util.Set<String> used, boolean forceNullable) {
+      String name = field.name();
+      if (!used.add(name.toLowerCase(java.util.Locale.ROOT))) {
+        name = joinName;
+        int suffix = 0;
+        while (!used.add(name.toLowerCase(java.util.Locale.ROOT))) {
+          name = joinName + (suffix++);
+        }
+      }
+      Schema schema = field.schema();
+      if (forceNullable && !AvroSerdeUtils.isNullableType(schema)) {
+        assembler.name(name).doc(field.doc())
+            .type(Schema.createUnion(Arrays.asList(Schema.create(Schema.Type.NULL), schema))).noDefault();
+      } else {
+        SchemaUtilities.appendField(name, field, assembler);
+      }
     }
 
     @Override
@@ -407,8 +454,11 @@ public class RelToAvroSchemaConverter {
 
     @Override
     public RelNode visit(LogicalSort logicalSort) {
-      // TODO: implement this method
-      return super.visit(logicalSort);
+      RelNode relNode = super.visit(logicalSort);
+      // Ordering and limiting do not change the columns, so the input schema is the schema of the sort.
+      schemaMap.put(logicalSort, schemaMap.get(logicalSort.getInput()));
+
+      return relNode;
     }
 
     @Override

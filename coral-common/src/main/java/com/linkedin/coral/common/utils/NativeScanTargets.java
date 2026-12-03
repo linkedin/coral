@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
@@ -75,6 +76,14 @@ public final class NativeScanTargets {
     return names;
   }
 
+  private static List<String> identifierKey(CoralObjectId id) {
+    List<String> key = new ArrayList<>();
+    for (String component : qualifiedNames(id)) {
+      key.add(component.toLowerCase(Locale.ROOT));
+    }
+    return key;
+  }
+
   /**
    * Replaces every marked scan relation of {@code sql} by its target.
    *
@@ -92,7 +101,8 @@ public final class NativeScanTargets {
       Function<CoralObjectId, Optional<CoralObjectId>> mapper, CoralObjectId rootId, Category category, Stage stage,
       int requiredNamespaceDepth) {
     Map<CoralObjectId, CoralObjectId> targets = new LinkedHashMap<>();
-    Map<CoralObjectId, CoralObjectId> sourceOfTarget = new HashMap<>();
+    // Target engines compare identifiers case-insensitively, so targets that differ only in case name one table.
+    Map<List<String>, CoralObjectId> sourceOfTarget = new HashMap<>();
     Map<CoralObjectId, Integer> found = new HashMap<>();
     SqlNode mapped = sql.accept(new SqlShuttle() {
       @Override
@@ -127,7 +137,13 @@ public final class NativeScanTargets {
           throw new NativeViewResolutionException(category, stage, path,
               "the target must have exactly " + requiredNamespaceDepth + " namespace component(s)", null);
         }
-        CoralObjectId previous = sourceOfTarget.put(mappedTarget, source);
+        for (String component : qualifiedNames(mappedTarget)) {
+          if (component.trim().isEmpty()) {
+            throw new NativeViewResolutionException(category, stage, path,
+                "the target has an empty catalog, namespace or name component", null);
+          }
+        }
+        CoralObjectId previous = sourceOfTarget.put(identifierKey(mappedTarget), source);
         if (previous != null && !previous.equals(source)) {
           throw new NativeViewResolutionException(category, stage, path,
               "two distinct base tables are mapped to the same target", null);

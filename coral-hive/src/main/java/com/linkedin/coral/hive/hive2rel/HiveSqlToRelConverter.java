@@ -44,10 +44,23 @@ import com.linkedin.coral.common.functions.CoralSqlUnnestOperator;
  */
 class HiveSqlToRelConverter extends SqlToRelConverter {
 
+  private final boolean logPlans;
+
   HiveSqlToRelConverter(RelOptTable.ViewExpander viewExpander, SqlValidator validator,
       Prepare.CatalogReader catalogReader, RelOptCluster cluster, SqlRexConvertletTable convertletTable,
       Config config) {
+    this(viewExpander, validator, catalogReader, cluster, convertletTable, config, true);
+  }
+
+  /**
+   * @param logPlans whether the converted plan may be dumped to the debug log; a native view's plan embeds the SQL
+   *                 literals of its definition, so native conversions do not
+   */
+  HiveSqlToRelConverter(RelOptTable.ViewExpander viewExpander, SqlValidator validator,
+      Prepare.CatalogReader catalogReader, RelOptCluster cluster, SqlRexConvertletTable convertletTable, Config config,
+      boolean logPlans) {
     super(viewExpander, validator, catalogReader, cluster, convertletTable, config);
+    this.logPlans = logPlans;
   }
 
   // This differs from base class in two ways:
@@ -67,7 +80,7 @@ class HiveSqlToRelConverter extends SqlToRelConverter {
       RelNode result = convertQueryRecursive(query, top, null).rel;
       RelCollation collation = RelCollations.EMPTY;
 
-      if (SQL2REL_LOGGER.isDebugEnabled()) {
+      if (logPlans && SQL2REL_LOGGER.isDebugEnabled()) {
         SQL2REL_LOGGER.debug(RelOptUtil.dumpPlan("Plan after converting SqlNode to RelNode", result,
             SqlExplainFormat.TEXT, SqlExplainLevel.EXPPLAN_ATTRIBUTES));
       }

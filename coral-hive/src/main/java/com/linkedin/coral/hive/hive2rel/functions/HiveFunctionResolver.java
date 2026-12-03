@@ -50,9 +50,21 @@ public class HiveFunctionResolver {
   public final FunctionRegistry registry;
   private final ConcurrentHashMap<String, Function> dynamicFunctionRegistry;
   private final List<SqlOperator> operators;
-  private final List<HiveGenericUDFReturnTypeInference> ownedInferences = new ArrayList<>();
+  // Null unless this resolver owns the loaders it creates, which only a native request, that closes its resolvers,
+  // does. Legacy resolvers are never closed, so tracking their loaders would only keep them reachable.
+  private final List<AutoCloseable> ownedInferences;
 
   public HiveFunctionResolver(FunctionRegistry registry, ConcurrentHashMap<String, Function> dynamicRegistry) {
+    this(registry, dynamicRegistry, false);
+  }
+
+  /**
+   * @param ownsLoaders whether the caller will {@link #close()} this resolver, which then releases the class loaders
+   *                    it created to infer the return types of dynamically loaded UDFs
+   */
+  public HiveFunctionResolver(FunctionRegistry registry, ConcurrentHashMap<String, Function> dynamicRegistry,
+      boolean ownsLoaders) {
+    this.ownedInferences = ownsLoaders ? new ArrayList<>() : null;
     this.registry = registry;
     this.dynamicFunctionRegistry = dynamicRegistry;
     this.operators = new ArrayList<>(SqlStdOperatorTable.instance().getOperatorList());
@@ -244,13 +256,36 @@ public class HiveFunctionResolver {
 
   /**
    * Closes the class loaders this resolver created to infer the return types of dynamically loaded UDFs. Parent and
-   * shared class loaders are not affected. Resolvers that are never closed keep the loaders for their lifetime.
+   * shared class loaders are not affected. Only resolvers created as owners track their loaders.
    */
   public void close() {
-    for (HiveGenericUDFReturnTypeInference inference : ownedInferences) {
-      inference.close();
+    if (ownedInferences != null) {
+      closeAll(ownedInferences);
     }
-    ownedInferences.clear();
+  }
+
+  /**
+   * Closes every resource in {@code owned}, newest first, and empties the list, so a repeated call retries nothing.
+   * A failing close does not stop the others: the first failure is thrown, with the later ones suppressed on it.
+   */
+  static void closeAll(List<? extends AutoCloseable> owned) {
+    RuntimeException failure = null;
+    for (int i = owned.size() - 1; i >= 0; i--) {
+      try {
+        owned.get(i).close();
+      } catch (Exception e) {
+        RuntimeException wrapped = e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
+        if (failure == null) {
+          failure = wrapped;
+        } else {
+          failure.addSuppressed(wrapped);
+        }
+      }
+    }
+    owned.clear();
+    if (failure != null) {
+      throw failure;
+    }
   }
 
   public void addDynamicFunctionToTheRegistry(String functionClassName, Function function) {
@@ -266,8 +301,10 @@ public class HiveFunctionResolver {
     }
     // Type inference may append a missing Hive artifact to its list. Native definitions keep their declared list intact.
     HiveGenericUDFReturnTypeInference inference = new HiveGenericUDFReturnTypeInference(functionClassName,
-        isolateInferenceDependencies ? new ArrayList<>(dependencies) : dependencies);
-    ownedInferences.add(inference);
+        isolateInferenceDependencies ? new ArrayList<>(dependencies) : dependencies, !isolateInferenceDependencies);
+    if (ownedInferences != null) {
+      ownedInferences.add(inference);
+    }
     Function function = new Function(functionClassName,
         new VersionedSqlUserDefinedFunction(
             new SqlUserDefinedFunction(new SqlIdentifier(functionClassName, ZERO), inference, null,

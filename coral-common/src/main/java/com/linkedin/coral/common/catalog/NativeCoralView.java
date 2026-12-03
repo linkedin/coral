@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
+import com.linkedin.coral.common.types.CoralDataTypes;
 import com.linkedin.coral.common.types.StructType;
 
 
@@ -40,7 +41,8 @@ public final class NativeCoralView implements CoralTable {
     Objects.requireNonNull(storedSchema, "storedSchema");
     Objects.requireNonNull(properties, "properties");
     Objects.requireNonNull(definition, "definition");
-    return new NativeCoralView(id, storedSchema, Collections.unmodifiableMap(new HashMap<>(properties)), definition);
+    return new NativeCoralView(id, CoralDataTypes.detach(storedSchema),
+        Collections.unmodifiableMap(new HashMap<>(properties)), definition);
   }
 
   public CoralObjectId getId() {

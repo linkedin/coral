@@ -22,7 +22,9 @@ import com.linkedin.coral.common.catalog.NativeViewResolutionException.Category;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
 import com.linkedin.coral.common.catalog.TableType;
 import com.linkedin.coral.common.types.CoralDataType;
+import com.linkedin.coral.common.types.CoralDataTypes;
 import com.linkedin.coral.common.types.StructType;
+import com.linkedin.coral.common.utils.NativeFailures;
 
 
 /**
@@ -48,9 +50,14 @@ final class NativeRequestCatalog implements CoralCatalog {
     this.activePath = activePath;
   }
 
-  /** Records the already captured root, so the provider is never asked for it. */
-  void seed(CoralObjectId canonicalId, CoralTable root) {
-    captured.put(canonicalId, snapshot(canonicalId, root));
+  /**
+   * Records the already captured root, so the provider is never asked for it. The root's accessors are read once,
+   * here, and a failure of one is a provider failure of the root at {@code OPEN}.
+   */
+  CoralTable seed(CoralObjectId canonicalId, CoralTable root) {
+    CoralTable snapshot = snapshot(canonicalId, root, Stage.OPEN);
+    captured.put(canonicalId, snapshot);
+    return snapshot;
   }
 
   /** Applies the provider's naming rules; a failing or nonconforming provider is a typed lookup failure. */
@@ -90,7 +97,7 @@ final class NativeRequestCatalog implements CoralCatalog {
     } catch (RuntimeException e) {
       throw failure(Category.PROVIDER_FAILURE, Stage.LOOKUP, canonicalId, "provider lookup failed", e);
     }
-    CoralTable snapshot = table == null ? null : snapshot(canonicalId, table);
+    CoralTable snapshot = table == null ? null : snapshot(canonicalId, table, Stage.LOOKUP);
     captured.put(canonicalId, snapshot);
     return snapshot;
   }
@@ -227,23 +234,59 @@ final class NativeRequestCatalog implements CoralCatalog {
     return new NativeViewResolutionException(category, stage, path, detail, cause);
   }
 
-  private CoralTable snapshot(CoralObjectId id, CoralTable table) {
+  /**
+   * Reads each accessor of {@code table} once and keeps what it returned, detached from the provider's object. A
+   * provider object may load its metadata lazily, so an accessor that throws is a failure of the provider for this
+   * object, with the exact cause, and metadata that cannot be a stored row type is invalid metadata.
+   */
+  private CoralTable snapshot(CoralObjectId id, CoralTable table, Stage stage) {
     if (table instanceof NativeCoralView) {
+      // Immutable by construction: its stored schema was detached when it was created.
       return table;
     }
-    CoralDataType schema = table.getSchema();
-    if (!(schema instanceof StructType)) {
-      throw failure(Category.INVALID_METADATA, Stage.LOOKUP, id, "the captured row type is not a struct", null);
+    String name;
+    CoralDataType schema;
+    TableType type;
+    Map<String, String> properties;
+    java.util.Optional<CoralViewDefinition> definition;
+    try {
+      name = table.name();
+      schema = table.getSchema();
+      type = table.tableType();
+      properties = table.properties();
+      definition = table.getNativeViewDefinition();
+    } catch (NativeViewResolutionException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      if (NativeFailures.isInterruption(e)) {
+        Thread.currentThread().interrupt();
+      }
+      throw failure(Category.PROVIDER_FAILURE, stage, id, "the provider object failed to load its metadata", e);
     }
-    TableType type = table.tableType();
-    java.util.Optional<CoralViewDefinition> definition = table.getNativeViewDefinition();
-    Map<String, String> properties = table.properties();
+    if (!(schema instanceof StructType) || type == null || definition == null) {
+      throw failure(Category.INVALID_METADATA, stage, id,
+          "the captured metadata is incomplete or its row type is not a struct", null);
+    }
+    StructType detached = CoralDataTypes.detach((StructType) schema);
     Map<String, String> copy =
         Collections.unmodifiableMap(properties == null ? new HashMap<String, String>() : new HashMap<>(properties));
     if (definition.isPresent()) {
-      return NativeCoralView.of(id, (StructType) schema, copy, definition.get());
+      return NativeCoralView.of(id, detached, copy, definition.get());
     }
-    return new CapturedTable(table.name(), copy, type, (StructType) schema);
+    return new CapturedTable(name, copy, type, detached);
+  }
+
+  /**
+   * Whether the object with canonical identity {@code id} is confirmed to be absent: the provider said so when it
+   * was looked up, or its namespace cannot be traversed, so it was never asked for. Nothing is read from the provider
+   * again for an object it was already asked about.
+   */
+  boolean isConfirmedAbsent(CoralObjectId id) {
+    checkOpen();
+    if (captured.containsKey(id)) {
+      return captured.get(id) == null;
+    }
+    return !id.getNamespace().isEmpty() && !isAddressable(id.getCatalog(), id.getNamespace());
   }
 
   private static List<String> immutableCopy(List<String> values) {

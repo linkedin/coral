@@ -34,9 +34,17 @@ public class HiveGenericUDFReturnTypeInference implements SqlReturnTypeInference
   private URLClassLoader _udfClassLoader = null;
 
   public HiveGenericUDFReturnTypeInference(String udfClassName, List<String> udfDependencies) {
+    this(udfClassName, udfDependencies, true);
+  }
+
+  /**
+   * @param logArtifactDetails whether artifact resolution may log the coordinates it works on; native views do not
+   */
+  public HiveGenericUDFReturnTypeInference(String udfClassName, List<String> udfDependencies,
+      boolean logArtifactDetails) {
     _udfClassName = udfClassName;
     _udfDependencies = udfDependencies;
-    _artifactsResolver = new ArtifactsResolver();
+    _artifactsResolver = new ArtifactsResolver(logArtifactDetails);
   }
 
   @Override

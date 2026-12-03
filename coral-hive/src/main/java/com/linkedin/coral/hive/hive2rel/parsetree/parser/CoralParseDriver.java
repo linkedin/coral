@@ -36,7 +36,8 @@ public class CoralParseDriver extends ParseDriver {
 
   @Override
   public ASTNode parse(String command) throws ParseException {
-    if (LOG.isDebugEnabled()) {
+    // Native view definitions are not logged: their text can carry sensitive literals.
+    if (!allowMultipartRelations && LOG.isDebugEnabled()) {
       LOG.debug("Parsing command: " + command);
     }
 
