@@ -293,6 +293,11 @@ public class RelToAvroSchemaConverter {
     public RelNode visit(LogicalProject logicalProject) {
       RelNode relNode = super.visit(logicalProject);
       Schema inputSchema = schemaMap.get(logicalProject.getInput());
+      if (inputSchema == null && nativeRequest != null) {
+        // Known limit, as for legacy views: a relation of constants (LogicalValues) has no Avro schema to project from.
+        throw new UnsupportedOperationException(
+            "Avro schema inference does not support a projection over a relation of constants: " + logicalProject);
+      }
 
       Queue<String> suggestedFieldNames = new LinkedList<>();
       for (RelDataTypeField field : logicalProject.getRowType().getFieldList()) {

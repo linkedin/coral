@@ -48,36 +48,100 @@ import com.linkedin.coral.common.types.StructType;
  * request catalog, so every lookup uses the provider's canonical identity and each object is read at most once.
  */
 final class NativeCalciteSchemas {
+  /** The reserved schema that holds the private table handles of the physical relations of a definition. */
+  static final String HANDLE_SCHEMA = "$native";
+
   private NativeCalciteSchemas() {
   }
 
-  /** The root schema: its sub-schemas are the catalogs the request recognizes. */
-  static final class RootSchema extends BaseSchema {
+  /**
+   * The table of an exact, canonical identity, read through the request's catalog, or null if it does not exist. A
+   * view without a native definition cannot be expanded.
+   */
+  static Table tableFor(NativeViewResolution request, CoralObjectId id) {
+    NativeRequestCatalog requestCatalog = request.requestCatalog();
+    CoralTable table = requestCatalog.lookup(id);
+    if (table == null) {
+      return null;
+    }
+    if (table.getNativeViewDefinition().isPresent()) {
+      return new NativeViewTable(request, id);
+    }
+    if (table.tableType() == com.linkedin.coral.common.catalog.TableType.VIEW) {
+      throw requestCatalog.failure(Category.UNSUPPORTED, Stage.EXPAND, id,
+          "the view has no native definition and cannot be expanded", null);
+    }
+    return new NativeBaseTable(request, id, (StructType) table.getSchema());
+  }
+
+  /**
+   * A flat schema of tables, each named by a private handle of the request. A handle stands for exactly one canonical
+   * identity that the definition declared, so no other object can be reached through it, and its name has no
+   * namespace that could shadow a table.
+   */
+  static final class HandleSchema extends BaseSchema {
     private final NativeViewResolution request;
 
-    RootSchema(NativeViewResolution request) {
+    HandleSchema(NativeViewResolution request) {
       this.request = request;
     }
 
     @Override
     public Schema getSubSchema(String name) {
-      String catalog = request.recognizedCatalog(name);
-      return catalog == null ? null : new NamespaceSchema(request, catalog, Collections.<String> emptyList());
+      return null;
     }
 
     @Override
     public Set<String> getSubSchemaNames() {
-      return new LinkedHashSet<>(request.requestCatalog().getCatalogNames());
+      return Collections.emptySet();
+    }
+
+    @Override
+    public Table getTable(String name) {
+      CoralObjectId id = request.handleTarget(name);
+      return id == null ? null : tableFor(request, id);
     }
   }
 
-  /** A namespace of a catalog. An empty namespace holds the objects that sit directly in the catalog. */
-  static final class NamespaceSchema extends BaseSchema {
+  /**
+   * The root of a schema over the base tables a request has already captured, for generated SQL whose relations are
+   * canonical identities. Nothing is discovered from the provider. A path that is a captured table is a table, never
+   * a namespace.
+   */
+  static final class CapturedRootSchema extends BaseSchema {
+    private final NativeViewResolution request;
+
+    CapturedRootSchema(NativeViewResolution request) {
+      this.request = request;
+    }
+
+    @Override
+    public Schema getSubSchema(String name) {
+      for (CoralObjectId id : request.requestCatalog().capturedBaseTables()) {
+        if (id.getCatalog().equals(name)) {
+          return new CapturedNamespaceSchema(request, name, Collections.<String> emptyList());
+        }
+      }
+      return null;
+    }
+
+    @Override
+    public Set<String> getSubSchemaNames() {
+      Set<String> names = new LinkedHashSet<>();
+      for (CoralObjectId id : request.requestCatalog().capturedBaseTables()) {
+        names.add(id.getCatalog());
+      }
+      return names;
+    }
+  }
+
+  /** A namespace of the captured base tables of one catalog. */
+  static final class CapturedNamespaceSchema extends BaseSchema {
     private final NativeViewResolution request;
     private final String catalog;
     private final List<String> namespace;
 
-    NamespaceSchema(NativeViewResolution request, String catalog, List<String> namespace) {
+    CapturedNamespaceSchema(NativeViewResolution request, String catalog, List<String> namespace) {
       this.request = request;
       this.catalog = catalog;
       this.namespace = namespace;
@@ -87,16 +151,29 @@ final class NativeCalciteSchemas {
     public Schema getSubSchema(String name) {
       List<String> child = new ArrayList<>(namespace);
       child.add(name);
-      return request.requestCatalog().isAddressable(catalog, child) ? new NamespaceSchema(request, catalog, child)
-          : null;
+      boolean isTable = false;
+      boolean isPrefix = false;
+      for (CoralObjectId id : request.requestCatalog().capturedBaseTables()) {
+        if (!id.getCatalog().equals(catalog)) {
+          continue;
+        }
+        if (id.getNamespace().equals(namespace) && id.getName().equals(name)) {
+          isTable = true;
+        }
+        if (id.getNamespace().size() >= child.size() && id.getNamespace().subList(0, child.size()).equals(child)) {
+          isPrefix = true;
+        }
+      }
+      return isPrefix && !isTable ? new CapturedNamespaceSchema(request, catalog, child) : null;
     }
 
     @Override
     public Set<String> getSubSchemaNames() {
       Set<String> names = new LinkedHashSet<>();
-      for (List<String> candidate : request.requestCatalog().getNamespaces(catalog)) {
-        if (candidate.size() == namespace.size() + 1 && candidate.subList(0, namespace.size()).equals(namespace)) {
-          names.add(candidate.get(namespace.size()));
+      for (CoralObjectId id : request.requestCatalog().capturedBaseTables()) {
+        if (id.getCatalog().equals(catalog) && id.getNamespace().size() > namespace.size()
+            && id.getNamespace().subList(0, namespace.size()).equals(namespace)) {
+          names.add(id.getNamespace().get(namespace.size()));
         }
       }
       return names;
@@ -104,25 +181,42 @@ final class NativeCalciteSchemas {
 
     @Override
     public Table getTable(String name) {
-      NativeRequestCatalog requestCatalog = request.requestCatalog();
-      CoralObjectId id = requestCatalog.canonical(CoralObjectId.of(catalog, namespace, name));
-      CoralTable table = requestCatalog.lookup(id);
-      if (table == null) {
-        return null;
-      }
-      if (table.getNativeViewDefinition().isPresent()) {
-        return new NativeViewTable(request, id);
-      }
-      if (table.tableType() == com.linkedin.coral.common.catalog.TableType.VIEW) {
-        throw requestCatalog.failure(Category.UNSUPPORTED, Stage.EXPAND, id,
-            "the view has no native definition and cannot be expanded", null);
-      }
-      return new NativeBaseTable(request, id, (StructType) table.getSchema());
+      CoralObjectId id = CoralObjectId.of(catalog, namespace, name);
+      return request.requestCatalog().capturedBaseTables().contains(id) ? tableFor(request, id) : null;
     }
 
     @Override
     public Set<String> getTableNames() {
-      return new LinkedHashSet<>(request.requestCatalog().getTableNames(catalog, namespace));
+      Set<String> names = new LinkedHashSet<>();
+      for (CoralObjectId id : request.requestCatalog().capturedBaseTables()) {
+        if (id.getCatalog().equals(catalog) && id.getNamespace().equals(namespace)) {
+          names.add(id.getName());
+        }
+      }
+      return names;
+    }
+  }
+
+  /**
+   * The root schema of authored definitions. Its only sub-schema holds the private table handles, so a name that an
+   * expression spells can never be looked up as a catalog, a namespace or a table of the provider: only the relations
+   * that the definition declares can be reached.
+   */
+  static final class RootSchema extends BaseSchema {
+    private final NativeViewResolution request;
+
+    RootSchema(NativeViewResolution request) {
+      this.request = request;
+    }
+
+    @Override
+    public Schema getSubSchema(String name) {
+      return HANDLE_SCHEMA.equals(name) ? new HandleSchema(request) : null;
+    }
+
+    @Override
+    public Set<String> getSubSchemaNames() {
+      return Collections.singleton(HANDLE_SCHEMA);
     }
   }
 

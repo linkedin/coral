@@ -38,7 +38,6 @@ import com.linkedin.coral.common.catalog.CoralViewDefinition;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException.Category;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
-import com.linkedin.coral.common.utils.TypeDerivationUtil;
 import com.linkedin.coral.hive.hive2rel.functions.HiveFunctionResolver;
 import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
 import com.linkedin.coral.hive.hive2rel.parsetree.ParseTreeBuilder;
@@ -68,8 +67,6 @@ final class NativeViewScope implements AutoCloseable {
   private final HiveSqlValidator validator;
   private final HiveSqlToRelConverter converter;
   private final ParseTreeBuilder parseTreeBuilder;
-  // The fully qualified names of the relations of the definition, as this scope rewrote them before validation.
-  private final Set<List<String>> relationNames = new HashSet<>();
   private Map<SqlNode, VisibleRelation> relations = new IdentityHashMap<>();
 
   /**
@@ -101,7 +98,7 @@ final class NativeViewScope implements AutoCloseable {
     this.validator = definition == null ? new HiveSqlValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL)
         : new NativeSqlValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL, this);
     this.converter =
-        new HiveSqlToRelConverter(NO_VIEW_EXPANDER, validator, catalogReader, cluster, new CoralConvertletTable(),
+        new HiveSqlToRelConverter(NO_VIEW_EXPANDER, validator, catalogReader, cluster, new NativeConvertletTable(),
             SqlToRelConverter.configBuilder().withRelBuilderFactory(HiveRelBuilder.LOGICAL_BUILDER).build(), false);
     this.parseTreeBuilder = new ParseTreeBuilder(functionResolver);
   }
@@ -114,14 +111,13 @@ final class NativeViewScope implements AutoCloseable {
     return functionResolver;
   }
 
-  /** Parses {@code definition} and applies the Hive-to-Coral SQL tree conversions that need type derivation. */
+  /** Parses {@code definition}. Conversions that depend on bound types are made when it is converted. */
   SqlNode parse(CoralViewDefinition definition) {
     SqlNode sqlNode = parseTreeBuilder.processNative(trimParenthesis(definition.getSql()), definition);
-    NativeRelationQualifier qualifier = new NativeRelationQualifier(this, relationNames);
+    NativeRelationQualifier qualifier = new NativeRelationQualifier(this);
     qualifier.qualify(sqlNode);
     relations = qualifier.relations();
-    TypeDerivationUtil typeDerivation = TypeDerivationUtil.forNativeView(validator, sqlNode, Stage.EXPAND, viewId);
-    return sqlNode.accept(new HiveSqlNodeToCoralSqlNodeConverter(typeDerivation));
+    return sqlNode;
   }
 
   /** Validates and converts a parsed definition. The result is not yet reconciled with the stored row type. */
@@ -148,12 +144,16 @@ final class NativeViewScope implements AutoCloseable {
    */
   static final class VisibleRelation {
     final CoralObjectId id;
+    // The name the author can use for the relation: the alias written, or else the last name written.
+    final String visibleName;
+    // The alias the validator registers it under, which differs from the visible name if it had to be renamed.
     final String alias;
     final boolean explicitAlias;
     final List<String> authored;
 
-    VisibleRelation(CoralObjectId id, String alias, boolean explicitAlias, List<String> authored) {
+    VisibleRelation(CoralObjectId id, String visibleName, String alias, boolean explicitAlias, List<String> authored) {
       this.id = id;
+      this.visibleName = visibleName;
       this.alias = alias;
       this.explicitAlias = explicitAlias;
       this.authored = authored;
@@ -173,6 +173,11 @@ final class NativeViewScope implements AutoCloseable {
       }
       return lengths;
     }
+  }
+
+  /** The names that the physical relation {@code id}, declared by this definition, is bound under in validation. */
+  List<String> handleNames(CoralObjectId id) {
+    return ImmutableList.of(NativeCalciteSchemas.HANDLE_SCHEMA, request.registerHandle(id));
   }
 
   /** The catalog relation that a relation node of the definition declares, or null if it declares none. */
@@ -204,11 +209,6 @@ final class NativeViewScope implements AutoCloseable {
     return request.isCatalogName(name);
   }
 
-  /** The failure for a reference that names no relation visible where it is written. */
-  NativeViewResolutionException invalidReference(String detail) {
-    return request.requestCatalog().failure(Category.INVALID_SQL, Stage.EXPAND, null, detail, null);
-  }
-
   /**
    * The typed failure for a relation of this definition that is confirmed to be absent: the provider reported its
    * exact identity missing, or its namespace does not exist, so it can only be reported as that missing identity.
@@ -216,12 +216,10 @@ final class NativeViewScope implements AutoCloseable {
    * definition's relations, and a relation that was found or that has not been confirmed absent.
    */
   NativeViewResolutionException confirmedMissing(SqlIdentifier node) {
-    if (!relationNames.contains(node.names)) {
+    CoralObjectId id = request.handleId(node.names);
+    if (id == null) {
       return null;
     }
-    List<String> names = node.names;
-    CoralObjectId id = request.requestCatalog()
-        .canonical(CoralObjectId.of(names.get(0), names.subList(1, names.size() - 1), names.get(names.size() - 1)));
     if (!request.requestCatalog().isConfirmedAbsent(id)) {
       return null;
     }

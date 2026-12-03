@@ -88,6 +88,8 @@ public final class NativeViewResolution implements AutoCloseable {
   private final JavaTypeFactory typeFactory;
   private final RelOptCluster cluster;
   private final CalciteSchema rootSchema;
+  private final CalciteSchema capturedSchema;
+  private final Map<String, CoralObjectId> handles = new HashMap<>();
   private final CalciteConnectionConfig connectionConfig;
   private boolean closed;
 
@@ -98,6 +100,8 @@ public final class NativeViewResolution implements AutoCloseable {
     this.typeFactory = new CoralJavaTypeFactoryImpl(new HiveTypeSystem());
     this.cluster = RelOptCluster.create(new VolcanoPlanner(), new HiveRexBuilder(typeFactory));
     this.rootSchema = CalciteSchema.createRootSchema(false, false, "", new NativeCalciteSchemas.RootSchema(this));
+    this.capturedSchema =
+        CalciteSchema.createRootSchema(false, false, "", new NativeCalciteSchemas.CapturedRootSchema(this));
     Properties properties = new Properties();
     properties.setProperty(CalciteConnectionProperty.CASE_SENSITIVE.camelName(), String.valueOf(false));
     this.connectionConfig = new CalciteConnectionConfigImpl(properties);
@@ -183,7 +187,7 @@ public final class NativeViewResolution implements AutoCloseable {
    */
   public NativeSourceValidation newSourceValidation() {
     checkOpen();
-    NativeViewScope scope = newScope(null, null);
+    NativeViewScope scope = newScope(null, null, capturedSchema);
     return new NativeSourceValidation(scope.getValidator(), scope.getFunctionResolver());
   }
 
@@ -208,6 +212,7 @@ public final class NativeViewResolution implements AutoCloseable {
     }
     scopes.clear();
     resolved.clear();
+    handles.clear();
     active.clear();
     activeSet.clear();
     catalog.close();
@@ -248,6 +253,25 @@ public final class NativeViewResolution implements AutoCloseable {
   String uniqueRecognizedCatalog(String name) {
     Set<String> candidates = catalogCandidates(name);
     return candidates.size() == 1 ? candidates.iterator().next() : null;
+  }
+
+  /** A new private handle for one declared occurrence of the relation with the exact identity {@code id}. */
+  String registerHandle(CoralObjectId id) {
+    checkOpen();
+    String handle = "h" + handles.size();
+    handles.put(handle, id);
+    return handle;
+  }
+
+  /** The identity a handle stands for, or null if there is no such handle. */
+  CoralObjectId handleTarget(String handle) {
+    return handles.get(handle);
+  }
+
+  /** The identity that the names of a relation node stand for if they are those of a handle, else null. */
+  CoralObjectId handleId(List<String> names) {
+    return names.size() == 2 && NativeCalciteSchemas.HANDLE_SCHEMA.equals(names.get(0)) ? handles.get(names.get(1))
+        : null;
   }
 
   /**
@@ -410,7 +434,7 @@ public final class NativeViewResolution implements AutoCloseable {
       if (definition.getDefaultCatalog() != null) {
         implicitCatalogs.add(definition.getDefaultCatalog());
       }
-      NativeViewScope scope = newScope(id, definition);
+      NativeViewScope scope = newScope(id, definition, rootSchema);
       SqlNode sqlNode = scope.parse(definition);
       RelRoot root = scope.convert(sqlNode);
       RelNode plan;
@@ -438,9 +462,9 @@ public final class NativeViewResolution implements AutoCloseable {
     }
   }
 
-  private NativeViewScope newScope(CoralObjectId viewId, CoralViewDefinition definition) {
+  private NativeViewScope newScope(CoralObjectId viewId, CoralViewDefinition definition, CalciteSchema schema) {
     NativeViewScope scope =
-        new NativeViewScope(this, viewId, definition, rootSchema, typeFactory, cluster, connectionConfig);
+        new NativeViewScope(this, viewId, definition, schema, typeFactory, cluster, connectionConfig);
     scopes.add(scope);
     return scope;
   }

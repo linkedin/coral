@@ -53,19 +53,15 @@ import com.linkedin.coral.common.catalog.CoralObjectId;
  */
 final class NativeRelationQualifier {
   private final NativeViewScope scope;
-  private final Set<List<String>> qualified;
   private final List<Occurrence> occurrences = new ArrayList<>();
-  private final List<Reference> references = new ArrayList<>();
   private final List<Frame> frames = new ArrayList<>();
   private final Set<String> allNames = new HashSet<>();
 
   /**
-   * @param scope qualifies the names of a relation as written to its identity
-   * @param qualified receives the qualified names of every relation rewritten
+   * @param scope resolves the names of a relation as written to its identity
    */
-  NativeRelationQualifier(NativeViewScope scope, Set<List<String>> qualified) {
+  NativeRelationQualifier(NativeViewScope scope) {
     this.scope = scope;
-    this.qualified = qualified;
   }
 
   void qualify(SqlNode root) {
@@ -90,13 +86,10 @@ final class NativeRelationQualifier {
         } while (!allNames.add(lower(alias)));
         occurrence.internalAlias = alias;
         occurrence.wrap(alias);
-      } else if (!occurrence.alias.equals(occurrence.id.getName())) {
-        // The provider stores the relation under another name than the one written: the written one stays visible.
+      } else {
+        // The relation is read through a private handle: the name that was written stays visible.
         occurrence.wrap(occurrence.alias);
       }
-    }
-    for (Reference reference : references) {
-      reference.rewrite();
     }
   }
 
@@ -104,8 +97,8 @@ final class NativeRelationQualifier {
   Map<SqlNode, NativeViewScope.VisibleRelation> relations() {
     Map<SqlNode, NativeViewScope.VisibleRelation> relations = new IdentityHashMap<>();
     for (Occurrence occurrence : occurrences) {
-      relations.put(occurrence.relation, new NativeViewScope.VisibleRelation(occurrence.id, occurrence.visibleAs(),
-          occurrence.explicit, occurrence.authored));
+      relations.put(occurrence.relation, new NativeViewScope.VisibleRelation(occurrence.id, occurrence.alias,
+          occurrence.visibleAs(), occurrence.explicit, occurrence.authored));
     }
     return relations;
   }
@@ -145,46 +138,12 @@ final class NativeRelationQualifier {
   /** The names visible in one query block, and the catalog relations among them. */
   private static final class Frame {
     final Frame parent;
-    final Map<String, Integer> names = new HashMap<>();
     final List<Occurrence> occurrences = new ArrayList<>();
     // Every name declared by a block nested in this one, which could hide a name of this block there.
     final Set<String> descendantNames = new HashSet<>();
 
     Frame(Frame parent) {
       this.parent = parent;
-    }
-
-    Occurrence occurrenceNamed(String lowerName) {
-      for (Occurrence occurrence : occurrences) {
-        if (lower(occurrence.alias).equals(lowerName)) {
-          return occurrence;
-        }
-      }
-      return null;
-    }
-  }
-
-  /** An identifier bound to an occurrence, rewritten once every occurrence knows the name it is visible under. */
-  private static final class Reference {
-    final SqlIdentifier identifier;
-    final Occurrence occurrence;
-    // Captured before any rewrite: the parser may use one identifier node in several places.
-    final List<String> suffix;
-
-    Reference(SqlIdentifier identifier, Occurrence occurrence) {
-      this.identifier = identifier;
-      this.occurrence = occurrence;
-      this.suffix = ImmutableList.copyOf(identifier.names.subList(1, identifier.names.size()));
-    }
-
-    void rewrite() {
-      if (occurrence.internalAlias == null) {
-        return;
-      }
-      List<String> names = new ArrayList<>();
-      names.add(occurrence.internalAlias);
-      names.addAll(suffix);
-      identifier.setNames(ImmutableList.copyOf(names), null);
     }
   }
 
@@ -222,8 +181,6 @@ final class NativeRelationQualifier {
           visit(operand, commonTableExpressions, own);
         }
       }
-    } else if (node instanceof SqlIdentifier) {
-      bind((SqlIdentifier) node, frame);
     } else if (node instanceof SqlCall) {
       for (SqlNode operand : ((SqlCall) node).getOperandList()) {
         visit(operand, commonTableExpressions, frame);
@@ -299,17 +256,11 @@ final class NativeRelationQualifier {
 
   private CoralObjectId qualifyRelation(SqlIdentifier relation) {
     CoralObjectId id = scope.qualifyRelation(relation.names);
-    List<String> names = new ArrayList<>();
-    names.add(id.getCatalog());
-    names.addAll(id.getNamespace());
-    names.add(id.getName());
-    relation.setNames(ImmutableList.copyOf(names), null);
-    qualified.add(relation.names);
+    relation.setNames(scope.handleNames(id), null);
     return id;
   }
 
   private void show(Frame frame, String name) {
-    frame.names.merge(lower(name), 1, Integer::sum);
     allNames.add(lower(name));
     for (Frame ancestor = frame.parent; ancestor != null; ancestor = ancestor.parent) {
       ancestor.descendantNames.add(lower(name));
@@ -333,34 +284,6 @@ final class NativeRelationQualifier {
         for (Occurrence occurrence : group) {
           occurrence.needsAlias = true;
         }
-      }
-    }
-  }
-
-  /**
-   * Binds a reference written {@code name.rest} or {@code name.*} whose first name is an alias declared by this block
-   * or an enclosing one, so that it can follow a renamed occurrence. Anything else is left for the validator.
-   */
-  private void bind(SqlIdentifier identifier, Frame frame) {
-    if (frame == null) {
-      return;
-    }
-    List<String> names = identifier.names;
-    if (names.size() < 2) {
-      return;
-    }
-    String first = lower(names.get(0));
-    for (Frame f = frame; f != null; f = f.parent) {
-      Integer count = f.names.get(first);
-      if (count != null) {
-        if (count > 1) {
-          throw scope.invalidReference("the qualifier names more than one relation in scope");
-        }
-        Occurrence occurrence = f.occurrenceNamed(first);
-        if (occurrence != null) {
-          references.add(new Reference(identifier, occurrence));
-        }
-        return;
       }
     }
   }

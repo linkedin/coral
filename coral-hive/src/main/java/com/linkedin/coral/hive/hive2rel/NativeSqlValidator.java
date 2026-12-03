@@ -149,20 +149,28 @@ final class NativeSqlValidator extends HiveSqlValidator {
   }
 
   /**
-   * Binds one reference, one lexical frame at a time from the innermost. In a frame a first name that is an alias or
-   * a column of one of its inputs is local, and Calcite binds the whole reference. Failing that, the longest prefix
-   * that denotes the identity of an input of that frame without an explicit alias is a physical path, and the
-   * reference is replaced by one through that input's alias. Only a reference that the frame claims neither way is
-   * considered in the enclosing frame.
+   * Binds one reference, one lexical frame at a time from the innermost. In a frame:
+   * <ol>
+   * <li>a first name that the author can use for an input of the frame, as an alias or as the name of a relation
+   * written without one, claims the reference. It is replaced by the name the input is registered under, which
+   * differs when the input had to be renamed, and the rest of the reference is left to Calcite. Two inputs with that
+   * name make the reference ambiguous;</li>
+   * <li>a first name that is a column of an input is local, and the reference is replaced by one that names that
+   * input;</li>
+   * <li>the longest prefix that denotes the identity of a physical input without an explicit alias is a physical
+   * path, and the reference is replaced by one through that input.</li>
+   * </ol>
+   * Only a reference that the frame claims in none of these ways is considered in the enclosing frame.
    */
   private SqlNode bindIdentifier(SqlIdentifier identifier, SqlValidatorScope sqlScope) {
     List<String> names = identifier.names;
     boolean star = identifier.isStar();
     int parts = star ? names.size() - 1 : names.size();
-    // The shortest physical path is namespace.table, followed by a column unless the reference is a star.
-    if (parts < (star ? 2 : 3)) {
+    if (parts < (star ? 1 : 2)) {
       return identifier;
     }
+    // The shortest physical path is namespace.table, followed by a column unless the reference is a star.
+    boolean physicalPath = parts >= (star ? 2 : 3);
     SqlNameMatcher matcher = getCatalogReader().nameMatcher();
     String first = names.get(0);
     int longest = star ? parts : parts - 1;
@@ -172,8 +180,28 @@ final class NativeSqlValidator extends HiveSqlValidator {
         continue;
       }
       ListScope inputs = (ListScope) frame;
-      if (isAliasOf(first, inputs, matcher)) {
-        return identifier;
+      List<NativeViewScope.VisibleRelation> physical = new ArrayList<>();
+      List<String> claimed = new ArrayList<>();
+      for (SqlValidatorNamespace input : inputs.getChildren()) {
+        NativeViewScope.VisibleRelation relation = scope.relationOf(declarationOf(input));
+        if (relation != null) {
+          physical.add(relation);
+          if (matcher.matches(relation.visibleName, first)) {
+            claimed.add(relation.alias);
+          }
+        }
+      }
+      if (isNonRelationAlias(first, inputs, matcher)) {
+        claimed.add(first);
+      }
+      if (claimed.size() > 1) {
+        throw notFound(identifier);
+      }
+      if (claimed.size() == 1) {
+        return withFirst(identifier, claimed.get(0));
+      }
+      if (!physicalPath) {
+        continue;
       }
       List<String> owners = inputsWithColumn(identifier, first, inputs, matcher);
       if (owners.size() > 1) {
@@ -186,14 +214,7 @@ final class NativeSqlValidator extends HiveSqlValidator {
         lexical.addAll(names);
         return new SqlIdentifier(ImmutableList.copyOf(lexical), null, identifier.getParserPosition(), null);
       }
-      // Only the physical inputs of this frame, found by the identity of their relation node, can be named.
-      List<NativeViewScope.VisibleRelation> physical = new ArrayList<>();
-      for (SqlValidatorNamespace input : inputs.getChildren()) {
-        NativeViewScope.VisibleRelation relation = scope.relationOf(declarationOf(input));
-        if (relation != null && !relation.explicitAlias) {
-          physical.add(relation);
-        }
-      }
+      physical.removeIf(relation -> relation.explicitAlias);
       if (physical.isEmpty()) {
         continue;
       }
@@ -227,12 +248,20 @@ final class NativeSqlValidator extends HiveSqlValidator {
         }
       }
     }
-    // A path that names no input of the scope must not be left for Calcite to look up: that could read a relation
-    // the query does not use.
-    if (longest >= 3 && scope.isCatalogName(first) || star) {
+    // A path that names no input of the scope is never left for Calcite to look up as a relation.
+    if (physicalPath && (longest >= 2 && scope.isCatalogName(first) || star)) {
       throw notFound(identifier);
     }
     return identifier;
+  }
+
+  private static SqlIdentifier withFirst(SqlIdentifier identifier, String first) {
+    if (identifier.names.get(0).equals(first)) {
+      return identifier;
+    }
+    List<String> names = new ArrayList<>(identifier.names);
+    names.set(0, first);
+    return new SqlIdentifier(ImmutableList.copyOf(names), null, identifier.getParserPosition(), null);
   }
 
   private CalciteContextException notFound(SqlIdentifier identifier) {
@@ -266,10 +295,12 @@ final class NativeSqlValidator extends HiveSqlValidator {
     return node != null && node.getKind() == SqlKind.AS ? ((SqlCall) node).operand(0) : node;
   }
 
-  private static boolean isAliasOf(String alias, ListScope frame, SqlNameMatcher matcher) {
+  /** True if {@code alias} names an input of the frame that is not a relation the definition declares. */
+  private boolean isNonRelationAlias(String alias, ListScope frame, SqlNameMatcher matcher) {
     SqlValidatorScope.ResolvedImpl resolved = new SqlValidatorScope.ResolvedImpl();
     frame.resolve(ImmutableList.of(alias), matcher, false, resolved);
     // The input is judged by identity: a scope may answer for an input of the scope it was registered beside.
-    return resolved.count() == 1 && frame.getChildren().contains(resolved.only().namespace);
+    return resolved.count() == 1 && frame.getChildren().contains(resolved.only().namespace)
+        && scope.relationOf(declarationOf(resolved.only().namespace)) == null;
   }
 }
