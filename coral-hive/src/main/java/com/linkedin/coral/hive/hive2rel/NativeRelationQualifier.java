@@ -71,10 +71,10 @@ final class NativeRelationQualifier {
     for (Frame frame : frames) {
       separateImplicitCollisions(frame);
       for (Occurrence occurrence : frame.occurrences) {
+        // A name that another declaration of the block shares is a duplicate, and is never renamed to hide it from
+        // validation, whether the declarations are explicit or implicit and whatever a nested block declares.
         if (frame.descendantNames.contains(lower(occurrence.alias))
-            && (!occurrence.explicit || frame.nameCounts.get(lower(occurrence.alias)) == 1)) {
-          // An explicit alias is renamed only if it is the sole input of its block with that name: renaming never
-          // makes a duplicate name of one block valid.
+            && frame.nameCounts.get(lower(occurrence.alias)) == 1) {
           occurrence.needsAlias = true;
         }
       }
@@ -345,7 +345,8 @@ final class NativeRelationQualifier {
       for (Occurrence occurrence : group) {
         ids.add(occurrence.id);
       }
-      if (ids.size() > 1) {
+      // A declaration of the same name that is not one of these implicit relations makes the group a duplicate.
+      if (ids.size() > 1 && frame.nameCounts.get(lower(group.get(0).alias)) == group.size()) {
         for (Occurrence occurrence : group) {
           occurrence.needsAlias = true;
         }
