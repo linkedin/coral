@@ -198,7 +198,8 @@ public class HiveFunctionResolver {
   private Function boundNativeFunction(String authoredName, CoralViewUdf declared, int numOfOperands) {
     List<String> artifacts = ImmutableList.copyOf(declared.getArtifactCoordinates());
     String className = declared.getImplementationClass();
-    List<Object> declaration = ImmutableList.of(className, artifacts);
+    // Declared names match case-insensitively; two names are two declarations even if they declare the same thing.
+    List<Object> declaration = ImmutableList.of(authoredName.toLowerCase(Locale.ROOT), className, artifacts);
     HiveGenericUDFReturnTypeInference inference = nativeInferences.get(declaration);
     if (inference == null) {
       inference = new HiveGenericUDFReturnTypeInference(className, artifacts, false);
@@ -207,12 +208,14 @@ public class HiveFunctionResolver {
       }
       nativeInferences.put(declaration, inference);
     }
-    List<Object> binding = ImmutableList.of(className, artifacts, numOfOperands);
+    List<Object> binding = ImmutableList.of(authoredName.toLowerCase(Locale.ROOT), className, artifacts, numOfOperands);
     Function function = nativeFunctions.get(binding);
     if (function == null) {
       function = new Function(className,
-          new NativeBoundUdf(new SqlUserDefinedFunction(new SqlIdentifier(className, ZERO), inference, null,
-              createSqlOperandTypeChecker(numOfOperands), null, null), artifacts, authoredName, className));
+          new NativeBoundUdf(
+              new SqlUserDefinedFunction(new SqlIdentifier(className, ZERO), inference, null,
+                  createSqlOperandTypeChecker(numOfOperands), null, null),
+              comparisonName(binding), artifacts, authoredName, className));
       nativeFunctions.put(binding, function);
     }
     return function;
