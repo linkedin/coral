@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Correlate;
@@ -621,6 +622,154 @@ public class NativeViewExpansionTest {
         NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
       assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
     }
+  }
+
+  private static final CoralObjectId STRUCT_BASE = id("oh", "db1", "structbase");
+  // A real catalog path oh.a.b whose x has a different type than the lexical oh.a.b.x.
+  private static final CoralObjectId CATALOG_PATH = id("oh", "a", "b");
+
+  /** structbase.payload is a struct that, aliased as oh, has the nested path oh.a.b.x of type INT. */
+  private static NativeViewTestCatalog providerWithCatalogPath() {
+    return new NativeViewTestCatalog()
+        .put(STRUCT_BASE,
+            table(STRUCT_BASE, "payload:struct<a:struct<b:struct<x:int,arr:array<int>>>>",
+                "items:array<struct<a:struct<b:struct<x:int>>>>"))
+        .put(CATALOG_PATH, table(CATALOG_PATH, "x:string", "arr:array<string>"));
+  }
+
+  @DataProvider(name = "derivedLexicalFields")
+  public Object[][] derivedLexicalFields() {
+    return new Object[][] { { "SELECT oh.a.b.x FROM (SELECT payload AS oh FROM structbase) d" },
+
+        { "WITH d AS (SELECT payload AS oh FROM structbase) SELECT oh.a.b.x FROM d" },
+
+        // a lateral view output aliased oh
+        { "SELECT oh.a.b.x FROM structbase LATERAL VIEW explode(items) t AS oh" } };
+  }
+
+  /**
+   * A field named oh exposed by a derived table, CTE or lateral view binds before the catalog path oh.a.b, which is
+   * never read.
+   */
+  @Test(dataProvider = "derivedLexicalFields")
+  public void testDerivedFieldBindsBeforeCatalogPath(String sql) throws Exception {
+    NativeViewTestCatalog provider = providerWithCatalogPath();
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Collections.singletonList(STRUCT_BASE), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+    }
+    assertEquals(provider.reads(CATALOG_PATH), 0, sql);
+  }
+
+  @DataProvider(name = "derivedFieldBesidePhysical")
+  public Object[][] derivedFieldBesidePhysical() {
+    return new Object[][] { { "SELECT oh.a.b.x FROM (SELECT payload AS oh FROM structbase) d JOIN oh.a.b ON TRUE" },
+
+        { "WITH d AS (SELECT payload AS oh FROM structbase) SELECT oh.a.b.x FROM d JOIN oh.a.b ON TRUE" } };
+  }
+
+  /**
+   * The derived field oh still claims oh.a.b.x when the physical relation oh.a.b is itself an unaliased input: the
+   * result is the derived INT, not the physical STRING.
+   */
+  @Test(dataProvider = "derivedFieldBesidePhysical")
+  public void testDerivedFieldShadowsVisiblePhysicalRelation(String sql) throws Exception {
+    NativeViewTestCatalog provider = providerWithCatalogPath();
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      RelNode rel = request.expand();
+      assertEquals(new HashSet<>(scanIds(request, rel)), new HashSet<>(Arrays.asList(STRUCT_BASE, CATALOG_PATH)), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+    }
+    assertEquals(provider.reads(CATALOG_PATH), 1, sql);
+  }
+
+  @DataProvider(name = "outOfScopeBesideDerived")
+  public Object[][] outOfScopeBesideDerived() {
+    String derived = " FROM oh.db1.base JOIN (SELECT x AS marker FROM aux) d ON TRUE";
+    return new Object[][] { { "SELECT oh.DB1.base.x" + derived }, { "SELECT oh.DB1.base.*" + derived },
+
+        // in a filter
+        { "SELECT oh.db1.base.x" + derived + " WHERE oh.DB1.base.x IS NOT NULL" },
+
+        // in a join predicate
+        { "SELECT oh.db1.base.x FROM oh.db1.base JOIN (SELECT x AS marker FROM aux) d ON oh.DB1.base.x = d.marker" },
+
+        // beside a lateral view
+        { "SELECT oh.DB1.base.x FROM oh.db1.base LATERAL VIEW explode(arr) t AS e" } };
+  }
+
+  /**
+   * A derived or lateral input supplies no lexical oh, so oh.DB1.base names the distinct, out-of-scope relation: the
+   * expression fails validation, and that relation is never read.
+   */
+  @Test(dataProvider = "outOfScopeBesideDerived")
+  public void testOutOfScopeQualifierBesideDerivedInputFails(String sql) throws Exception {
+    CoralObjectId inScope = id("oh", "db1", "base");
+    CoralObjectId outOfScope = id("oh", "DB1", "base");
+    CoralObjectId aux = id("oh", "db1", "aux");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(inScope, table(inScope, "x:int", "arr:array<int>"))
+        .put(outOfScope, table(outOfScope, "x:int", "arr:array<int>")).put(aux, table(aux, "x:int"))
+        .failOn(outOfScope, new IllegalStateException("sentinel: the out-of-scope relation must not be read"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+    assertEquals(provider.reads(outOfScope), 0, sql);
+  }
+
+  /** Control: the in-scope spelling beside the same derived input binds. */
+  @Test
+  public void testInScopeQualifierBesideDerivedInputBinds() throws Exception {
+    CoralObjectId inScope = id("oh", "db1", "base");
+    CoralObjectId aux = id("oh", "db1", "aux");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(inScope, table(inScope, "x:int")).put(aux, table(aux, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+    String sql = "SELECT oh.db1.base.x FROM oh.db1.base JOIN (SELECT x AS marker FROM aux) d ON TRUE";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Arrays.asList(inScope, aux), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+    }
+  }
+
+  @DataProvider(name = "derivedArrayIndexes")
+  public Object[][] derivedArrayIndexes() {
+    return new Object[][] { { "SELECT oh.a.b.arr[0] AS v FROM (SELECT payload AS oh FROM structbase) d" },
+
+        // the outermost SELECT, the first type-derivation candidate, cannot bind oh; the inner one can
+        { "SELECT v FROM (SELECT oh.a.b.arr[0] AS v FROM (SELECT payload AS oh FROM structbase) d) t" } };
+  }
+
+  /**
+   * Array-index type derivation binds the derived field oh in each candidate's own scope: the index is rewritten for
+   * the INT array, a candidate that cannot bind oh does not rebind it to the catalog path, and that path is never read.
+   */
+  @Test(dataProvider = "derivedArrayIndexes")
+  public void testArrayIndexTypeDerivationBindsDerivedField(String sql) throws Exception {
+    NativeViewTestCatalog provider = providerWithCatalogPath();
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:int")))) {
+      RelNode rel = request.expand();
+      String plan = RelOptUtil.toString(rel);
+      assertEquals(scanIds(request, rel), Collections.singletonList(STRUCT_BASE), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, plan);
+      assertTrue(plan.matches("(?s).*ITEM\\([^\\n]*, 1\\).*"), plan);
+    }
+    assertEquals(provider.reads(CATALOG_PATH), 0, sql);
   }
 
   @DataProvider(name = "catalogLikeLocalNames")

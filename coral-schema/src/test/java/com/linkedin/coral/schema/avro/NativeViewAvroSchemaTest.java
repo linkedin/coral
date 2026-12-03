@@ -370,6 +370,41 @@ public class NativeViewAvroSchemaTest {
     }
   }
 
+  private static Schema inferLateralView(String explodedAlias) {
+    CoralObjectId arrBase = id("oh", "db1", "arrbase");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(arrBase, table(arrBase, "x:int not null", "arr:array<string>"));
+    NativeCoralView root = localView(ROOT, "SELECT b.x AS base_x, e." + explodedAlias + " AS exploded_x FROM arrbase b "
+        + "LATERAL VIEW explode(b.arr) e AS " + explodedAlias, struct("base_x:int", "exploded_x:string"));
+    return infer(provider, root);
+  }
+
+  /** Control: a lateral view output named y; base_x is a required INT and exploded_x a STRING. */
+  @Test
+  public void testLateralViewOutputWithAUniqueName() {
+    Schema control = inferLateralView("y");
+
+    assertEquals(fieldNames(control), Arrays.asList("base_x", "exploded_x"), control.toString());
+    assertFalse(isNullable(control.getField("base_x").schema()), control.toString());
+    assertEquals(fieldType(control, "base_x").getType(), Schema.Type.INT, control.toString());
+    assertEquals(fieldType(control, "exploded_x").getType(), Schema.Type.STRING, control.toString());
+  }
+
+  /**
+   * The lateral view's output column x has the same name as the base column x; both are projected under unique names,
+   * so inference matches the control whose exploded column is named y.
+   */
+  @Test
+  public void testLateralViewOutputNamedLikeABaseColumn() {
+    Schema control = inferLateralView("y");
+    Schema schema = inferLateralView("x");
+
+    assertEquals(fieldNames(schema), Arrays.asList("base_x", "exploded_x"), schema.toString());
+    for (String field : fieldNames(control)) {
+      assertEquals(schema.getField(field).schema(), control.getField(field).schema(), schema.toString());
+    }
+  }
+
   @Test
   public void testInferenceUsesCapturesOnly() {
     NativeViewTestCatalog provider = provider("x:int");
