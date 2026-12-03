@@ -2296,6 +2296,114 @@ public class NativeViewExpansionTest {
     assertEquals(provider.totalReads(), 2, sql);
   }
 
+  private static final CoralObjectId LATERAL_BASE = id("oh", "db1", "base");
+  private static final CoralObjectId LATERAL_OTHER = id("oh", "db1", "other");
+  private static final CoralObjectId LATERAL_OUTER = id("oh", "db1", "outer_t");
+
+  /** base (id, arr), other (k) and outer_t (id, e, missing), recording naming and discovery. */
+  private static RemapRecordingCatalog lateralProvider() {
+    RemapRecordingCatalog provider = new RemapRecordingCatalog();
+    provider.put(LATERAL_BASE, table(LATERAL_BASE, "id:bigint", "arr:array<int>"))
+        .put(LATERAL_OTHER, table(LATERAL_OTHER, "k:int"))
+        .put(LATERAL_OUTER, table(LATERAL_OUTER, "id:bigint", "e:int", "missing:int"));
+    return provider;
+  }
+
+  /** Expands {@code sql} and returns its plan, checking that no lateral alias or label reached the provider. */
+  private static String lateralPlan(String sql, String stored, List<CoralObjectId> scans) throws Exception {
+    RemapRecordingCatalog provider = lateralProvider();
+    CoralObjectId root = id("oh", "db1", "root");
+    String plan;
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct(stored)))) {
+      RelNode rel = request.expand();
+      plan = RelOptUtil.toString(rel);
+      assertEquals(new HashSet<>(scanIds(request, rel)), new HashSet<>(scans), plan);
+    }
+    for (CoralObjectId named : provider.named) {
+      List<String> components = new ArrayList<>(named.getNamespace());
+      components.add(named.getCatalog());
+      components.add(named.getName());
+      for (String component : components) {
+        assertFalse(component.contains("$") || component.equalsIgnoreCase("t") || component.equalsIgnoreCase("q"),
+            "named " + provider.named);
+      }
+    }
+    for (String call : provider.discovered) {
+      assertTrue(call.equals("getCatalogNames") || call.equals("getNamespaces oh") || call.endsWith(" oh [db1]"),
+          "discovered " + provider.discovered);
+    }
+    for (CoralObjectId scan : scans) {
+      assertEquals(provider.reads(scan), 1, sql);
+    }
+    assertEquals(provider.totalReads(), new HashSet<>(scans).size(), sql);
+    return plan;
+  }
+
+  @DataProvider(name = "shadowedLateralAliases")
+  public Object[][] shadowedLateralAliases() {
+    String threeFrames = "SELECT t.id AS v FROM db1.outer_t AS t WHERE EXISTS (SELECT 1 FROM db1.base "
+        + "LATERAL VIEW explode(base.arr) t AS e WHERE t.e = 5 AND EXISTS (SELECT 1 FROM db1.other AS %s WHERE %s.k = 1))";
+    String explicitColumn = "SELECT t.e AS v FROM db1.base LATERAL VIEW explode(base.arr) t AS e "
+        + "WHERE EXISTS (SELECT 1 FROM db1.other AS %s WHERE %s.k = 1)";
+    String defaultColumn = "SELECT t.col AS v FROM db1.base LATERAL VIEW explode(base.arr) t "
+        + "WHERE EXISTS (SELECT 1 FROM db1.other AS %s WHERE %s.k = 1)";
+    return new Object[][] {
+        // a lateral alias t between an outer t and an inner t: t.e is the exploded element, not the outer e
+        { threeFrames, "v:bigint", Arrays.asList(LATERAL_OUTER, LATERAL_BASE, LATERAL_OTHER) },
+
+        // a lateral alias t shadowed by an inner t, with an explicit and a default column name
+        { explicitColumn, "v:int", Arrays.asList(LATERAL_BASE, LATERAL_OTHER) },
+
+        { defaultColumn, "v:int", Arrays.asList(LATERAL_BASE, LATERAL_OTHER) } };
+  }
+
+  /**
+   * A lateral view alias t that a nested input also declares keeps owning its own references: each view expands to
+   * exactly the plan of the same view with the nested input named q, and only its declared tables are read, once,
+   * with no lateral alias reaching the provider.
+   */
+  @Test(dataProvider = "shadowedLateralAliases")
+  public void testShadowedLateralAliasOwnsItsReferences(String template, String stored, List<CoralObjectId> scans)
+      throws Exception {
+    String control = lateralPlan(String.format(template, "q", "q"), stored, scans);
+    String shadowed = lateralPlan(String.format(template, "t", "t"), stored, scans);
+
+    assertEquals(shadowed, control);
+  }
+
+  /**
+   * Control for the three-frame view: with the nested input named q, the lateral predicate reads the local exploded
+   * element and the innermost predicate reads other.k; the outer e is not correlated.
+   */
+  @Test
+  public void testLateralPredicateReadsTheExplodedElement() throws Exception {
+    String plan = lateralPlan("SELECT t.id AS v FROM db1.outer_t AS t WHERE EXISTS (SELECT 1 FROM db1.base "
+        + "LATERAL VIEW explode(base.arr) t AS e WHERE t.e = 5 AND EXISTS (SELECT 1 FROM db1.other AS q WHERE q.k = 1))",
+        "v:bigint", Arrays.asList(LATERAL_OUTER, LATERAL_BASE, LATERAL_OTHER));
+
+    assertTrue(plan.contains("=($2, 5)"), plan);
+    assertFalse(plan.matches("(?s).*\\$cor\\d+\\.e\\b.*"), plan);
+    assertTrue(plan.contains("=($0, 1)"), plan);
+  }
+
+  /**
+   * A missing field qualified by a lateral alias is owned by that alias and fails, even though the outer alias of the
+   * same name has that field.
+   */
+  @Test
+  public void testMissingFieldOfALateralAliasDoesNotFallBackToOuter() {
+    RemapRecordingCatalog provider = lateralProvider();
+    CoralObjectId root = id("oh", "db1", "root");
+    String sql = "SELECT t.id AS v FROM db1.outer_t AS t WHERE EXISTS (SELECT 1 FROM db1.base "
+        + "LATERAL VIEW explode(base.arr) t AS e WHERE t.missing = 5)";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:bigint")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
