@@ -24,6 +24,7 @@ import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
 import com.linkedin.coral.common.catalog.TableType;
 import com.linkedin.coral.common.types.CoralDataType;
 import com.linkedin.coral.common.types.CoralDataTypes;
+import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.common.utils.NativeFailures;
 
@@ -256,6 +257,7 @@ final class NativeRequestCatalog implements CoralCatalog {
   private CoralTable snapshot(CoralObjectId id, CoralTable table, Stage stage) {
     if (table instanceof NativeCoralView) {
       // Immutable by construction: its stored schema was detached when it was created.
+      rejectDuplicateStoredNames(id, ((NativeCoralView) table).getSchema(), stage);
       return table;
     }
     String name;
@@ -310,12 +312,28 @@ final class NativeRequestCatalog implements CoralCatalog {
     Map<String, String> copy =
         Collections.unmodifiableMap(properties == null ? new HashMap<String, String>() : new HashMap<>(properties));
     if (definition.isPresent()) {
+      rejectDuplicateStoredNames(id, detached, stage);
       return NativeCoralView.of(id, detached, copy, definition.get());
     }
     if (hiveCopy != null && !definition.isPresent()) {
       return new CapturedHiveTable(hiveCopy, copy, detached);
     }
     return new CapturedTable(name, copy, type, detached);
+  }
+
+  /**
+   * A native view's stored top-level names identify its output columns, and a name repeated, exactly or in case only,
+   * cannot be kept: the later column is rejected, rather than renamed when a row type is built.
+   */
+  private void rejectDuplicateStoredNames(CoralObjectId id, StructType stored, Stage stage) {
+    java.util.Set<String> seen = new java.util.HashSet<>();
+    List<StructField> fields = stored.getFields();
+    for (int i = 0; i < fields.size(); i++) {
+      if (!seen.add(fields.get(i).getName().toLowerCase(java.util.Locale.ROOT))) {
+        throw failure(Category.INVALID_METADATA, stage, id,
+            "the stored row type repeats a column name at stored column " + i, null);
+      }
+    }
   }
 
   /**
