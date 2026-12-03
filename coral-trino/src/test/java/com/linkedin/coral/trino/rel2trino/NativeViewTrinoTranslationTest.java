@@ -1003,40 +1003,48 @@ public class NativeViewTrinoTranslationTest {
     return actual;
   }
 
+  /** The emitted alias of the scan mapped to trino.tgt.{@code target}. */
+  private static String aliasOf(String trino, String target) {
+    Matcher scan = Pattern.compile("\"trino\"\\.\"tgt\"\\.\"" + target + "\" AS \"([^\"]+)\"").matcher(trino);
+    assertTrue(scan.find(), trino);
+    return scan.group(1);
+  }
+
   @DataProvider(name = "typeDependentCollidingCaptures")
   public Object[][] typeDependentCollidingCaptures() {
     String join = " FROM oh.db1.base a JOIN oh.db1.base.other c ON a.x = c.d";
     List<String> joined = Collections.singletonList("2s|p2");
     List<CoralObjectId> both = Arrays.asList(BASE, DEEPER);
     return new Object[][] {
-        // both oh.db1.base and the table oh.db1.base.other in its same-path namespace are captured
-        { "SELECT concat(a.x, 's') AS z, c.payload AS p" + join, both, joined, true },
+        // both oh.db1.base and the table oh.db1.base.other in its same-path namespace are captured; the cast operand is
+        // the short table's x in one and the deeper table's d in the other
+        { "SELECT concat(a.x, 's') AS z, c.payload AS p" + join, both, joined, "short_t.x" },
 
-        { "SELECT concat(c.d, 's') AS z, c.payload AS p" + join, both, joined, true },
+        { "SELECT concat(c.d, 's') AS z, c.payload AS p" + join, both, joined, "deep_t.d" },
 
         // the type-dependent expression is in the later UNION ALL arm
         { "SELECT 'k' AS z, 'none' AS p FROM oh.db1.base "
             + "UNION ALL SELECT concat(d, 's') AS z, payload AS p FROM oh.db1.base.other", both, Arrays.asList("2s|p2",
-                "3s|p3", "k|none", "k|none"), true },
+                "3s|p3", "k|none", "k|none"), "deep_t.d" },
 
         // controls: the colliding join without a type-dependent rewrite, the deeper table alone, and a noncolliding join
-        { "SELECT c.payload AS z, c.payload AS p" + join, both, Collections.singletonList("p2|p2"), false },
+        { "SELECT c.payload AS z, c.payload AS p" + join, both, Collections.singletonList("p2|p2"), null },
 
         { "SELECT concat(d, 's') AS z, payload AS p FROM oh.db1.base.other", Collections.singletonList(DEEPER), Arrays
-            .asList("2s|p2", "3s|p3"), true },
+            .asList("2s|p2", "3s|p3"), "deep_t.d" },
 
         { "SELECT concat(a.x, 's') AS z, c.payload AS p FROM oh.db1.base a JOIN oh.db1.others.other c ON a.x = c.d", Arrays
-            .asList(BASE, NONCOLLIDING), joined, true } };
+            .asList(BASE, NONCOLLIDING), joined, "short_t.x" } };
   }
 
   /**
    * Generated source validation sees every captured table, including oh.db1.base and oh.db1.base.other together. The
-   * mapper sees exactly the captured canonical IDs, the SQL names only mapped targets, a type-dependent INT operand is
-   * cast to VARCHAR, and the executed rows show which table each column came from.
+   * mapper sees exactly the captured canonical IDs, the SQL names only mapped targets, the type-dependent operand of
+   * the intended scan is cast to VARCHAR, and the executed rows show which table each column came from.
    */
   @Test(dataProvider = "typeDependentCollidingCaptures")
   public void testTypeDependentRewriteWithCollidingCaptures(String sql, List<CoralObjectId> captured,
-      List<String> expected, boolean rewritten) throws Exception {
+      List<String> expected, String castInput) throws Exception {
     NativeViewTestCatalog provider = providerWithCollidingTables();
     List<CoralObjectId> mapped = new ArrayList<>();
     String trino =
@@ -1047,7 +1055,14 @@ public class NativeViewTrinoTranslationTest {
       assertEquals(provider.reads(id), 1, trino);
     }
     assertFalse(trino.contains("\"oh\""), trino);
-    assertEquals(trino.matches("(?s).*CAST\\([^()]*\"[xd]\" AS VARCHAR.*"), rewritten, trino);
+    if (castInput == null) {
+      assertFalse(trino.contains("CAST("), trino);
+    } else {
+      String[] targetAndColumn = castInput.split("\\.");
+      String operand = "\"" + aliasOf(trino, targetAndColumn[0]) + "\".\"" + targetAndColumn[1] + "\"";
+      assertEquals(count(trino, Pattern.quote("CAST(" + operand + " AS VARCHAR")), 1, trino);
+      assertEquals(count(trino, "CAST\\("), 1, trino);
+    }
     assertEquals(runOverCollidingTargets(trino), expected, trino);
   }
 
@@ -1065,7 +1080,35 @@ public class NativeViewTrinoTranslationTest {
    */
   @Test(dataProvider = "deeperTables")
   public void testGeneratedValidationMakesNoProviderCalls(CoralObjectId deeper) throws Exception {
-    NativeViewTestCatalog provider = providerWithCollidingTables();
+    java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
+    List<String> discoveries = new ArrayList<>();
+    NativeViewTestCatalog provider = new NativeViewTestCatalog() {
+      @Override
+      public List<String> getCatalogNames() {
+        record("catalogs");
+        return super.getCatalogNames();
+      }
+
+      @Override
+      public List<List<String>> getNamespaces(String catalog) {
+        record("namespaces " + catalog);
+        return super.getNamespaces(catalog);
+      }
+
+      @Override
+      public List<String> getTableNames(String catalog, List<String> namespace) {
+        record("tables " + catalog + "." + namespace);
+        return super.getTableNames(catalog, namespace);
+      }
+
+      private void record(String call) {
+        if (armed.get()) {
+          discoveries.add(call);
+        }
+      }
+    };
+    provider.put(BASE, table(BASE, "x:int")).put(DEEPER, table(DEEPER, "d:int", "payload:string")).put(NONCOLLIDING,
+        table(NONCOLLIDING, "d:int", "payload:string"));
     String sql = "SELECT concat(a.x, 's') AS z, c.payload AS p FROM oh.db1.base a JOIN "
         + String.join(".", deeper.getCatalog(), String.join(".", deeper.getNamespace()), deeper.getName())
         + " c ON a.x = c.d";
@@ -1076,6 +1119,7 @@ public class NativeViewTrinoTranslationTest {
         NativeViewResolution.open(provider, ROOT, localView(ROOT, sql, struct("z:string", "p:string")))) {
       request.expand();
       int readsAfterExpansion = provider.totalReads();
+      armed.set(true);
       IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call during emission");
       provider.failOn(BASE, sentinel).failOn(deeper, sentinel).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
         canonicalized.add(id);
@@ -1086,6 +1130,7 @@ public class NativeViewTrinoTranslationTest {
       assertEquals(provider.totalReads(), readsAfterExpansion, trino);
     }
     assertEquals(canonicalized, Collections.emptyList(), trino);
+    assertEquals(discoveries, Collections.emptyList(), trino);
     assertEquals(new HashSet<>(mapped), new HashSet<>(Arrays.asList(BASE, deeper)), trino);
     assertEquals(runOverCollidingTargets(trino), Collections.singletonList("2s|p2"), trino);
   }
