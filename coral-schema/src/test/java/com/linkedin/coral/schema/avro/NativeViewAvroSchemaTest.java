@@ -16,6 +16,8 @@ import org.apache.avro.Schema;
 import org.apache.avro.SchemaParseException;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rel.core.Correlate;
+import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.hadoop.hive.metastore.api.FieldSchema;
 import org.apache.hadoop.hive.metastore.api.SerDeInfo;
@@ -1029,6 +1031,120 @@ public class NativeViewAvroSchemaTest {
     assertEquals(fieldNames(schema), Collections.singletonList(name), schema.toString());
     assertPartnerField(schema, name, Schema.Type.INT, name + " doc", 0);
     assertEquals(provider.totalReads(), 1);
+  }
+
+  private static final CoralObjectId LEFT_T = id("oh", "db1", "left_t");
+
+  /** The field names of the first join or correlate in {@code rel}, in ordinal order, or null when it has none. */
+  private static List<String> firstJoinFields(RelNode rel) {
+    List<List<String>> joins = new ArrayList<>();
+    new RelVisitor() {
+      @Override
+      public void visit(RelNode node, int ordinal, RelNode parent) {
+        if ((node instanceof Join || node instanceof Correlate) && joins.isEmpty()) {
+          joins.add(node.getRowType().getFieldNames());
+        }
+        super.visit(node, ordinal, parent);
+      }
+    }.go(rel);
+    return joins.isEmpty() ? null : joins.get(0);
+  }
+
+  /**
+   * Expands {@code sql} over left_t and right_t, checks that it has a join or correlate and, when given, its exact field
+   * names, then infers in flex mode with every provider call failing, and checks each table was read once.
+   */
+  private static Schema inferOverJoin(NativeViewTestCatalog provider, String sql, StructType stored,
+      List<String> joinFields, int tables) throws Exception {
+    Schema schema;
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, localView(ROOT, sql, stored))) {
+      RelNode rel = request.expand();
+      List<String> actual = firstJoinFields(rel);
+      if (joinFields == null) {
+        assertNull(actual, org.apache.calcite.plan.RelOptUtil.toString(rel));
+      } else {
+        assertNotNull(actual, org.apache.calcite.plan.RelOptUtil.toString(rel));
+        if (!joinFields.isEmpty()) {
+          assertEquals(actual, joinFields, org.apache.calcite.plan.RelOptUtil.toString(rel));
+        }
+      }
+      IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call after expansion");
+      provider.onRead(id -> {
+        throw sentinel;
+      }).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
+        throw sentinel;
+      });
+      schema = ViewToAvroSchemaConverter.inferNativeView(request, false, false);
+    }
+    assertEquals(provider.reads(LEFT_T), 1);
+    assertEquals(provider.totalReads(), tables);
+    return schema;
+  }
+
+  private static void assertNullableField(Schema schema, String name, Schema.Type type) {
+    Schema.Field field = schema.getField(name);
+    assertNotNull(field, schema.toString());
+    assertTrue(isNullable(field.schema()), schema.toString());
+    assertEquals(nonNull(field.schema()).getType(), type, schema.toString());
+  }
+
+  @DataProvider(name = "joinsWithGeneratedFieldNames")
+  public Object[][] joinsWithGeneratedFieldNames() {
+    return new Object[][] {
+        // a nullable NOT IN, expanded to a join that carries Calcite's generated fields
+        { new String[] { "id:int", "payload:string" }, new String[] { "id:int" }, "SELECT id FROM left_t WHERE id NOT IN (SELECT id FROM right_t)", "id:int", Collections
+            .emptyList(), 2 },
+
+        // a join of two inputs whose fields are both named $f1: the right one is $f10 in the join
+        { new String[] { "$f1:int" }, new String[] { "$f1:int" }, "SELECT l.`$f1` AS v FROM left_t l JOIN right_t r ON l.`$f1` = r.`$f1`", "v:int", Arrays
+            .asList("$f1", "$f10"), 2 },
+
+        // controls: the quoted field of a single scan, an ordinary join, and NOT EXISTS
+        { new String[] { "$f1:int" }, new String[] { "$f1:int" }, "SELECT `$f1` AS v FROM left_t", "v:int", null, 1 },
+
+        { new String[] { "id:int" }, new String[] { "id:int" }, "SELECT l.id AS v FROM left_t l JOIN right_t r ON l.id = r.id", "v:int", Collections
+            .emptyList(), 2 },
+
+        { new String[] { "id:int", "payload:string" }, new String[] { "id:int" }, "SELECT id FROM left_t WHERE NOT EXISTS (SELECT 1 FROM right_t WHERE right_t.id = left_t.id)", "id:int", Collections
+            .emptyList(), 2 } };
+  }
+
+  /**
+   * A join whose Calcite row carries generated field names that are not valid Avro names infers in flex mode: the
+   * result is exactly the stored nullable INT column, with no generated field.
+   */
+  @Test(dataProvider = "joinsWithGeneratedFieldNames")
+  public void testJoinWithGeneratedFieldNamesInfers(String[] left, String[] right, String sql, String stored,
+      List<String> joinFields, int tables) throws Exception {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(LEFT_T, table(LEFT_T, left)).put(RIGHT_T, table(RIGHT_T, right));
+
+    Schema schema = inferOverJoin(provider, sql, struct(stored), joinFields, tables);
+
+    String name = stored.split(":")[0];
+    assertEquals(fieldNames(schema), Collections.singletonList(name), schema.toString());
+    assertNullableField(schema, name, Schema.Type.INT);
+  }
+
+  /**
+   * The right input's $f1 becomes $f10 in a join of the two scans, and the Avro-compatible spelling of $f10 is taken by
+   * a real left field _x24f10. Each projected slot keeps its own field: the stored names and order, the right BIGINT,
+   * the left STRING decoy and the left INT.
+   */
+  @Test
+  public void testJoinFieldNameCollidingAfterSanitizationKeepsEachSlot() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(LEFT_T, table(LEFT_T, "$f1:int", "_x24f10:string"))
+        .put(RIGHT_T, table(RIGHT_T, "k:int", "$f1:bigint"));
+    String sql = "SELECT r.`$f1` AS RightV, l.`_x24f10` AS Decoy, l.`$f1` AS LeftV "
+        + "FROM left_t l JOIN right_t r ON l.`$f1` = r.k";
+
+    Schema schema = inferOverJoin(provider, sql, struct("RightV:bigint", "Decoy:string", "LeftV:int"),
+        Arrays.asList("$f1", "_x24f10", "k", "$f10"), 2);
+
+    assertEquals(fieldNames(schema), Arrays.asList("RightV", "Decoy", "LeftV"), schema.toString());
+    assertNullableField(schema, "RightV", Schema.Type.LONG);
+    assertNullableField(schema, "Decoy", Schema.Type.STRING);
+    assertNullableField(schema, "LeftV", Schema.Type.INT);
   }
 
   @Test
