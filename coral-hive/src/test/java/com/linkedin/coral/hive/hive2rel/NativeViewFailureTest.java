@@ -630,6 +630,49 @@ public class NativeViewFailureTest {
     }
   }
 
+  @DataProvider(name = "wrappedInterruptedIo")
+  public Object[][] wrappedInterruptedIo() {
+    return new Object[][] {
+        // a socket timeout is not an interruption of the request
+        { new java.net.SocketTimeoutException("synthetic timeout"), false },
+
+        // control: a genuine interrupted I/O is
+        { new java.io.InterruptedIOException("synthetic interrupted read"), true },
+
+        // a timeout caused by an actual interruption still counts as one
+        { (java.io.InterruptedIOException) new java.net.SocketTimeoutException("synthetic timeout")
+            .initCause(new InterruptedException("synthetic interrupt")), true } };
+  }
+
+  /**
+   * A provider failure caused by a socket timeout leaves the interrupt flag clear on the first expansion and its
+   * replay, while one caused by a genuine interrupted I/O sets it on both; either way the typed failure keeps the
+   * provider's exception as its direct cause, and the dependency is fetched once.
+   */
+  @Test(dataProvider = "wrappedInterruptedIo")
+  public void testProviderTimeoutIsNotAnInterruption(java.io.InterruptedIOException inner, boolean interrupts)
+      throws Exception {
+    IllegalStateException failure = new IllegalStateException("synthetic provider read failed", inner);
+    NativeViewTestCatalog provider =
+        joinProvider(new IllegalStateException("unused")).clearFailures().failOn(LEFT, failure);
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, SELECT_LEFT, struct("v:int")))) {
+      assertFalse(Thread.interrupted());
+      NativeViewResolutionException first = expectNativeFailure(request::expand);
+      assertEquals(Thread.interrupted(), interrupts, "interrupt flag after the first failure");
+      assertFailure(first, PROVIDER_FAILURE, LOOKUP, ROOT, LEFT);
+      assertSame(first.getCause(), failure);
+      provider.clearFailures();
+
+      assertSameFailure(expectNativeFailure(request::expand), first);
+      assertEquals(Thread.interrupted(), interrupts, "interrupt flag after the replay");
+      assertEquals(provider.reads(LEFT), 1);
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
   /** A physical table whose schema accessor fails while {@code failure} is set, counting schema reads. */
   private static final class CountingFailingSchemaTable implements CoralTable {
     private RuntimeException failure;
