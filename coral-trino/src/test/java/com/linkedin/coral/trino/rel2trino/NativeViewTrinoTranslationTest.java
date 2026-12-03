@@ -663,4 +663,45 @@ public class NativeViewTrinoTranslationTest {
     }
     return count;
   }
+
+  @DataProvider(name = "siblingQualifiedReads")
+  public Object[][] siblingQualifiedReads() {
+    return new Object[][] { { "SELECT db1.base.x FROM db1.base UNION ALL SELECT db1.base.x FROM db1.base", Arrays
+        .asList(1, 1, 2, 2) },
+
+        { "SELECT a.x FROM (SELECT db1.base.x FROM db1.base) a "
+            + "JOIN (SELECT db1.base.x AS y FROM db1.base) b ON a.x = b.y", Arrays.asList(1, 2) },
+
+        // each branch reads its own relation
+        { "SELECT db1.base.x FROM db1.base UNION ALL SELECT db2.base.x FROM db2.base", Arrays.asList(1, 2, 3, 4) },
+
+        // controls: the same reads through aliases
+        { "SELECT p.x FROM db1.base p UNION ALL SELECT q.x FROM db1.base q", Arrays.asList(1, 1, 2, 2) },
+
+        { "SELECT a.x FROM (SELECT p.x FROM db1.base p) a JOIN (SELECT q.x AS y FROM db1.base q) b ON a.x = b.y", Arrays
+            .asList(1, 2) } };
+  }
+
+  /**
+   * Sibling subqueries and UNION ALL branches each read with qualified references. Executed over db1.base {1, 2} and
+   * db2.base {3, 4}, each branch returns its own relation's rows.
+   */
+  @Test(dataProvider = "siblingQualifiedReads")
+  public void testSiblingScopesReadIndependently(String sql, List<Integer> expected) throws Exception {
+    CoralObjectId second = id("oh", "db2", "base");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, table(BASE, "x:int")).put(second, table(second, "x:int"));
+    String trino = translate(provider, localView(ROOT, sql, struct("x:int")),
+        mapping(BASE, id("trino", "db1", "base"), second, id("trino", "db2", "base"))).getSql();
+
+    Map<List<String>, List<Integer>> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "base"), Arrays.asList(1, 2));
+    tables.put(Arrays.asList("trino", "db2", "base"), Arrays.asList(3, 4));
+    List<Integer> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.run(trino, tables)) {
+      actual.add((Integer) row.get(0));
+    }
+    Collections.sort(actual);
+    assertEquals(actual, expected, trino);
+  }
 }

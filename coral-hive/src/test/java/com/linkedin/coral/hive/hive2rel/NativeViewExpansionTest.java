@@ -905,6 +905,73 @@ public class NativeViewExpansionTest {
     assertEquals(provider.totalReads(), 1, "only canonical identities may reach the provider");
   }
 
+  @DataProvider(name = "canonicalizedImplicitAliases")
+  public Object[][] canonicalizedImplicitAliases() {
+    return new Object[][] { { "SELECT base_alias.x FROM base_alias" }, { "SELECT base_alias.* FROM base_alias" },
+
+        { "SELECT db1.base_alias.x FROM db1.base_alias" },
+
+        // control: an explicit alias
+        { "SELECT b.x FROM base_alias b" } };
+  }
+
+  /**
+   * The provider canonicalizes base_alias to base. The relation is still visible under its authored implicit name
+   * base_alias, so qualified columns and stars bind to it, and only the canonical identity is read.
+   */
+  @Test(dataProvider = "canonicalizedImplicitAliases")
+  public void testCanonicalizedRelationKeepsItsAuthoredImplicitAlias(String sql) throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog()
+        .canonicalizeWith(id -> "base_alias".equals(id.getName()) ? base : id).put(base, table(base, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Collections.singletonList(base), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+    }
+    assertEquals(provider.totalReads(), 1, sql);
+  }
+
+  @DataProvider(name = "siblingScopeQualifiers")
+  public Object[][] siblingScopeQualifiers() {
+    return new Object[][] {
+        // the second branch names db2.base, which no branch reads
+        { "SELECT db1.base.x FROM db1.base UNION ALL SELECT db2.base.x FROM db1.base", id("oh", "db2", "base") },
+
+        { "SELECT a.x FROM (SELECT db1.base.x FROM db1.base) a "
+            + "JOIN (SELECT db2.base.x AS y FROM db1.base) b ON a.x = b.y", id("oh", "db2", "base") },
+
+        // the second branch names db1.base, which only the first branch reads
+        { "SELECT db1.base.x FROM db1.base UNION ALL SELECT db1.base.x FROM db2.base", null } };
+  }
+
+  /**
+   * Sibling subqueries and UNION ALL branches have separate scopes. A qualifier naming a relation that is not in its
+   * own branch fails validation, even when a sibling reads that relation, and an out-of-scope relation is not read.
+   */
+  @Test(dataProvider = "siblingScopeQualifiers")
+  public void testQualifierDoesNotBindToASiblingScope(String sql, CoralObjectId unread) throws Exception {
+    CoralObjectId first = id("oh", "db1", "base");
+    CoralObjectId second = id("oh", "db2", "base");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(first, table(first, "x:int")).put(second, table(second, "x:int"));
+    if (unread != null) {
+      provider.failOn(unread, new IllegalStateException("sentinel: the out-of-scope relation must not be read"));
+    }
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+    if (unread != null) {
+      assertEquals(provider.reads(unread), 0, sql);
+    }
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
