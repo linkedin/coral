@@ -1,0 +1,441 @@
+/**
+ * Copyright 2026 LinkedIn Corporation. All rights reserved.
+ * Licensed under the BSD-2 Clause license.
+ * See LICENSE in the project root for license information.
+ */
+package com.linkedin.coral.hive.hive2rel;
+
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
+import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import org.apache.calcite.plan.RelOptUtil;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Project;
+import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexInputRef;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.runtime.CalciteContextException;
+import org.apache.calcite.sql.type.OperandTypes;
+import org.apache.calcite.sql.type.ReturnTypes;
+import org.apache.calcite.sql.type.SqlOperandTypeChecker;
+import org.apache.calcite.sql.type.SqlReturnTypeInference;
+import org.apache.calcite.sql.type.SqlTypeFamily;
+import org.apache.calcite.sql.type.SqlTypeName;
+import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
+import org.testng.annotations.Test;
+
+import com.linkedin.coral.common.catalog.CoralObjectId;
+import com.linkedin.coral.common.catalog.CoralViewUdf;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
+import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunction;
+import com.linkedin.coral.spark.CoralSpark;
+import com.linkedin.coral.spark.SparkViewExpansion;
+import com.linkedin.coral.spark.containers.SparkUDFInfo;
+import com.linkedin.coral.trino.rel2trino.RelToTrinoConverter;
+import com.linkedin.coral.trino.rel2trino.TrinoUdfRequirement;
+import com.linkedin.coral.trino.rel2trino.TrinoViewTranslation;
+
+import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
+import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
+import static com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog.*;
+import static org.testng.Assert.*;
+
+
+/**
+ * Native views declaring a UDF whose implementation class is statically registered with one or with two overloads.
+ * Calcite selects the registered overload of each call, and the call keeps that overload together with the declaration
+ * it was authored with, through expansion, generated type validation and Spark and Trino emission. The registrations
+ * use class names of this fixture only, since the registry is global to the JVM, which this test runs in alone; no
+ * artifact is fetched: the declared coordinates are not in the filesystem-only Ivy fixture repository.
+ */
+public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
+  private static final String SINGLE = "com.linkedin.coral.fixture.overload.SingleOverloadUdf";
+  private static final String OVERLOADED = "com.linkedin.coral.fixture.overload.OverloadedUdf";
+  private static final String STATIC_NAME = "fixture_overloaded_static";
+
+  // Distinct instances, so the selected overload is identified by its checker and inference, not by its position.
+  private static final SqlOperandTypeChecker SINGLE_CHECKER = OperandTypes.family(SqlTypeFamily.INTEGER);
+  private static final SqlReturnTypeInference SINGLE_RETURN = ReturnTypes.explicit(SqlTypeName.INTEGER);
+  private static final SqlOperandTypeChecker ONE_CHECKER = OperandTypes.family(SqlTypeFamily.INTEGER);
+  private static final SqlReturnTypeInference ONE_RETURN = ReturnTypes.explicit(SqlTypeName.INTEGER);
+  private static final SqlOperandTypeChecker TWO_CHECKER =
+      OperandTypes.family(SqlTypeFamily.INTEGER, SqlTypeFamily.INTEGER);
+  private static final SqlReturnTypeInference TWO_RETURN = ReturnTypes.explicit(SqlTypeName.BIGINT);
+  private static final SqlOperandTypeChecker STATIC_ONE_CHECKER = OperandTypes.family(SqlTypeFamily.INTEGER);
+  private static final SqlOperandTypeChecker STATIC_TWO_CHECKER =
+      OperandTypes.family(SqlTypeFamily.INTEGER, SqlTypeFamily.INTEGER);
+
+  private static final List<String> COORDINATES = Collections.singletonList("ivy://com.example:synthetic-overload:1.0");
+  private static final List<String> OTHER_COORDINATES =
+      Collections.singletonList("ivy://com.example:synthetic-overload:2.0");
+
+  private static final CoralObjectId ROOT = id("oh", "db1", "root");
+  private static final CoralObjectId BASE = id("oh", "db1", "base");
+
+  static {
+    StaticHiveFunctionRegistry.createAddUserDefinedFunction(SINGLE, SINGLE_RETURN, SINGLE_CHECKER);
+    StaticHiveFunctionRegistry.createAddUserDefinedFunction(OVERLOADED, ONE_RETURN, ONE_CHECKER);
+    StaticHiveFunctionRegistry.createAddUserDefinedFunction(OVERLOADED, TWO_RETURN, TWO_CHECKER);
+    StaticHiveFunctionRegistry.createAddUserDefinedFunction(STATIC_NAME, ReturnTypes.INTEGER, STATIC_ONE_CHECKER);
+    StaticHiveFunctionRegistry.createAddUserDefinedFunction(STATIC_NAME, ReturnTypes.BIGINT, STATIC_TWO_CHECKER);
+  }
+
+  private static final CoralViewUdf SINGLE_ALIAS = CoralViewUdf.of("test_alias", SINGLE, COORDINATES);
+  private static final CoralViewUdf OVERLOADED_ALIAS = CoralViewUdf.of("test_alias", OVERLOADED, COORDINATES);
+
+  @BeforeClass
+  public void installRepository() throws Exception {
+    // Any artifact fetch resolves against this filesystem-only repository, which has none of the declared coordinates.
+    NativeUdfArtifactFixture.install();
+  }
+
+  /** What one output produced, and how many generated candidates it validated. */
+  private static final class Emitted<T> {
+    private final T output;
+    private final long candidates;
+
+    private Emitted(T output, long candidates) {
+      this.output = output;
+      this.candidates = candidates;
+    }
+  }
+
+  /**
+   * Expands {@code sql} over base (x int), then produces one output with every provider call failing, checking, also
+   * when the output fails, that nothing was read after expansion.
+   */
+  private static <T> Emitted<T> emit(String sql, String stored, Function<NativeViewResolution, T> output,
+      CoralViewUdf... udfs) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, sql, struct(stored.split(";")), udfs))) {
+      request.expand();
+      assertEquals(provider.totalReads(), 1, "base was not read exactly once by the expansion");
+      IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call after expansion");
+      provider.onRead(id -> {
+        throw sentinel;
+      }).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
+        throw sentinel;
+      });
+      long created = request.createdGeneratedCandidates();
+      try {
+        T result = output.apply(request);
+        return new Emitted<>(result, request.createdGeneratedCandidates() - created);
+      } finally {
+        assertEquals(provider.totalReads(), 1);
+      }
+    }
+  }
+
+  private static RelNode expand(String sql, String stored, CoralViewUdf... udfs) {
+    return emit(sql, stored, NativeViewResolution::expand, udfs).output;
+  }
+
+  private static TrinoViewTranslation trino(NativeViewResolution request) {
+    return RelToTrinoConverter.convert(request, source -> Optional.of(id("trino", "db1", "base")));
+  }
+
+  private static SparkViewExpansion spark(NativeViewResolution request) {
+    return CoralSpark.expandNativeView(request, source -> Optional.of(id("spark_catalog", "db", "base")),
+        Optional.empty());
+  }
+
+  private static int count(String text, String literal) {
+    Matcher matcher = Pattern.compile(Pattern.quote(literal)).matcher(text);
+    int count = 0;
+    while (matcher.find()) {
+      count++;
+    }
+    return count;
+  }
+
+  /** The call computing output {@code ordinal}, through projections that only pass it on. */
+  private static RexCall callOf(RelNode rel, int ordinal) {
+    RelNode node = rel;
+    int index = ordinal;
+    while (node instanceof Project) {
+      RexNode expression = ((Project) node).getProjects().get(index);
+      if (expression instanceof RexCall) {
+        return (RexCall) expression;
+      }
+      index = ((RexInputRef) expression).getIndex();
+      node = node.getInput(0);
+    }
+    throw new AssertionError("no call for output " + ordinal + " in " + RelOptUtil.toString(rel));
+  }
+
+  /**
+   * Asserts output {@code ordinal} calls the registered overload with {@code checker} and {@code inference}, with its
+   * arity and type, bound to the declaration {@code name} of {@code implementation} with {@code coordinates}.
+   */
+  private static VersionedSqlUserDefinedFunction assertDeclaredCall(RelNode rel, int ordinal, String name,
+      String implementation, List<String> coordinates, SqlOperandTypeChecker checker, SqlReturnTypeInference inference,
+      int arity, SqlTypeName type) {
+    String plan = RelOptUtil.toString(rel);
+    RexCall call = callOf(rel, ordinal);
+    assertTrue(call.getOperator() instanceof VersionedSqlUserDefinedFunction, plan);
+    VersionedSqlUserDefinedFunction udf = (VersionedSqlUserDefinedFunction) call.getOperator();
+    assertSame(udf.getOperandTypeChecker(), checker, plan);
+    assertSame(udf.getReturnTypeInference(), inference, plan);
+    assertEquals(call.getOperands().size(), arity, plan);
+    assertEquals(call.getType().getSqlTypeName(), type, plan);
+    assertEquals(rel.getRowType().getFieldList().get(ordinal).getType().getSqlTypeName(), type, plan);
+    assertEquals(udf.getOriginalViewTextFunctionName(), name, plan);
+    assertEquals(udf.getFunctionClassName(), implementation, plan);
+    assertEquals(udf.getIvyDependencies(), coordinates, plan);
+    return udf;
+  }
+
+  private static void assertOverloadCall(RelNode rel, int ordinal, int arity) {
+    assertDeclaredCall(rel, ordinal, "test_alias", OVERLOADED, COORDINATES, arity == 1 ? ONE_CHECKER : TWO_CHECKER,
+        arity == 1 ? ONE_RETURN : TWO_RETURN, arity, arity == 1 ? SqlTypeName.INTEGER : SqlTypeName.BIGINT);
+  }
+
+  private static SparkUDFInfo sparkRequirement(String implementation, String name, List<String> coordinates) {
+    List<URI> uris = new ArrayList<>();
+    for (String coordinate : coordinates) {
+      uris.add(URI.create(coordinate));
+    }
+    return new SparkUDFInfo(implementation, name, uris, SparkUDFInfo.UDFTYPE.HIVE_CUSTOM_UDF);
+  }
+
+  /** The requirements of {@code expansion} for fixture classes, with their multiplicity. */
+  private static List<SparkUDFInfo> fixtureRequirements(SparkViewExpansion expansion) {
+    List<SparkUDFInfo> requirements = new ArrayList<>();
+    for (SparkUDFInfo udf : expansion.getUdfs()) {
+      if (udf.getClassName().startsWith("com.linkedin.coral.fixture.overload.")) {
+        requirements.add(udf);
+      }
+    }
+    return requirements;
+  }
+
+  /**
+   * Control: a declaration of a class registered with one candidate binds that candidate with its declaration, and both
+   * emitters lower and require it, also through a type-dependent rewrite.
+   */
+  @Test
+  public void testSingleRegisteredCandidateKeepsItsDeclaration() {
+    RelNode rel = expand("SELECT test_alias(x) AS v FROM base", "v:int", SINGLE_ALIAS);
+    assertDeclaredCall(rel, 0, "test_alias", SINGLE, COORDINATES, SINGLE_CHECKER, SINGLE_RETURN, 1,
+        SqlTypeName.INTEGER);
+
+    SparkViewExpansion spark = emit("SELECT test_alias(x) AS v FROM base", "v:int",
+        NativeRegisteredOverloadUdfLoaderIsolatedTest::spark, SINGLE_ALIAS).output;
+    assertEquals(count(spark.getSql(), "test_alias(base.x)"), 1, spark.getSql());
+    assertEquals(fixtureRequirements(spark),
+        Collections.singletonList(sparkRequirement(SINGLE, "test_alias", COORDINATES)));
+
+    Emitted<TrinoViewTranslation> trino = emit("SELECT named_struct('a', test_alias(x)) AS v FROM base",
+        "v:struct<a:int>", NativeRegisteredOverloadUdfLoaderIsolatedTest::trino, SINGLE_ALIAS);
+    assertTrue(trino.candidates > 0, "no generated candidate was validated");
+    assertEquals(
+        count(trino.output.getSql(), "CAST(ROW(\"single_overload_udf\"(\"base\".\"x\")) AS ROW(\"a\" INTEGER))"), 1,
+        trino.output.getSql());
+    assertEquals(trino.output.getUdfs(),
+        Collections.singletonList(new TrinoUdfRequirement("single_overload_udf", SINGLE, COORDINATES)));
+  }
+
+  @DataProvider(name = "overloadArities")
+  public Object[][] overloadArities() {
+    return new Object[][] { { "SELECT test_alias(x) AS a FROM base", "a:int", new int[] { 1 } }, { "SELECT test_alias(x, x) AS a FROM base", "a:bigint", new int[] { 2 } }, { "SELECT test_alias(x) AS a, test_alias(x, x) AS b FROM base", "a:int;b:bigint", new int[] { 1, 2 } }, { "SELECT test_alias(x, x) AS a, test_alias(x) AS b FROM base", "a:bigint;b:int", new int[] { 2, 1 } } };
+  }
+
+  /**
+   * Each call of a declaration whose class is registered with an INT one-operand and a BIGINT two-operand overload
+   * binds the overload Calcite selects for its operands, with that overload's checker, inference and type, together
+   * with the declaration.
+   */
+  @Test(dataProvider = "overloadArities")
+  public void testRegisteredOverloadsKeepTheSelectedOverloadAndDeclaration(String sql, String stored, int[] arities) {
+    RelNode rel = expand(sql, stored, OVERLOADED_ALIAS);
+
+    for (int i = 0; i < arities.length; i++) {
+      assertOverloadCall(rel, i, arities[i]);
+    }
+  }
+
+  /** A call matching no registered overload fails in Calcite's validation, and no artifact is fetched instead. */
+  @Test
+  public void testCallMatchingNoRegisteredOverloadFailsExpansion() {
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> expand("SELECT test_alias(x, x, x) AS v FROM base", "v:bigint", OVERLOADED_ALIAS));
+
+    assertFailure(e, INVALID_SQL, EXPAND, ROOT);
+    Throwable cause = e;
+    while (cause != null && !(cause instanceof CalciteContextException)) {
+      cause = cause.getCause();
+    }
+    assertNotNull(cause, "the failure is not Calcite's validation failure");
+  }
+
+  @DataProvider(name = "mixedArities")
+  public Object[][] mixedArities() {
+    return new Object[][] { { "SELECT test_alias(x) AS a, test_alias(x, x) AS b FROM base", "a:int;b:bigint" }, { "SELECT test_alias(x, x) AS a, test_alias(x) AS b FROM base", "a:bigint;b:int" } };
+  }
+
+  /** Spark emits both overloads under the authored name and requires the declaration once. */
+  @Test(dataProvider = "mixedArities")
+  public void testRegisteredOverloadsInSpark(String sql, String stored) {
+    SparkViewExpansion spark =
+        emit(sql, stored, NativeRegisteredOverloadUdfLoaderIsolatedTest::spark, OVERLOADED_ALIAS).output;
+
+    assertEquals(count(spark.getSql(), "test_alias(base.x)"), 1, spark.getSql());
+    assertEquals(count(spark.getSql(), "test_alias(base.x, base.x)"), 1, spark.getSql());
+    assertFalse(spark.getSql().contains(OVERLOADED), spark.getSql());
+    assertEquals(fixtureRequirements(spark),
+        Collections.singletonList(sparkRequirement(OVERLOADED, "test_alias", COORDINATES)));
+  }
+
+  /** Trino emits both overloads under the class's function name and requires the declaration once. */
+  @Test(dataProvider = "mixedArities")
+  public void testRegisteredOverloadsInTrino(String sql, String stored) {
+    TrinoViewTranslation trino =
+        emit(sql, stored, NativeRegisteredOverloadUdfLoaderIsolatedTest::trino, OVERLOADED_ALIAS).output;
+
+    assertEquals(count(trino.getSql(), "\"overloaded_udf\"(\"base\".\"x\")"), 1, trino.getSql());
+    assertEquals(count(trino.getSql(), "\"overloaded_udf\"(\"base\".\"x\", \"base\".\"x\")"), 1, trino.getSql());
+    assertFalse(trino.getSql().contains(OVERLOADED), trino.getSql());
+    assertEquals(trino.getUdfs(),
+        Collections.singletonList(new TrinoUdfRequirement("overloaded_udf", OVERLOADED, COORDINATES)));
+  }
+
+  private static final String UNION_ONE = "extract_union(named_struct('tag', 0, 'field0', test_alias(x)))";
+  private static final String UNION_TWO = "extract_union(named_struct('tag', 0, 'field0', test_alias(x, x)))";
+
+  @DataProvider(name = "sparkTypeDependentOverloads")
+  public Object[][] sparkTypeDependentOverloads() {
+    return new Object[][] { { "SELECT " + UNION_ONE + " AS a, " + UNION_TWO
+        + " AS b FROM base", "a:struct<tag_0:int>;b:struct<tag_0:bigint>" }, { "SELECT " + UNION_TWO + " AS a, "
+            + UNION_ONE + " AS b FROM base", "a:struct<tag_0:bigint>;b:struct<tag_0:int>" } };
+  }
+
+  /**
+   * Spark's extract_union derives the union schema of a single-union struct of each call through generated validation:
+   * the selected overload's INT or BIGINT, with the declaration lowered and required.
+   */
+  @Test(dataProvider = "sparkTypeDependentOverloads")
+  public void testRegisteredOverloadTypesInSparkTypeDerivation(String sql, String stored) {
+    Emitted<SparkViewExpansion> emitted =
+        emit(sql, stored, NativeRegisteredOverloadUdfLoaderIsolatedTest::spark, OVERLOADED_ALIAS);
+    String spark = emitted.output.getSql();
+
+    assertTrue(emitted.candidates > 0, "no generated candidate was validated");
+    assertEquals(
+        count(spark, "coalesce_struct(named_struct('tag', 0, 'field0', test_alias(base.x)), 'uniontype<int>')"), 1,
+        spark);
+    assertEquals(
+        count(spark,
+            "coalesce_struct(named_struct('tag', 0, 'field0', test_alias(base.x, base.x)), 'uniontype<bigint>')"),
+        1, spark);
+    assertEquals(fixtureRequirements(emitted.output),
+        Collections.singletonList(sparkRequirement(OVERLOADED, "test_alias", COORDINATES)));
+  }
+
+  @DataProvider(name = "trinoTypeDependentOverloads")
+  public Object[][] trinoTypeDependentOverloads() {
+    return new Object[][] { { "SELECT named_struct('a', test_alias(x), 'b', test_alias(x, x)) AS v FROM base", "v:struct<a:int,b:bigint>", "CAST(ROW(\"overloaded_udf\"(\"base\".\"x\"), \"overloaded_udf\"(\"base\".\"x\", \"base\".\"x\")) "
+        + "AS ROW(\"a\" INTEGER, \"b\" BIGINT))" }, { "SELECT named_struct('a', test_alias(x, x), 'b', test_alias(x)) AS v FROM base", "v:struct<a:bigint,b:int>", "CAST(ROW(\"overloaded_udf\"(\"base\".\"x\", \"base\".\"x\"), \"overloaded_udf\"(\"base\".\"x\")) "
+            + "AS ROW(\"a\" BIGINT, \"b\" INTEGER))" } };
+  }
+
+  /**
+   * Trino's named_struct cast derives each field from the selected overload's INT or BIGINT through generated
+   * validation, with the declaration lowered and required.
+   */
+  @Test(dataProvider = "trinoTypeDependentOverloads")
+  public void testRegisteredOverloadTypesInTrinoTypeDerivation(String sql, String stored, String expected) {
+    Emitted<TrinoViewTranslation> emitted =
+        emit(sql, stored, NativeRegisteredOverloadUdfLoaderIsolatedTest::trino, OVERLOADED_ALIAS);
+
+    assertTrue(emitted.candidates > 0, "no generated candidate was validated");
+    assertEquals(count(emitted.output.getSql(), expected), 1, emitted.output.getSql());
+    assertEquals(emitted.output.getUdfs(),
+        Collections.singletonList(new TrinoUdfRequirement("overloaded_udf", OVERLOADED, COORDINATES)));
+  }
+
+  /**
+   * Control: an authored name that is a built-in or is itself statically registered with overloads keeps its ordinary
+   * operators, which no emitter requires, even when it is also declared.
+   */
+  @Test
+  public void testBuiltinAndStaticallyRegisteredNamesKeepPrecedence() {
+    RelNode builtin = expand("SELECT abs(x) AS v FROM base", "v:int", CoralViewUdf.of("abs", OVERLOADED, COORDINATES));
+    RexCall abs = callOf(builtin, 0);
+    assertFalse(abs.getOperator() instanceof VersionedSqlUserDefinedFunction, RelOptUtil.toString(builtin));
+    assertEquals(abs.getOperator().getName(), "ABS");
+
+    String sql = "SELECT " + STATIC_NAME + "(x) AS a, " + STATIC_NAME + "(x, x) AS b FROM base";
+    CoralViewUdf declared = CoralViewUdf.of(STATIC_NAME, OVERLOADED, COORDINATES);
+    RelNode registered = expand(sql, "a:int;b:bigint", declared);
+    SqlOperandTypeChecker[] checkers = { STATIC_ONE_CHECKER, STATIC_TWO_CHECKER };
+    SqlTypeName[] types = { SqlTypeName.INTEGER, SqlTypeName.BIGINT };
+    for (int i = 0; i < 2; i++) {
+      RexCall call = callOf(registered, i);
+      assertFalse(call.getOperator() instanceof VersionedSqlUserDefinedFunction, RelOptUtil.toString(registered));
+      assertSame(call.getOperator().getOperandTypeChecker(), checkers[i]);
+      assertEquals(call.getType().getSqlTypeName(), types[i]);
+    }
+
+    SparkViewExpansion spark =
+        emit(sql, "a:int;b:bigint", NativeRegisteredOverloadUdfLoaderIsolatedTest::spark, declared).output;
+    assertEquals(count(spark.getSql(), STATIC_NAME + "(base.x, base.x)"), 1, spark.getSql());
+    assertEquals(fixtureRequirements(spark), Collections.emptyList());
+    TrinoViewTranslation trino =
+        emit(sql, "a:int;b:bigint", NativeRegisteredOverloadUdfLoaderIsolatedTest::trino, declared).output;
+    assertEquals(count(trino.getSql(), "\"" + STATIC_NAME + "\"(\"base\".\"x\", \"base\".\"x\")"), 1, trino.getSql());
+    assertEquals(trino.getUdfs(), Collections.emptyList());
+  }
+
+  @DataProvider(name = "registeredDeclarationPairs")
+  public Object[][] registeredDeclarationPairs() {
+    return new Object[][] {
+        // one registered candidate: the behavior this change keeps
+        { SINGLE, SINGLE_CHECKER, SINGLE_RETURN, "single_overload_udf" },
+
+        // two registered candidates
+        { OVERLOADED, ONE_CHECKER, ONE_RETURN, "overloaded_udf" } };
+  }
+
+  /**
+   * Two declarations of one registered class with different coordinates, called with the same operand in one
+   * projection, each keep their own declaration: Spark requires each once, and Trino, which emits both under one
+   * function name, fails on their incompatible requirements.
+   */
+  @Test(dataProvider = "registeredDeclarationPairs")
+  public void testTwoDeclarationsOfOneRegisteredClassKeepTheirOwnCoordinates(String implementation,
+      SqlOperandTypeChecker checker, SqlReturnTypeInference inference, String trinoName) {
+    String sql = "SELECT alias_a(x) AS a, alias_b(x) AS b FROM base";
+    CoralViewUdf[] udfs = { CoralViewUdf.of("alias_a", implementation, COORDINATES), CoralViewUdf.of("alias_b",
+        implementation, OTHER_COORDINATES) };
+
+    RelNode rel = expand(sql, "a:int;b:int", udfs);
+    VersionedSqlUserDefinedFunction a =
+        assertDeclaredCall(rel, 0, "alias_a", implementation, COORDINATES, checker, inference, 1, SqlTypeName.INTEGER);
+    VersionedSqlUserDefinedFunction b = assertDeclaredCall(rel, 1, "alias_b", implementation, OTHER_COORDINATES,
+        checker, inference, 1, SqlTypeName.INTEGER);
+    assertNotSame(a, b);
+
+    SparkViewExpansion spark =
+        emit(sql, "a:int;b:int", NativeRegisteredOverloadUdfLoaderIsolatedTest::spark, udfs).output;
+    assertEquals(count(spark.getSql(), "alias_a(base.x)"), 1, spark.getSql());
+    assertEquals(count(spark.getSql(), "alias_b(base.x)"), 1, spark.getSql());
+    assertEquals(fixtureRequirements(spark), Arrays.asList(sparkRequirement(implementation, "alias_a", COORDINATES),
+        sparkRequirement(implementation, "alias_b", OTHER_COORDINATES)));
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> emit(sql, "a:int;b:int", NativeRegisteredOverloadUdfLoaderIsolatedTest::trino, udfs));
+    assertFailure(e, TRANSLATION, TRANSLATE, ROOT);
+    assertTrue(e.getMessage().contains("incompatible requirements"), e.getMessage());
+    assertTrue(e.getMessage().contains(trinoName), e.getMessage());
+  }
+}
