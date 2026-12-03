@@ -18,6 +18,7 @@ import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.NativeCoralView;
+import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
 import com.linkedin.coral.schema.avro.ViewToAvroSchemaConverter;
@@ -151,5 +152,55 @@ public class NativeViewThreeStageTest {
     assertTrue(normalized.matches(".*ORDER BY \\S*sort_key DESC.*"), "ordering lost: " + sql);
     assertTrue(normalized.matches(".*LIMIT 2\\b.*"), "limit lost: " + sql);
     assertTrue(normalized.indexOf("ORDER BY") < normalized.indexOf("LIMIT 2"), sql);
+  }
+
+  private static final String CORRELATED_EXISTS =
+      "SELECT o.x FROM db1.base o WHERE EXISTS (SELECT 1 FROM db2.base i WHERE i.x = o.x)";
+
+  private static NativeViewTestCatalog correlatedProvider() {
+    CoralObjectId inner = id("oh", "db2", "base");
+    return new NativeViewTestCatalog().put(BASE, table(BASE, "x:int")).put(inner, table(inner, "x:int"));
+  }
+
+  private static String trino(NativeViewResolution request) {
+    return RelToTrinoConverter
+        .convert(request, source -> Optional.of(CoralObjectId.of("trino", source.getNamespace(), source.getName())))
+        .getSql();
+  }
+
+  /** The Avro outcome as comparable text: the inferred schema, or the failure's category and stage. */
+  private static String avroOutcome(NativeViewResolution request) {
+    try {
+      return ViewToAvroSchemaConverter.inferNativeView(request, false, false).toString();
+    } catch (NativeViewResolutionException e) {
+      return e.getCategory() + "/" + e.getStage();
+    }
+  }
+
+  /**
+   * Spark cannot emit a correlated EXISTS. On one request it fails closed with a typed emission failure, and the
+   * failure leaves Trino translation and Avro inference on that same request exactly as they are without it.
+   */
+  @Test
+  public void testSparkEmissionFailureLeavesOtherStagesUsable() {
+    NativeCoralView root = localView(ROOT, CORRELATED_EXISTS, struct("x:int"));
+    String freshTrino;
+    try (NativeViewResolution fresh = NativeViewResolution.open(correlatedProvider(), ROOT, root)) {
+      freshTrino = trino(fresh);
+    }
+
+    try (NativeViewResolution request = NativeViewResolution.open(correlatedProvider(), ROOT, root)) {
+      String avroBefore = avroOutcome(request);
+
+      NativeViewResolutionException e = expectNativeFailure(() -> CoralSpark.expandNativeView(request,
+          source -> Optional.of(CoralObjectId.of("spark_catalog", source.getNamespace(), source.getName())),
+          Optional.empty()));
+      assertFailure(e, NativeViewResolutionException.Category.EMISSION, NativeViewResolutionException.Stage.EMIT_SPARK,
+          ROOT);
+      assertNotNull(e.getCause(), e.toString());
+
+      assertEquals(trino(request), freshTrino);
+      assertEquals(avroOutcome(request), avroBefore);
+    }
   }
 }
