@@ -1780,6 +1780,52 @@ public class NativeViewExpansionTest {
     }
   }
 
+  private static final CoralObjectId DUP_OUTER = id("oh", "db1", "outer_t");
+  private static final CoralObjectId DUP_A1 = id("oh", "db1", "a");
+  private static final CoralObjectId DUP_A2 = id("oh", "db2", "a");
+
+  @DataProvider(name = "sameFrameDuplicateNames")
+  public Object[][] sameFrameDuplicateNames() {
+    String duplicate = "SELECT 1 AS v FROM db1.outer_t AS a JOIN db1.a ON TRUE";
+    String distinct = "SELECT 1 AS v FROM db1.outer_t AS o JOIN db1.a ON TRUE";
+    return new Object[][] {
+        // an explicit alias a and an implicit a in one FROM, alone, beside a nested a, and beside a nested alias q
+        { duplicate, null }, { duplicate + " WHERE EXISTS (SELECT 1 FROM db2.a)", null },
+
+        { duplicate + " WHERE EXISTS (SELECT 1 FROM db2.a AS q)", null },
+
+        // control: with a distinct outer alias, the nested a is a valid shadow
+        { distinct + " WHERE EXISTS (SELECT 1 FROM db2.a)", Arrays.asList(DUP_OUTER, DUP_A1, DUP_A2) },
+
+        // controls: two distinct physical inputs with the same basename and no alias, by qualified name; a bare shared
+        // qualifier is ambiguous
+        { "SELECT db1.a.k AS v FROM db1.a JOIN db2.a ON db1.a.k = db2.a.unused", Arrays.asList(DUP_A1, DUP_A2) },
+
+        { "SELECT a.k AS v FROM db1.a JOIN db2.a ON db1.a.k = db2.a.unused", null } };
+  }
+
+  /**
+   * An explicit alias and another declaration with the same name in one FROM are a duplicate, whatever a nested query
+   * declares: the view is invalid SQL. A distinct outer alias makes the nested name a valid shadow, and distinct
+   * physical inputs that share a basename without aliases remain addressable by qualified name.
+   */
+  @Test(dataProvider = "sameFrameDuplicateNames")
+  public void testSameFrameDuplicateNameStaysInvalidBesideANestedDeclaration(String sql, List<CoralObjectId> scans)
+      throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(DUP_OUTER, table(DUP_OUTER, "v:int"))
+        .put(DUP_A1, table(DUP_A1, "k:int")).put(DUP_A2, table(DUP_A2, "unused:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:int")))) {
+      if (scans != null) {
+        assertEquals(scanIds(request, request.expand()), scans, sql);
+      } else {
+        assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+      }
+    }
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
