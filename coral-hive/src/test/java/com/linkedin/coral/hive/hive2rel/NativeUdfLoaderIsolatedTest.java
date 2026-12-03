@@ -316,4 +316,125 @@ public class NativeUdfLoaderIsolatedTest {
     assertEquals(operators.size(), 1, RelOptUtil.toString(rel));
     assertEquals(operators.get(0).getIvyDependencies(), Collections.singletonList(NativeUdfArtifactFixture.COORDINATE));
   }
+
+  /** The UDF call that output {@code ordinal} of {@code rel} computes, following projections and casts. */
+  private static RexCall udfCallOf(RelNode rel, int ordinal) {
+    RelNode node = rel;
+    int index = ordinal;
+    while (node instanceof org.apache.calcite.rel.core.Project) {
+      RexNode expression = ((org.apache.calcite.rel.core.Project) node).getProjects().get(index);
+      while (expression instanceof RexCall
+          && !(((RexCall) expression).getOperator() instanceof VersionedSqlUserDefinedFunction)
+          && ((RexCall) expression).getOperands().size() == 1) {
+        expression = ((RexCall) expression).getOperands().get(0);
+      }
+      if (expression instanceof RexCall) {
+        return (RexCall) expression;
+      }
+      index = ((org.apache.calcite.rex.RexInputRef) expression).getIndex();
+      node = node.getInput(0);
+    }
+    throw new AssertionError("no UDF call for output " + ordinal + " in " + RelOptUtil.toString(rel));
+  }
+
+  /** Asserts output {@code ordinal} is a call of {@code name}'s declaration with its arity, artifact and type. */
+  private static void assertUdfCall(RelNode rel, int ordinal, String name, int arity, String coordinate,
+      SqlTypeName type) {
+    String plan = RelOptUtil.toString(rel);
+    RexCall call = udfCallOf(rel, ordinal);
+    assertTrue(call.getOperator() instanceof VersionedSqlUserDefinedFunction, plan);
+    VersionedSqlUserDefinedFunction udf = (VersionedSqlUserDefinedFunction) call.getOperator();
+    assertEquals(call.getOperands().size(), arity, plan);
+    assertEquals(call.getType().getSqlTypeName(), type, plan);
+    assertEquals(udf.getFunctionClassName(), NativeUdfArtifactFixture.WORKING_UDF, plan);
+    assertEquals(udf.getIvyDependencies(), Collections.singletonList(coordinate), plan);
+    assertTrue(udf.getOriginalViewTextFunctionName().toLowerCase().contains(name),
+        udf.getOriginalViewTextFunctionName());
+    assertEquals(rel.getRowType().getFieldList().get(ordinal).getType().getSqlTypeName(), type, plan);
+  }
+
+  @DataProvider(name = "udfArities")
+  public Object[][] udfArities() {
+    return new Object[][] {
+        // each arity alone
+        { "SELECT fn(x) AS a FROM base", new int[] { 1 } }, { "SELECT fn(x, x) AS a FROM base", new int[] { 2 } },
+
+        // both arities of one declaration, in either order
+        { "SELECT fn(x) AS a, fn(x, x) AS b FROM base", new int[] { 1, 2 } },
+
+        { "SELECT fn(x, x) AS a, fn(x) AS b FROM base", new int[] { 2, 1 } } };
+  }
+
+  /**
+   * Calls of one declared artifact UDF with different numbers of operands are each bound with their own arity, alone
+   * or together in either order: every output is the fixture class's INT under its stored name, and every loader
+   * closes.
+   */
+  @Test(dataProvider = "udfArities")
+  public void testCallsOfOneDeclarationWithDifferentAritiesAreBoundSeparately(String sql, int[] arities) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+    List<String> stored = new ArrayList<>();
+    for (int i = 0; i < arities.length; i++) {
+      stored.add((char) ('a' + i) + ":int");
+    }
+    NativeCoralView root = localView(ROOT, sql, struct(stored.toArray(new String[0])), CoralViewUdf.of("fn",
+        NativeUdfArtifactFixture.WORKING_UDF, Collections.singletonList(NativeUdfArtifactFixture.COORDINATE)));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      RelNode rel = request.expand();
+      assertEquals(rel.getRowType().getFieldNames(),
+          arities.length == 1 ? Collections.singletonList("a") : Arrays.asList("a", "b"));
+      for (int i = 0; i < arities.length; i++) {
+        assertUdfCall(rel, i, "fn", arities[i], NativeUdfArtifactFixture.COORDINATE, SqlTypeName.INTEGER);
+      }
+    }
+    assertRecordedLoadersClosed();
+  }
+
+  private static final CoralViewUdf INT_DECLARATION = CoralViewUdf.of("fn_a", NativeUdfArtifactFixture.WORKING_UDF,
+      Collections.singletonList(NativeUdfArtifactFixture.COORDINATE));
+  private static final CoralViewUdf STRING_DECLARATION = CoralViewUdf.of("fn_b", NativeUdfArtifactFixture.WORKING_UDF,
+      Collections.singletonList(NativeUdfArtifactFixture.STRING_COORDINATE));
+
+  @DataProvider(name = "sameClassDeclarations")
+  public Object[][] sameClassDeclarations() {
+    return new Object[][] {
+        // each declaration alone
+        { "SELECT fn_a(x) AS a FROM base", new String[] { "fn_a" } },
+
+        { "SELECT fn_b(x) AS b FROM base", new String[] { "fn_b" } },
+
+        // both, in either order
+        { "SELECT fn_a(x) AS a, fn_b(x) AS b FROM base", new String[] { "fn_a", "fn_b" } },
+
+        { "SELECT fn_b(x) AS b, fn_a(x) AS a FROM base", new String[] { "fn_b", "fn_a" } } };
+  }
+
+  /**
+   * Two declarations of the same class with one operand each, from artifact 1.0, whose class returns INT, and 2.0,
+   * whose class returns STRING: each call is inferred by its own artifact, alone or together in either order, so the
+   * outputs reconcile with the stored INT and STRING columns, and every loader closes.
+   */
+  @Test(dataProvider = "sameClassDeclarations")
+  public void testSameClassAndArityFromDifferentArtifactsKeepTheirOwnTypes(String sql, String[] names) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+    List<String> stored = new ArrayList<>();
+    for (String name : names) {
+      stored.add((name.equals("fn_a") ? "a:int" : "b:string"));
+    }
+    NativeCoralView root =
+        localView(ROOT, sql, struct(stored.toArray(new String[0])), INT_DECLARATION, STRING_DECLARATION);
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      RelNode rel = request.expand();
+      for (int i = 0; i < names.length; i++) {
+        boolean intVersion = names[i].equals("fn_a");
+        assertEquals(rel.getRowType().getFieldNames().get(i), intVersion ? "a" : "b");
+        assertUdfCall(rel, i, names[i], 1,
+            intVersion ? NativeUdfArtifactFixture.COORDINATE : NativeUdfArtifactFixture.STRING_COORDINATE,
+            intVersion ? SqlTypeName.INTEGER : SqlTypeName.VARCHAR);
+      }
+    }
+    assertRecordedLoadersClosed();
+  }
 }

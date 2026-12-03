@@ -32,6 +32,8 @@ import org.apache.commons.io.FileUtils;
 public final class NativeUdfArtifactFixture {
   public static final String ROOT_PROPERTY = "native.udf.ivy.root";
   public static final String COORDINATE = "ivy://com.linkedin.coral.test:native-udf:1.0";
+  /** A second version of the artifact whose {@link #WORKING_UDF}, the same binary class, returns a string. */
+  public static final String STRING_COORDINATE = "ivy://com.linkedin.coral.test:native-udf:2.0";
   public static final String WORKING_UDF = "nativeudf.PlusOneUdf";
   public static final String FAILING_UDF = "nativeudf.FailingInitUdf";
   public static final String ERROR_UDF = "nativeudf.ErrorInitUdf";
@@ -60,6 +62,9 @@ public final class NativeUdfArtifactFixture {
           "    return PrimitiveObjectInspectorFactory.javaIntObjectInspector;", "  }",
           "  public Object evaluate(DeferredObject[] arguments) { return null; }",
           "  public String getDisplayString(String[] children) { return \"plus_one\"; }", "}");
+
+  private static final String STRING_WORKING_SOURCE =
+      WORKING_SOURCE.replace("javaIntObjectInspector", "javaStringObjectInspector");
 
   private static final String FAILING_SOURCE =
       String.join("\n", "package nativeudf;", "import org.apache.hadoop.hive.ql.exec.UDFArgumentException;",
@@ -132,6 +137,7 @@ public final class NativeUdfArtifactFixture {
     File jar = new File(repo, "com/linkedin/coral/test/native-udf/1.0/native-udf-1.0.jar");
     File fallbackJar = new File(repo, "org/apache/hive/hive-exec/1.1.0/hive-exec-1.1.0.jar");
     buildJars(jar, fallbackJar);
+    buildStringJar(new File(repo, "com/linkedin/coral/test/native-udf/2.0/native-udf-2.0.jar"));
     Files.createDirectories(new File(System.getenv("IVY_CACHE_DIR")).toPath());
     String settings = String.join("\n", "<ivysettings>", "  <settings defaultResolver=\"local\"/>", "  <resolvers>",
         "    <filesystem name=\"local\" m2compatible=\"true\" descriptor=\"optional\">",
@@ -167,6 +173,24 @@ public final class NativeUdfArtifactFixture {
           Arrays.asList(WORKING_RESOURCE, "nativeudf/FailingInitUdf.class", "nativeudf/ErrorInitUdf.class",
               "nativeudf/InterruptedInitUdf.class", "nativeudf/FallbackUdf.class", "nativeudf/StaticMarkedUdf.class"));
       writeJar(fallbackJar, classes, Collections.singletonList(FALLBACK_BASE_RESOURCE));
+    } finally {
+      FileUtils.deleteDirectory(sources.toFile());
+      FileUtils.deleteDirectory(classes.toFile());
+    }
+  }
+
+  /** Compiles the string-returning {@link #WORKING_UDF} on its own, since it has the same class name. */
+  private static void buildStringJar(File jar) throws IOException {
+    Path sources = Files.createTempDirectory("native-udf-string-src");
+    Path classes = Files.createTempDirectory("native-udf-string-classes");
+    try {
+      String source = writeSource(sources, "nativeudf/PlusOneUdf.java", STRING_WORKING_SOURCE);
+      JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+      if (compiler.run(null, null, null, "-classpath", System.getProperty("java.class.path"), "-d", classes.toString(),
+          source) != 0) {
+        throw new IllegalStateException("could not compile the string fixture UDF");
+      }
+      writeJar(jar, classes, Collections.singletonList(WORKING_RESOURCE));
     } finally {
       FileUtils.deleteDirectory(sources.toFile());
       FileUtils.deleteDirectory(classes.toFile());
