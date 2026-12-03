@@ -27,6 +27,7 @@ import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexCorrelVariable;
 import org.apache.calcite.rex.RexFieldAccess;
+import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql.type.SqlTypeName;
@@ -875,6 +876,25 @@ public class NativeViewExpansionTest {
   private static final CoralObjectId DATA_A = id("oh", "db1", "data_a");
   private static final CoralObjectId DATA_B = id("oh", "db1", "data_b");
 
+  /** The scans that output {@code ordinal} of {@code rel} reads, following projections and joins. */
+  private static List<CoralObjectId> scansOf(NativeViewResolution request, RelNode rel, int ordinal) {
+    RelNode node = rel;
+    int index = ordinal;
+    while (node instanceof Project || node instanceof Join) {
+      if (node instanceof Project) {
+        RexNode expression = ((Project) node).getProjects().get(index);
+        assertTrue(expression instanceof RexInputRef, RelOptUtil.toString(rel));
+        index = ((RexInputRef) expression).getIndex();
+        node = node.getInput(0);
+      } else {
+        int left = node.getInput(0).getRowType().getFieldCount();
+        node = index < left ? node.getInput(0) : node.getInput(1);
+        index = index < left ? index : index - left;
+      }
+    }
+    return scanIds(request, node);
+  }
+
   @DataProvider(name = "siblingCatalogOrders")
   public Object[][] siblingCatalogOrders() {
     String fromA = "SELECT x AS v FROM Oh.db1.data_a";
@@ -910,6 +930,8 @@ public class NativeViewExpansionTest {
       RelNode rel = request.expand();
       assertEquals(scanIds(request, rel), scans, RelOptUtil.toString(rel));
       assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("av", "bv"));
+      assertEquals(scansOf(request, rel, 0), Collections.singletonList(DATA_A), RelOptUtil.toString(rel));
+      assertEquals(scansOf(request, rel, 1), Collections.singletonList(DATA_B), RelOptUtil.toString(rel));
     }
     for (CoralObjectId read : new CoralObjectId[] { ORDER_A, ORDER_B, DATA_A, DATA_B }) {
       assertEquals(provider.reads(read), 1, String.valueOf(read));
@@ -935,6 +957,22 @@ public class NativeViewExpansionTest {
   private static NativeCoralView readingExt(CoralObjectId id, String defaultCatalog, boolean expression) {
     String sql = expression ? "SELECT ext.db1.t.x AS v FROM ext.db1.t" : "SELECT x AS v FROM ext.db1.t";
     return view(id, sql, defaultCatalog, Collections.singletonList("db1"), struct("v:int"));
+  }
+
+  /**
+   * A view recognizes its own unadvertised owning catalog ext, also with a different default catalog, in FROM and in a
+   * qualified expression.
+   */
+  @Test
+  public void testUnadvertisedOwningCatalogIsRecognized() throws Exception {
+    CoralObjectId owner = id("ext", "db1", "root");
+    UnadvertisedCatalogs provider = unadvertisedExt();
+    NativeCoralView root = readingExt(owner, "oh", true);
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, owner, root)) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(EXT_T));
+    }
+    assertEquals(provider.reads(OH_EXT_T), 0);
   }
 
   @DataProvider(name = "inheritedUnadvertisedCatalogs")
