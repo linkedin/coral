@@ -712,7 +712,9 @@ public class NativeViewAvroSchemaTest {
     try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
       request.expand();
       IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call during inference");
-      provider.failOn(BASE, sentinel).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
+      provider.onRead(id -> {
+        throw sentinel;
+      }).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
         throw sentinel;
       });
       return ViewToAvroSchemaConverter.inferNativeView(request, strict, false);
@@ -850,6 +852,124 @@ public class NativeViewAvroSchemaTest {
       assertEquals(fieldNames(schema), Collections.singletonList("key"), schema.toString());
       assertPartnerField(schema, "key", Schema.Type.INT, expectedDoc, 1);
     }
+    assertEquals(provider.totalReads(), 1);
+  }
+
+  private static final CoralObjectId RIGHT_T = id("oh", "db1", "right_t");
+
+  /** A Hive table with the given int columns and an AvroSerDe partner with the given int fields. */
+  private static HiveTable hiveIntTable(String name, List<String> columns, String... partnerFields) {
+    Table hive = hiveTable(new HashMap<>(), literal(AVRO_LITERAL, keyPartner(partnerFields)), false);
+    hive.setTableName(name);
+    List<FieldSchema> cols = new ArrayList<>();
+    for (String column : columns) {
+      cols.add(new FieldSchema(column, "int", null));
+    }
+    hive.getSd().setCols(cols);
+    return new HiveTable(hive);
+  }
+
+  /** db1.base (x, y) with a partner of the given fields, and db1.right_t (k) with partner K. */
+  private static NativeViewTestCatalog baseAndRight(String... basePartnerFields) {
+    return new NativeViewTestCatalog().put(BASE, hiveIntTable("base", Arrays.asList("x", "y"), basePartnerFields))
+        .put(RIGHT_T, hiveIntTable("right_t", Collections.singletonList("k"), "K"));
+  }
+
+  private static void assertNoPlaceholderDocs(Schema schema) {
+    for (Schema.Field field : schema.getFields()) {
+      assertFalse(String.valueOf(field.doc()).contains("coral_unbound"), schema.toString());
+    }
+  }
+
+  @DataProvider(name = "unavailablePartnerFieldUses")
+  public Object[][] unavailablePartnerFieldUses() {
+    String[][] uses = {
+        // a direct projection
+        { "SELECT y AS v FROM base", "v:int" },
+        // computed projections
+        { "SELECT y + 1 AS v FROM base", "v:int" }, { "SELECT CAST(y AS BIGINT) AS v FROM base", "v:bigint" },
+        // predicates
+        { "SELECT x AS v FROM base WHERE y > 0", "v:int" }, { "SELECT x AS v FROM base WHERE y IS NOT NULL", "v:int" },
+        // an aggregate argument, and a group key read directly from the scan
+        { "SELECT COUNT(y) AS v FROM base", "v:bigint" }, { "SELECT x AS v, COUNT(*) AS n FROM base GROUP BY x, y", "v:int;n:bigint" },
+        // a join condition
+        { "SELECT l.x AS v FROM base l JOIN right_t r ON l.y = r.k", "v:int" },
+        // a sort key over a row that only carries y
+        { "SELECT * FROM base ORDER BY y", "x:int" } };
+    List<Object[]> rows = new ArrayList<>();
+    for (boolean strict : new boolean[] { true, false }) {
+      for (String[] use : uses) {
+        rows.add(new Object[] { use[0], use[1], strict });
+      }
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  /**
+   * Over Hive columns (x, y) and an AvroSerDe partner with only X, any consumption of y, not only its direct
+   * projection, fails inference on the base table; with Y in the partner the same view infers.
+   */
+  @Test(dataProvider = "unavailablePartnerFieldUses")
+  public void testUnavailablePartnerFieldFailsWhereverItIsUsed(String sql, String stored, boolean strict)
+      throws Exception {
+    NativeCoralView root = localView(ROOT, sql, struct(stored.split(";")));
+
+    Schema schema = inferFromCapture(baseAndRight("X", "Y"), root, strict);
+    assertEquals(schema.getFields().size(), stored.split(";").length, schema.toString());
+
+    NativeViewTestCatalog missing = baseAndRight("X");
+    assertFailure(expectNativeFailure(() -> inferFromCapture(missing, root, strict)), INFERENCE, INFER, ROOT, BASE);
+    assertEquals(missing.totalReads(), sql.contains("right_t") ? 2 : 1);
+  }
+
+  @DataProvider(name = "matchedPartnerFieldUses")
+  public Object[][] matchedPartnerFieldUses() {
+    String[][] uses =
+        { { "SELECT x + 1 AS v FROM base", "v:int" }, { "SELECT x AS v FROM base WHERE x > 0", "v:int" }, { "SELECT COUNT(*) AS v FROM base", "v:bigint" }, { "SELECT COUNT(x) AS v FROM base", "v:bigint" }, { "SELECT l.x AS v FROM base l JOIN right_t r ON l.x = r.k", "v:int" },
+            // y is carried below the sort but not read
+            { "SELECT * FROM base ORDER BY x", "x:int" } };
+    List<Object[]> rows = new ArrayList<>();
+    for (boolean strict : new boolean[] { true, false }) {
+      for (String[] use : uses) {
+        rows.add(new Object[] { use[0], use[1], strict });
+      }
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  /** Control: views that do not consume the unavailable y infer, with no internal placeholder in any doc. */
+  @Test(dataProvider = "matchedPartnerFieldUses")
+  public void testViewNotUsingUnavailablePartnerFieldInfers(String sql, String stored, boolean strict)
+      throws Exception {
+    NativeViewTestCatalog provider = baseAndRight("X");
+
+    Schema schema = inferFromCapture(provider, localView(ROOT, sql, struct(stored)), strict);
+
+    assertEquals(fieldNames(schema), Collections.singletonList(stored.split(":")[0]), schema.toString());
+    assertNoPlaceholderDocs(schema);
+    assertEquals(provider.totalReads(), sql.contains("right_t") ? 2 : 1);
+  }
+
+  @DataProvider(name = "strictModes")
+  public Object[][] strictModes() {
+    return new Object[][] { { true }, { false } };
+  }
+
+  /**
+   * A genuine column named like an internal placeholder, beside an unrelated unavailable column, keeps its own
+   * partner field.
+   */
+  @Test(dataProvider = "strictModes")
+  public void testColumnNamedLikeAPlaceholderBindsItsPartnerField(boolean strict) throws Exception {
+    String name = "coral_unbound_scan_field_0";
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, hiveIntTable("base", Arrays.asList(name, "y"), name));
+
+    Schema schema =
+        inferFromCapture(provider, localView(ROOT, "SELECT " + name + " FROM base", struct(name + ":int")), strict);
+
+    assertEquals(fieldNames(schema), Collections.singletonList(name), schema.toString());
+    assertPartnerField(schema, name, Schema.Type.INT, name + " doc", 0);
     assertEquals(provider.totalReads(), 1);
   }
 
