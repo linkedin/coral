@@ -187,6 +187,98 @@ public class NativeViewExpansionTest {
     }
   }
 
+  @DataProvider(name = "qualifiedStars")
+  public Object[][] qualifiedStars() {
+    return new Object[][] {
+        // catalog-qualified star over a catalog-qualified relation
+        { "SELECT oh.db1.base.* FROM oh.db1.other JOIN oh.db1.base ON other.x = base.x" },
+
+        // namespace-qualified star over a namespace-qualified relation
+        { "SELECT db1.base.* FROM db1.other JOIN db1.base ON other.x = base.x" },
+
+        // control: alias-qualified star
+        { "SELECT b.* FROM other o JOIN base b ON o.x = b.x" } };
+  }
+
+  /**
+   * A qualified star expands only the named relation's columns. The other join input comes first, so a star that
+   * expanded every input would bind the stored columns to the wrong table and fail reconciliation.
+   */
+  @Test(dataProvider = "qualifiedStars")
+  public void testQualifiedStarExpandsOnlyTheNamedRelation(String sql) throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    CoralObjectId other = id("oh", "db1", "other");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int", "y:string"));
+    provider.put(other, table(other, "x:int", "z:double"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int", "y:string")))) {
+      RelNode rel = request.expand();
+      assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("x", "y"), sql);
+      assertEquals(rel.getRowType().getFieldList().get(1).getType().getSqlTypeName(), SqlTypeName.VARCHAR, sql);
+      assertEquals(scanIds(request, rel), Arrays.asList(other, base), sql);
+    }
+  }
+
+  @DataProvider(name = "cteNameCases")
+  public Object[][] cteNameCases() {
+    return new Object[][] { { "WITH Sub AS (SELECT x FROM src) SELECT x FROM sub" },
+
+        { "WITH sub AS (SELECT x FROM src) SELECT x FROM SUB" },
+
+        // control: same case
+        { "WITH sub AS (SELECT x FROM src) SELECT x FROM sub" } };
+  }
+
+  /** A CTE name matches its references case-insensitively and shadows a same-named catalog object. */
+  @Test(dataProvider = "cteNameCases")
+  public void testMixedCaseCteShadowsCatalogObject(String sql) throws Exception {
+    CoralObjectId source = id("oh", "db1", "src");
+    CoralObjectId decoy = id("oh", "db1", "sub");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(source, table(source, "x:int"));
+    provider.put(decoy, table(decoy, "x:string"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Collections.singletonList(source), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+    }
+    assertEquals(provider.reads(decoy), 0, sql);
+  }
+
+  @DataProvider(name = "exactCatalogs")
+  public Object[][] exactCatalogs() {
+    return new Object[][] { { "SELECT x FROM OH.db1.t", id("OH", "db1", "t"), SqlTypeName.INTEGER },
+
+        // control: the view's own catalog
+        { "SELECT x FROM oh.db1.t", id("oh", "db1", "t"), SqlTypeName.VARCHAR } };
+  }
+
+  /**
+   * The provider exposes two distinct catalogs, oh and OH. An explicit catalog qualifier selects the exactly matching
+   * catalog, even when another catalog, including the view's own, matches case-insensitively.
+   */
+  @Test(dataProvider = "exactCatalogs")
+  public void testExplicitCatalogPrefersTheExactMatch(String sql, CoralObjectId expected, SqlTypeName type)
+      throws Exception {
+    CoralObjectId lower = id("oh", "db1", "t");
+    CoralObjectId upper = id("OH", "db1", "t");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(lower, table(lower, "x:string"));
+    provider.put(upper, table(upper, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+    String storedType = type == SqlTypeName.INTEGER ? "x:int" : "x:string";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct(storedType)))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Collections.singletonList(expected), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), type, sql);
+    }
+  }
+
   /** CTE and table-alias scopes still bind before catalog lookup, even when the catalog root has the same name. */
   @Test
   public void testCteAndAliasScopesBindBeforeCatalogNames() throws Exception {
