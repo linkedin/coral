@@ -215,7 +215,11 @@ final class NativeViewReconciler {
     SqlTypeName storedName = stored.getSqlTypeName();
     SqlTypeName actualName = actual.getSqlTypeName();
     if (isCharacter(storedName) && isCharacter(actualName)) {
-      return true;
+      // A stored bound is part of the contract and is matched exactly. STRING is stored as the unbounded width, which
+      // accepts any character representation.
+      int storedWidth = stored.getPrecision();
+      boolean bounded = storedWidth != Integer.MAX_VALUE && storedWidth != RelDataType.PRECISION_NOT_SPECIFIED;
+      return !bounded || storedWidth == actual.getPrecision();
     }
     if (isSingleFloat(storedName) && isSingleFloat(actualName)) {
       return true;
