@@ -19,6 +19,7 @@ import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.TableScan;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.hadoop.hive.metastore.api.FieldSchema;
 import org.apache.hadoop.hive.metastore.api.SerDeInfo;
 import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
@@ -33,9 +34,11 @@ import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.catalog.TableType;
 import com.linkedin.coral.common.types.BinaryType;
+import com.linkedin.coral.common.types.CharType;
 import com.linkedin.coral.common.types.CoralDataType;
 import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.common.types.StructType;
+import com.linkedin.coral.common.types.VarcharType;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
 import com.linkedin.coral.schema.avro.exceptions.SchemaNotFoundException;
@@ -1341,6 +1344,90 @@ public class NativeViewAvroSchemaTest {
     assertEquals(fieldNames(schema), Arrays.asList("lower", "UPPER"), schema.toString());
     assertEquals(nonNull(schema.getField("lower").schema()).getType(), Schema.Type.INT, schema.toString());
     assertEquals(nonNull(schema.getField("UPPER").schema()).getType(), Schema.Type.STRING, schema.toString());
+  }
+
+  private static CharType fixedChar(int length) {
+    return CharType.of(length, true);
+  }
+
+  private static VarcharType varchar(int length) {
+    return VarcharType.of(length, true);
+  }
+
+  @DataProvider(name = "characterWidthMismatches")
+  public Object[][] characterWidthMismatches() {
+    return new Object[][] {
+        // a computed bounded width other than the stored one, for CHAR and VARCHAR, narrower or wider
+        { row("x", fixedChar(100)), row("v", fixedChar(10)) }, { row("x", varchar(100)), row("v", varchar(10)) },
+
+        { row("x", varchar(10)), row("v", varchar(100)) },
+
+        // the same mismatch in a struct leaf
+        { row("x", row("s", varchar(100))), row("v", row("s", varchar(10))) } };
+  }
+
+  /** A bounded CHAR or VARCHAR whose width differs from the stored one is not reconciled, at top level or nested. */
+  @Test(dataProvider = "characterWidthMismatches")
+  public void testBoundedCharacterWidthMismatchIsUnsupported(StructType base, StructType stored) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, base));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, "SELECT x AS v FROM base", stored))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, UNSUPPORTED, RECONCILE, ROOT);
+      assertTrue(e.getMessage().contains("stored column 0"), e.getMessage());
+    }
+  }
+
+  /** A child view with a mismatched bounded width fails reconciliation at the child, on the root's path. */
+  @Test
+  public void testBoundedCharacterWidthMismatchInAChildView() {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, row("x", varchar(100))));
+    provider.add(CHILD, localView(CHILD, "SELECT x AS v FROM base", row("v", varchar(10))));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, "SELECT v FROM child", row("v", varchar(10))))) {
+      assertFailure(expectNativeFailure(request::expand), UNSUPPORTED, RECONCILE, ROOT, CHILD);
+    }
+  }
+
+  @DataProvider(name = "matchingCharacterWidths")
+  public Object[][] matchingCharacterWidths() {
+    return new Object[][] { { fixedChar(100), SqlTypeName.CHAR }, { varchar(100), SqlTypeName.VARCHAR } };
+  }
+
+  /** Control: an equal bounded width reconciles under the stored name with its width unchanged. */
+  @Test(dataProvider = "matchingCharacterWidths")
+  public void testMatchingCharacterWidthsReconcile(CoralDataType type, SqlTypeName sqlType) throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, row("x", type)));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, "SELECT x AS v FROM base", row("v", type)))) {
+      RelNode rel = request.expand();
+      assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("v"));
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), sqlType);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getPrecision(), 100);
+    }
+  }
+
+  @DataProvider(name = "storedStrings")
+  public Object[][] storedStrings() {
+    return new Object[][] { { "SELECT x AS v FROM base" }, { "SELECT 'abc' AS v FROM base" } };
+  }
+
+  /** Control: a stored STRING still accepts a string column and a string literal, under its exact name. */
+  @Test(dataProvider = "storedStrings")
+  public void testStoredStringAcceptsCharacterValues(String sql) throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:string"));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, sql, struct("v:string")))) {
+      RelNode rel = request.expand();
+      assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("v"));
+      assertTrue(org.apache.calcite.sql.type.SqlTypeUtil.inCharFamily(rel.getRowType().getFieldList().get(0).getType()),
+          rel.getRowType().toString());
+    }
   }
 
   @Test
