@@ -1062,16 +1062,14 @@ public class NativeViewAvroSchemaTest {
   }
 
   /**
-   * Strict inference over two Hive tables whose partner records share a namespace infers a UNION ALL whose arms label
-   * x differently, from the partners' INT X.
+   * Strict inference over two Hive tables whose partner records share a namespace infers a UNION ALL from the partners'
+   * INT X, whether the arms label x differently or alike.
    */
-  @Test
-  public void testStrictUnionOfHivePartnersWithDifferentLabels() throws Exception {
+  @Test(dataProvider = "unionArmLabels")
+  public void testStrictUnionOfHivePartnersWithDifferentLabels(String sql) throws Exception {
     NativeViewTestCatalog provider =
         new NativeViewTestCatalog().put(BASE, hiveIntTable("base", Collections.singletonList("x"), "X")).put(SECOND_T,
             hiveIntTable("second_t", Collections.singletonList("x"), "X"));
-    String sql = "SELECT x AS left_name FROM base UNION ALL SELECT x AS right_name FROM second_t";
-
     Schema schema = inferFromCapture(provider, localView(ROOT, sql, struct("stored_v:int")), true);
 
     assertEquals(fieldNames(schema), Collections.singletonList("stored_v"), schema.toString());
