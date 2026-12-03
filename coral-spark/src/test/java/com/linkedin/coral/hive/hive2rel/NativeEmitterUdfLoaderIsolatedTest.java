@@ -10,7 +10,7 @@ import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -19,18 +19,28 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.apache.avro.Schema;
+import org.apache.calcite.rel.core.TableScan;
+import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.util.SqlBasicVisitor;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import com.linkedin.coral.com.google.common.collect.ImmutableList;
+import com.linkedin.coral.common.catalog.CoralCatalog;
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.CoralViewUdf;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
+import com.linkedin.coral.common.utils.NativeScanTargets;
+import com.linkedin.coral.hive.hive2rel.functions.VersionedSqlUserDefinedFunction;
 import com.linkedin.coral.schema.avro.ViewToAvroSchemaConverter;
 import com.linkedin.coral.spark.CoralSpark;
 import com.linkedin.coral.spark.SparkViewExpansion;
 import com.linkedin.coral.spark.containers.SparkUDFInfo;
+import com.linkedin.coral.trino.rel2trino.DataTypeDerivedSqlCallConverter;
 import com.linkedin.coral.trino.rel2trino.RelToTrinoConverter;
 import com.linkedin.coral.trino.rel2trino.TrinoUdfRequirement;
 import com.linkedin.coral.trino.rel2trino.TrinoViewTranslation;
@@ -88,9 +98,15 @@ public class NativeEmitterUdfLoaderIsolatedTest {
     }
   }
 
+  private static Set<ClassLoader> distinctRecordedLoaders() {
+    Set<ClassLoader> loaders = Collections.newSetFromMap(new IdentityHashMap<>());
+    loaders.addAll(UdfLoaderRecorder.loaders());
+    return loaders;
+  }
+
   /**
-   * Expands {@code sql} over base (x int), then produces one output with every provider call failing, checking that
-   * nothing was read after expansion.
+   * Expands {@code sql} over base (x int), then produces one output with every provider call failing, checking, also
+   * when the output fails, that nothing was read and no UDF loader was created after expansion.
    */
   private static <T> Emitted<T> emit(String sql, String stored, Function<NativeViewResolution, T> output,
       CoralViewUdf... udfs) {
@@ -105,15 +121,71 @@ public class NativeEmitterUdfLoaderIsolatedTest {
       }).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
         throw sentinel;
       });
+      Set<ClassLoader> loaders = distinctRecordedLoaders();
       long created = request.createdGeneratedCandidates();
-      T result = output.apply(request);
-      assertEquals(provider.totalReads(), reads);
-      return new Emitted<>(result, request.createdGeneratedCandidates() - created);
+      try {
+        T result = output.apply(request);
+        return new Emitted<>(result, request.createdGeneratedCandidates() - created);
+      } finally {
+        assertEquals(provider.totalReads(), reads);
+        assertEquals(distinctRecordedLoaders(), loaders, "a UDF loader was created after expansion");
+      }
     }
   }
 
   private static TrinoViewTranslation trino(NativeViewResolution request) {
     return RelToTrinoConverter.convert(request, source -> Optional.of(id("trino", "db1", "base")));
+  }
+
+  /**
+   * Converts the plan to SQL over the canonical source markers the native Trino translation uses, without lowering
+   * the Coral operators to Trino.
+   */
+  public static final class CanonicalScanSqlConverter extends RelToTrinoConverter {
+    private final NativeViewResolution request;
+
+    public CanonicalScanSqlConverter(NativeViewResolution request) {
+      super((CoralCatalog) null);
+      this.request = request;
+    }
+
+    @Override
+    public Result visit(TableScan e) {
+      return result(NativeScanTargets.sourceIdentifier(request.getBaseTableId(e)), ImmutableList.of(Clause.FROM), e,
+          null);
+    }
+  }
+
+  /** The Trino type-derived rewrite of the bound plan, before its operators are lowered and registered. */
+  private static SqlNode trinoTypeDerived(NativeViewResolution request) {
+    SqlNode sql = new CanonicalScanSqlConverter(request).convertToSqlNode(request.expand());
+    return sql.accept(new DataTypeDerivedSqlCallConverter(request.newSourceValidation(), sql, ROOT));
+  }
+
+  /** For each declared UDF call operand of the single concat in {@code sql}: its authored name, and whether cast. */
+  private static List<String> concatUdfOperands(SqlNode sql) {
+    List<SqlCall> concats = new ArrayList<>();
+    sql.accept(new SqlBasicVisitor<Void>() {
+      @Override
+      public Void visit(SqlCall call) {
+        if (call.getOperator().getName().equalsIgnoreCase("concat")) {
+          concats.add(call);
+        }
+        return super.visit(call);
+      }
+    });
+    assertEquals(concats.size(), 1, String.valueOf(sql));
+    List<String> operands = new ArrayList<>();
+    for (SqlNode operand : concats.get(0).getOperandList()) {
+      boolean cast = operand.getKind() == SqlKind.CAST;
+      SqlNode call = cast ? ((SqlCall) operand).operand(0) : operand;
+      assertTrue(call instanceof SqlCall && ((SqlCall) call).getOperator() instanceof VersionedSqlUserDefinedFunction,
+          String.valueOf(sql));
+      String name = ((VersionedSqlUserDefinedFunction) ((SqlCall) call).getOperator()).getOriginalViewTextFunctionName()
+          .toLowerCase();
+      operands.add((name.contains("fn_a") ? "fn_a" : name.contains("fn_b") ? "fn_b" : name) + (cast ? " cast" : ""));
+    }
+    return operands;
   }
 
   private static SparkViewExpansion spark(NativeViewResolution request) {
@@ -189,9 +261,9 @@ public class NativeEmitterUdfLoaderIsolatedTest {
     return new SparkUDFInfo(NativeUdfArtifactFixture.WORKING_UDF, name, uris, SparkUDFInfo.UDFTYPE.HIVE_CUSTOM_UDF);
   }
 
-  /** The requirements of {@code expansion} for the fixture class. */
-  private static Set<SparkUDFInfo> fixtureRequirements(SparkViewExpansion expansion) {
-    Set<SparkUDFInfo> requirements = new HashSet<>();
+  /** The requirements of {@code expansion} for the fixture class, with their multiplicity. */
+  private static List<SparkUDFInfo> fixtureRequirements(SparkViewExpansion expansion) {
+    List<SparkUDFInfo> requirements = new ArrayList<>();
     for (SparkUDFInfo udf : expansion.getUdfs()) {
       if (udf.getClassName().equals(NativeUdfArtifactFixture.WORKING_UDF)) {
         requirements.add(udf);
@@ -221,7 +293,7 @@ public class NativeEmitterUdfLoaderIsolatedTest {
 
     assertEquals(count(spark, Pattern.quote("fn(base.x)")), 1, spark);
     assertEquals(count(spark, Pattern.quote("fn(base.x, base.x)")), 1, spark);
-    assertEquals(fixtureRequirements(emitted.output), Collections.singleton(sparkRequirement("fn", INT_ARTIFACT)));
+    assertEquals(fixtureRequirements(emitted.output), Collections.singletonList(sparkRequirement("fn", INT_ARTIFACT)));
     if (typeDependent) {
       assertTrue(emitted.candidates > 0, "no generated candidate was validated");
     }
@@ -262,21 +334,48 @@ public class NativeEmitterUdfLoaderIsolatedTest {
         { "SELECT extract_union(fn_b(x)) AS b, extract_union(fn_a(x)) AS a FROM base", "b:string;a:int", true } };
   }
 
+  private static final String SINGLE_UNION_A = "extract_union(named_struct('tag', 0, 'field0', fn_a(x)))";
+  private static final String SINGLE_UNION_B = "extract_union(named_struct('tag', 0, 'field0', fn_b(x)))";
+
+  @DataProvider(name = "sparkSameClassDeclarations")
+  public Object[][] sparkSameClassDeclarations() {
+    return new Object[][] { { "SELECT fn_a(x) AS a, fn_b(x) AS b FROM base", "a:int;b:string", false }, { "SELECT fn_b(x) AS b, fn_a(x) AS a FROM base", "b:string;a:int", false },
+
+        // a single-union struct of each call: extract_union passes the derived union schema of its operand to Spark
+        { "SELECT " + SINGLE_UNION_A + " AS a, " + SINGLE_UNION_B
+            + " AS b FROM base", "a:struct<tag_0:int>;b:struct<tag_0:string>", true },
+
+        { "SELECT " + SINGLE_UNION_B + " AS b, " + SINGLE_UNION_A
+            + " AS a FROM base", "b:struct<tag_0:string>;a:struct<tag_0:int>", true } };
+  }
+
   /**
-   * Spark keeps two declarations of the same class with one operand each apart: each call keeps its declared name, and
-   * each requirement its own artifact; extract_union validates generated candidates over both.
+   * Spark keeps two declarations of the same class with one operand each apart: each call keeps its declared name, each
+   * requirement its own artifact, once; extract_union derives the INT and the STRING type of each call through
+   * generated validation.
    */
-  @Test(dataProvider = "sameClassDeclarations")
+  @Test(dataProvider = "sparkSameClassDeclarations")
   public void testSameClassAndArityDeclarationsInSpark(String sql, String stored, boolean typeDependent) {
     Emitted<SparkViewExpansion> emitted = emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::spark, FN_A, FN_B);
     String spark = emitted.output.getSql();
 
     assertEquals(count(spark, Pattern.quote("fn_a(base.x)")), 1, spark);
     assertEquals(count(spark, Pattern.quote("fn_b(base.x)")), 1, spark);
-    assertEquals(fixtureRequirements(emitted.output), new HashSet<>(
-        Arrays.asList(sparkRequirement("fn_a", INT_ARTIFACT), sparkRequirement("fn_b", STRING_ARTIFACT))));
+    List<SparkUDFInfo> requirements = fixtureRequirements(emitted.output);
+    assertEquals(requirements.size(), 2, String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement("fn_a", INT_ARTIFACT)), String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement("fn_b", STRING_ARTIFACT)), String.valueOf(requirements));
     if (typeDependent) {
       assertTrue(emitted.candidates > 0, "no generated candidate was validated");
+      assertEquals(
+          count(spark,
+              Pattern.quote("coalesce_struct(named_struct('tag', 0, 'field0', fn_a(base.x)), " + "'uniontype<int>')")),
+          1, spark);
+      assertEquals(
+          count(spark,
+              Pattern
+                  .quote("coalesce_struct(named_struct('tag', 0, 'field0', fn_b(base.x)), " + "'uniontype<string>')")),
+          1, spark);
     }
     assertRecordedLoadersClosed();
   }
@@ -302,8 +401,8 @@ public class NativeEmitterUdfLoaderIsolatedTest {
   }
 
   /**
-   * Control: each declaration alone emits its own requirement in Trino and Spark, and infers its own Avro type, with the
-   * other declaration present but unused.
+   * Control: each declaration alone emits its own requirement in Trino and Spark, infers its own Avro type, and is cast
+   * for a Trino concat only when it returns INT, with the other declaration present but unused.
    */
   @Test(dataProvider = "singleDeclarations")
   public void testEachDeclarationAloneInEmitters(String name, List<String> artifacts, String stored, Schema.Type type) {
@@ -317,10 +416,34 @@ public class NativeEmitterUdfLoaderIsolatedTest {
 
     SparkViewExpansion expansion =
         emit(sql, "v:" + stored, NativeEmitterUdfLoaderIsolatedTest::spark, FN_A, FN_B).output;
-    assertEquals(fixtureRequirements(expansion), Collections.singleton(sparkRequirement(name, artifacts)));
+    assertEquals(fixtureRequirements(expansion), Collections.singletonList(sparkRequirement(name, artifacts)));
 
     Schema schema = emit(sql, "v:" + stored, NativeEmitterUdfLoaderIsolatedTest::avro, FN_A, FN_B).output;
     assertEquals(nonNullType(schema.getField("v").schema()), type, schema.toString());
+
+    SqlNode derived = emit("SELECT concat(" + name + "(x), " + name + "(x)) AS v FROM base", "v:string",
+        NativeEmitterUdfLoaderIsolatedTest::trinoTypeDerived, FN_A, FN_B).output;
+    String operand = type == Schema.Type.INT ? name + " cast" : name;
+    assertEquals(concatUdfOperands(derived), Arrays.asList(operand, operand), String.valueOf(derived));
+    assertRecordedLoadersClosed();
+  }
+
+  @DataProvider(name = "trinoTypeDerivedSameClassDeclarations")
+  public Object[][] trinoTypeDerivedSameClassDeclarations() {
+    return new Object[][] { { "SELECT concat(fn_a(x), fn_b(x)) AS v FROM base", Arrays.asList("fn_a cast",
+        "fn_b") }, { "SELECT concat(fn_b(x), fn_a(x)) AS v FROM base", Arrays.asList("fn_b", "fn_a cast") } };
+  }
+
+  /**
+   * Before the Trino registration of the shared function name, the type-derived rewrite of the bound calls validates
+   * generated candidates and casts only the INT call of the two same-class declarations to VARCHAR for concat.
+   */
+  @Test(dataProvider = "trinoTypeDerivedSameClassDeclarations")
+  public void testSameClassAndArityDeclarationsKeepTheirTypesInTrinoTypeDerivation(String sql, List<String> operands) {
+    Emitted<SqlNode> emitted = emit(sql, "v:string", NativeEmitterUdfLoaderIsolatedTest::trinoTypeDerived, FN_A, FN_B);
+
+    assertTrue(emitted.candidates > 0, "no generated candidate was validated");
+    assertEquals(concatUdfOperands(emitted.output), operands, String.valueOf(emitted.output));
     assertRecordedLoadersClosed();
   }
 
