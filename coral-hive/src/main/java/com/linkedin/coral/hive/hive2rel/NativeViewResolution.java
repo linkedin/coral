@@ -267,24 +267,30 @@ public final class NativeViewResolution implements AutoCloseable {
       return canonical;
     }
     List<String> namespace = new ArrayList<>();
+    boolean reachable = true;
     for (String component : authored) {
       List<String> child = new ArrayList<>(namespace);
       child.add(component);
-      if (!catalog.isAddressable(catalogName, child)) {
+      if (reachable && !catalog.isAddressable(catalogName, child)) {
         Set<String> children = new LinkedHashSet<>();
         for (List<String> candidate : catalog.getNamespaces(catalogName)) {
           if (candidate.size() > namespace.size() && candidate.subList(0, namespace.size()).equals(namespace)) {
             children.add(candidate.get(namespace.size()));
           }
         }
-        component = uniqueFolded(children, component);
+        String folded = uniqueFolded(children, component);
+        // Nothing below a namespace that cannot be reached can be listed: the name keeps its spelling.
+        reachable = !folded.equals(component) || catalog.isAddressable(catalogName, child);
+        component = folded;
       }
       namespace.add(component);
     }
     String table = complete.get(complete.size() - 1);
-    List<String> tables = catalog.getTableNames(catalogName, namespace);
-    if (!tables.contains(table)) {
-      table = uniqueFolded(tables, table);
+    if (reachable) {
+      List<String> tables = catalog.getTableNames(catalogName, namespace);
+      if (!tables.contains(table)) {
+        table = uniqueFolded(tables, table);
+      }
     }
     return catalog.canonical(CoralObjectId.of(catalogName, namespace, table));
   }

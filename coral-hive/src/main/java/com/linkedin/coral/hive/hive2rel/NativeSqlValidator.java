@@ -6,7 +6,10 @@
 package com.linkedin.coral.hive.hive2rel;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
 
 import com.google.common.collect.ImmutableList;
 
@@ -28,6 +31,7 @@ import org.apache.calcite.sql.validate.ListScope;
 import org.apache.calcite.sql.validate.SqlConformance;
 import org.apache.calcite.sql.validate.SqlNameMatcher;
 import org.apache.calcite.sql.validate.SqlValidatorException;
+import org.apache.calcite.sql.validate.SqlValidatorNamespace;
 import org.apache.calcite.sql.validate.SqlValidatorScope;
 import org.apache.calcite.util.Static;
 
@@ -182,14 +186,33 @@ final class NativeSqlValidator extends HiveSqlValidator {
         lexical.addAll(names);
         return new SqlIdentifier(ImmutableList.copyOf(lexical), null, identifier.getParserPosition(), null);
       }
-      for (int length = longest; length >= 2; length--) {
+      // Only the physical inputs of this frame, found by the identity of their relation node, can be named.
+      List<NativeViewScope.VisibleRelation> physical = new ArrayList<>();
+      for (SqlValidatorNamespace input : inputs.getChildren()) {
+        NativeViewScope.VisibleRelation relation = scope.relationOf(declarationOf(input));
+        if (relation != null && !relation.explicitAlias) {
+          physical.add(relation);
+        }
+      }
+      if (physical.isEmpty()) {
+        continue;
+      }
+      boolean catalogQualified = scope.startsWithCatalog(names);
+      Set<Integer> lengths = new TreeSet<>(Collections.reverseOrder());
+      for (NativeViewScope.VisibleRelation relation : physical) {
+        for (int length : relation.pathLengths(catalogQualified, scope.startsWithCatalog(relation.authored))) {
+          if (length >= 2 && length <= longest) {
+            lengths.add(length);
+          }
+        }
+      }
+      for (int length : lengths) {
         if (targets[length] == null) {
           targets[length] = scope.qualifyReference(names.subList(0, length));
         }
         NativeViewScope.VisibleRelation match = null;
-        for (NativeViewScope.VisibleRelation relation : scope.relations()) {
-          if (!relation.explicitAlias && relation.id.equals(targets[length])
-              && isAliasOf(relation.alias, inputs, matcher)) {
+        for (NativeViewScope.VisibleRelation relation : physical) {
+          if (relation.id.equals(targets[length])) {
             if (match != null) {
               throw notFound(identifier);
             }
@@ -235,6 +258,12 @@ final class NativeSqlValidator extends HiveSqlValidator {
       }
     }
     return owners;
+  }
+
+  /** The relation node an input was registered for: the relation itself, or the one an alias with columns wraps. */
+  private static SqlNode declarationOf(SqlValidatorNamespace input) {
+    SqlNode node = input.getNode();
+    return node != null && node.getKind() == SqlKind.AS ? ((SqlCall) node).operand(0) : node;
   }
 
   private static boolean isAliasOf(String alias, ListScope frame, SqlNameMatcher matcher) {

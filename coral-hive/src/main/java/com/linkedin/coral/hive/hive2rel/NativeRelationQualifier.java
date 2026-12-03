@@ -8,6 +8,7 @@ package com.linkedin.coral.hive.hive2rel;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -28,6 +29,7 @@ import org.apache.calcite.sql.SqlWith;
 import org.apache.calcite.sql.SqlWithItem;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.util.Util;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
 
@@ -77,7 +79,10 @@ final class NativeRelationQualifier {
       }
     }
     for (Occurrence occurrence : occurrences) {
-      if (occurrence.needsAlias && !occurrence.explicit) {
+      if (occurrence.explicit) {
+        continue;
+      }
+      if (occurrence.needsAlias) {
         int n = 0;
         String alias;
         do {
@@ -85,6 +90,9 @@ final class NativeRelationQualifier {
         } while (!allNames.add(lower(alias)));
         occurrence.internalAlias = alias;
         occurrence.wrap(alias);
+      } else if (!occurrence.alias.equals(occurrence.id.getName())) {
+        // The provider stores the relation under another name than the one written: the written one stays visible.
+        occurrence.wrap(occurrence.alias);
       }
     }
     for (Reference reference : references) {
@@ -92,11 +100,12 @@ final class NativeRelationQualifier {
     }
   }
 
-  /** The catalog relations the definition reads, with the name each is visible under in its own block. */
-  List<NativeViewScope.VisibleRelation> relations() {
-    List<NativeViewScope.VisibleRelation> relations = new ArrayList<>();
+  /** The catalog relations the definition reads, keyed by the identity of their relation node. */
+  Map<SqlNode, NativeViewScope.VisibleRelation> relations() {
+    Map<SqlNode, NativeViewScope.VisibleRelation> relations = new IdentityHashMap<>();
     for (Occurrence occurrence : occurrences) {
-      relations.add(new NativeViewScope.VisibleRelation(occurrence.id, occurrence.visibleAs(), occurrence.explicit));
+      relations.put(occurrence.relation, new NativeViewScope.VisibleRelation(occurrence.id, occurrence.visibleAs(),
+          occurrence.explicit, occurrence.authored));
     }
     return relations;
   }
@@ -108,12 +117,15 @@ final class NativeRelationQualifier {
     final boolean explicit;
     final SqlIdentifier relation;
     final Consumer<SqlNode> replacement;
+    // The names as written, before the provider's naming rules were applied.
+    final List<String> authored;
     boolean needsAlias;
     String internalAlias;
 
-    Occurrence(CoralObjectId id, String alias, boolean explicit, SqlIdentifier relation,
+    Occurrence(CoralObjectId id, List<String> authored, String alias, boolean explicit, SqlIdentifier relation,
         Consumer<SqlNode> replacement) {
       this.id = id;
+      this.authored = authored;
       this.alias = alias;
       this.explicit = explicit;
       this.relation = relation;
@@ -239,8 +251,9 @@ final class NativeRelationQualifier {
         relation.setNames(ImmutableList.of(declared), null);
         show(frame, declared);
       } else {
+        List<String> authored = ImmutableList.copyOf(relation.names);
         CoralObjectId id = qualifyRelation(relation);
-        Occurrence occurrence = new Occurrence(id, id.getName(), false, relation, replacement);
+        Occurrence occurrence = new Occurrence(id, authored, Util.last(authored), false, relation, replacement);
         occurrences.add(occurrence);
         frame.occurrences.add(occurrence);
         show(frame, occurrence.alias);
@@ -264,12 +277,12 @@ final class NativeRelationQualifier {
         if (declared != null) {
           relation.setNames(ImmutableList.of(declared), null);
         } else {
+          List<String> authored = ImmutableList.copyOf(relation.names);
           CoralObjectId id = qualifyRelation(relation);
           if (alias != null) {
-            Occurrence occurrence = new Occurrence(id, alias, true, relation, null);
+            Occurrence occurrence = new Occurrence(id, authored, alias, true, relation, null);
             occurrences.add(occurrence);
             frame.occurrences.add(occurrence);
-          } else {
           }
         }
       } else {

@@ -7,7 +7,9 @@ package com.linkedin.coral.hive.hive2rel;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -63,12 +65,12 @@ final class NativeViewScope implements AutoCloseable {
   private final String defaultCatalog;
   private final List<String> defaultNamespace;
   private final HiveFunctionResolver functionResolver;
-  private final NativeSqlValidator validator;
+  private final HiveSqlValidator validator;
   private final HiveSqlToRelConverter converter;
   private final ParseTreeBuilder parseTreeBuilder;
   // The fully qualified names of the relations of the definition, as this scope rewrote them before validation.
   private final Set<List<String>> relationNames = new HashSet<>();
-  private List<VisibleRelation> relations = ImmutableList.of();
+  private Map<SqlNode, VisibleRelation> relations = new IdentityHashMap<>();
 
   /**
    * @param viewId the view whose definition this scope serves, or null for qualified-only validation
@@ -95,7 +97,9 @@ final class NativeViewScope implements AutoCloseable {
         ChainedSqlOperatorTable.of(SqlStdOperatorTable.instance(), new DaliOperatorTable(functionResolver));
     CalciteCatalogReader catalogReader =
         new NativeCatalogReader(rootSchema, schemaPaths, typeFactory, connectionConfig);
-    this.validator = new NativeSqlValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL, this);
+    // Generated source validation has no authored names to bind: its scans are already canonical and aliased.
+    this.validator = definition == null ? new HiveSqlValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL)
+        : new NativeSqlValidator(operatorTable, catalogReader, typeFactory, HIVE_SQL, this);
     this.converter =
         new HiveSqlToRelConverter(NO_VIEW_EXPANDER, validator, catalogReader, cluster, new CoralConvertletTable(),
             SqlToRelConverter.configBuilder().withRelBuilderFactory(HiveRelBuilder.LOGICAL_BUILDER).build(), false);
@@ -138,22 +142,47 @@ final class NativeViewScope implements AutoCloseable {
     return request.resolveRelation(qualify(names, request.uniqueRecognizedCatalog(names.get(0))));
   }
 
-  /** A catalog relation of the definition, with the name it is visible under in its query block. */
+  /**
+   * A catalog relation of the definition: the identity it was resolved to, the name it is visible under in its query
+   * block, whether that name was written as an alias, and the names as written.
+   */
   static final class VisibleRelation {
     final CoralObjectId id;
     final String alias;
     final boolean explicitAlias;
+    final List<String> authored;
 
-    VisibleRelation(CoralObjectId id, String alias, boolean explicitAlias) {
+    VisibleRelation(CoralObjectId id, String alias, boolean explicitAlias, List<String> authored) {
       this.id = id;
       this.alias = alias;
       this.explicitAlias = explicitAlias;
+      this.authored = authored;
+    }
+
+    /**
+     * The numbers of leading names of a reference that can spell this relation physically: those of its identity and
+     * those of the names it was written with, in the form of a reference that does ({@code catalogQualified}) or does
+     * not start with a catalog.
+     */
+    Set<Integer> pathLengths(boolean catalogQualified, boolean authoredNamesStartWithCatalog) {
+      Set<Integer> lengths = new HashSet<>();
+      lengths.add(id.getNamespace().size() + 1 + (catalogQualified ? 1 : 0));
+      int authoredNames = authored.size() - (authoredNamesStartWithCatalog ? 1 : 0);
+      if (authoredNames > 1) {
+        lengths.add(authoredNames + (catalogQualified ? 1 : 0));
+      }
+      return lengths;
     }
   }
 
-  /** The catalog relations the definition reads. */
-  List<VisibleRelation> relations() {
-    return relations;
+  /** The catalog relation that a relation node of the definition declares, or null if it declares none. */
+  VisibleRelation relationOf(SqlNode node) {
+    return relations.get(node);
+  }
+
+  /** True if {@code names} as written starts with the name of a catalog. */
+  boolean startsWithCatalog(List<String> names) {
+    return names.size() > 1 && request.uniqueRecognizedCatalog(names.get(0)) != null;
   }
 
   private List<String> qualify(List<String> names, String explicitCatalog) {
