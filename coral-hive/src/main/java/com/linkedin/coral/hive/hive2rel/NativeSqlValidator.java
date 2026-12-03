@@ -254,10 +254,6 @@ final class NativeSqlValidator extends HiveSqlValidator {
       }
       for (int length : lengths) {
         // The provider's naming alone says what a prefix stands for, even in a namespace no input is written in.
-        // The internal labels of this definition are not names the provider knows.
-        if (names.subList(0, length).stream().anyMatch(scope::isInternalLabelShape)) {
-          continue;
-        }
         if (named[length] == null) {
           named[length] = scope.nameReference(names.subList(0, length));
         }

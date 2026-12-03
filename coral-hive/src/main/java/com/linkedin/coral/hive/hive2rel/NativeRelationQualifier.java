@@ -176,6 +176,7 @@ final class NativeRelationQualifier {
         SqlWithItem withItem = (SqlWithItem) item;
         visit(withItem.query, inScope, frame);
         inScope.put(lower(withItem.name.getSimple()), withItem.name.getSimple());
+        allNames.add(lower(withItem.name.getSimple()));
       }
       visit(with.body, inScope, frame);
     } else if (node instanceof SqlSelect) {
@@ -194,8 +195,10 @@ final class NativeRelationQualifier {
         }
       }
     } else if (node instanceof SqlIdentifier) {
-      // No internal alias may equal a name an expression is authored with.
-      allNames.add(lower(((SqlIdentifier) node).names.get(0)));
+      // No internal alias may equal a name an expression is authored with, as any of its components.
+      for (String name : ((SqlIdentifier) node).names) {
+        allNames.add(lower(name));
+      }
     } else if (node instanceof SqlCall) {
       for (SqlNode operand : ((SqlCall) node).getOperandList()) {
         visit(operand, commonTableExpressions, frame);

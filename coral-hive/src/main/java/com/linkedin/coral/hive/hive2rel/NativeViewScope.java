@@ -136,29 +136,6 @@ final class NativeViewScope implements AutoCloseable {
     return qualify(names, request.uniqueRecognizedCatalog(names.get(0)));
   }
 
-  /**
-   * True if a name has the form of an alias this definition may allocate for one of its relations, a name it writes
-   * followed by {@code $} and a number. Such a name is an internal label, so it is never offered to the provider.
-   */
-  boolean isInternalLabelShape(String name) {
-    int dollar = name.lastIndexOf('$');
-    if (dollar <= 0 || dollar == name.length() - 1) {
-      return false;
-    }
-    for (int i = dollar + 1; i < name.length(); i++) {
-      if (!Character.isDigit(name.charAt(i))) {
-        return false;
-      }
-    }
-    String base = name.substring(0, dollar);
-    for (VisibleRelation relation : relations.values()) {
-      if (relation.visibleName.equalsIgnoreCase(base)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   /** The provider's naming of a physical path written inside an expression; nothing is discovered. */
   NativeViewResolution.NamedRelation nameReference(List<String> names) {
     return request.nameRelation(qualifiedReference(names));
