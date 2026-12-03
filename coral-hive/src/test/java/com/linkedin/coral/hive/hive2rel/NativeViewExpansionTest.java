@@ -14,7 +14,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
@@ -1132,48 +1131,55 @@ public class NativeViewExpansionTest {
     assertEquals(missingListings, Collections.emptyList());
   }
 
+  private static final IllegalStateException ELSEWHERE_SENTINEL =
+      new IllegalStateException("sentinel: elsewhere.base was read");
+
   @DataProvider(name = "expressionOnlyCatalogPaths")
   public Object[][] expressionOnlyCatalogPaths() {
     return new Object[][] {
         // a two-component catalog path, and its star, to a relation that is not in FROM
-        { "SELECT elsewhere.base.x FROM oh.base", false }, { "SELECT elsewhere.base.* FROM oh.base", false },
+        { "SELECT elsewhere.base.x FROM oh.base", null }, { "SELECT elsewhere.base.* FROM oh.base", null },
 
-        // the same spelling is a local alias, its struct column and a field
-        { "SELECT elsewhere.base.x FROM derivedval elsewhere JOIN oh.base ON TRUE", true },
+        // the same spelling is a local alias, its struct column and its INT field (oh.base.x is a VARCHAR)
+        { "SELECT elsewhere.base.x FROM derivedval elsewhere JOIN oh.base ON TRUE", SqlTypeName.INTEGER },
 
         // a bad field after the local alias stays a SQL error
-        { "SELECT elsewhere.base.nope FROM derivedval elsewhere JOIN oh.base ON TRUE", false },
+        { "SELECT elsewhere.base.nope FROM derivedval elsewhere JOIN oh.base ON TRUE", null },
 
         // controls: the in-scope catalog path and table name, and an alias not spelled like a catalog
-        { "SELECT oh.base.x FROM oh.base", true }, { "SELECT base.x FROM oh.base", true },
+        { "SELECT oh.base.x FROM oh.base", SqlTypeName.VARCHAR }, { "SELECT base.x FROM oh.base", SqlTypeName.VARCHAR },
 
-        { "SELECT z.base.x FROM derivedval z JOIN oh.base ON TRUE", true } };
+        { "SELECT z.base.x FROM derivedval z JOIN oh.base ON TRUE", SqlTypeName.INTEGER } };
   }
 
-  /** The empty-namespace tables oh.base and elsewhere.base, the latter a read sentinel, and derivedval.base.x INT. */
+  /**
+   * The empty-namespace tables oh.base (x VARCHAR) and elsewhere.base, the latter a read sentinel, and
+   * derivedval.base.x INT.
+   */
   private static NativeViewTestCatalog providerWithElsewhereSentinel(CoralObjectId elsewhere) {
     CoralObjectId inScope = id("oh", "base");
     CoralObjectId derived = id("oh", "db1", "derivedval");
-    return new NativeViewTestCatalog().put(inScope, table(inScope, "x:int"))
+    return new NativeViewTestCatalog().put(inScope, table(inScope, "x:string"))
         .put(elsewhere, table(elsewhere, "x:string")).put(derived, table(derived, "base:struct<x:int>"))
-        .failOn(elsewhere, new IllegalStateException("sentinel: elsewhere.base was read"));
+        .failOn(elsewhere, ELSEWHERE_SENTINEL);
   }
 
   /**
    * The catalog elsewhere has a table base, which only an expression names. It is never read: the out-of-scope path
-   * fails validation, and the alias elsewhere binds to its own struct column.
+   * fails validation, and the alias elsewhere binds to its own struct column, not to the in-scope oh.base.
    */
   @Test(dataProvider = "expressionOnlyCatalogPaths")
-  public void testExpressionOnlyCatalogPathIsNotRead(String sql, boolean binds) throws Exception {
+  public void testExpressionOnlyCatalogPathIsNotRead(String sql, SqlTypeName expected) throws Exception {
     CoralObjectId elsewhere = id("elsewhere", "base");
     NativeViewTestCatalog provider = providerWithElsewhereSentinel(elsewhere);
     CoralObjectId root = id("oh", "db1", "root");
+    String stored = expected == SqlTypeName.VARCHAR ? "x:string" : "x:int";
 
     try (NativeViewResolution request =
-        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
-      if (binds) {
+        NativeViewResolution.open(provider, root, localView(root, sql, struct(stored)))) {
+      if (expected != null) {
         RelNode rel = request.expand();
-        assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+        assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), expected, sql);
       } else {
         assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
       }
@@ -1188,11 +1194,11 @@ public class NativeViewExpansionTest {
     NativeViewTestCatalog provider = providerWithElsewhereSentinel(elsewhere);
     CoralObjectId root = id("oh", "db1", "root");
 
-    try (NativeViewResolution request =
-        NativeViewResolution.open(provider, root, localView(root, "SELECT x FROM elsewhere.base", struct("x:int")))) {
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root,
+        localView(root, "SELECT x FROM elsewhere.base", struct("x:string")))) {
       NativeViewResolutionException e = expectNativeFailure(request::expand);
       assertFailure(e, PROVIDER_FAILURE, LOOKUP, root, elsewhere);
-      assertEquals(e.getCause().getMessage(), "sentinel: elsewhere.base was read");
+      assertSame(e.getCause(), ELSEWHERE_SENTINEL);
     }
   }
 
@@ -1252,17 +1258,16 @@ public class NativeViewExpansionTest {
     }
   }
 
-  /** The ITEM calls in each projection over a single scan, keyed by that scan's table name. */
-  private static Map<String, List<RexCall>> itemCallsByScan(RelNode rel) {
-    Map<String, List<RexCall>> calls = new java.util.HashMap<>();
+  /** The ITEM calls in each projection over a single scan, keyed by that scan's canonical identity. */
+  private static Map<CoralObjectId, List<RexCall>> itemCallsByScan(NativeViewResolution request, RelNode rel) {
+    Map<CoralObjectId, List<RexCall>> calls = new java.util.HashMap<>();
     new RelVisitor() {
       @Override
       public void visit(RelNode node, int ordinal, RelNode parent) {
         if (node instanceof Project) {
-          Set<RelOptTable> tables = RelOptUtil.findTables(node);
-          if (tables.size() == 1) {
-            List<String> name = tables.iterator().next().getQualifiedName();
-            calls.computeIfAbsent(name.get(name.size() - 1), k -> new ArrayList<>()).addAll(itemCalls(node));
+          List<CoralObjectId> scans = scanIds(request, node);
+          if (scans.size() == 1) {
+            calls.computeIfAbsent(scans.get(0), k -> new ArrayList<>()).addAll(itemCalls(node));
           }
         }
         super.visit(node, ordinal, parent);
@@ -1330,13 +1335,13 @@ public class NativeViewExpansionTest {
     try (NativeViewResolution request =
         NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
       RelNode rel = request.expand();
-      Map<String, List<RexCall>> calls = itemCallsByScan(rel);
+      Map<CoralObjectId, List<RexCall>> calls = itemCallsByScan(request, rel);
       String plan = RelOptUtil.toString(rel);
-      for (Object[] expected : new Object[][] { { "map_tbl", mapIndex, SqlTypeName.MAP }, { "array_tbl", arrayIndex, SqlTypeName.ARRAY } }) {
+      for (Object[] expected : new Object[][] { { MAP_TBL, mapIndex, SqlTypeName.MAP }, { ARRAY_TBL, arrayIndex, SqlTypeName.ARRAY } }) {
         if (expected[1] == null) {
           continue;
         }
-        List<RexCall> items = calls.get((String) expected[0]);
+        List<RexCall> items = calls.get((CoralObjectId) expected[0]);
         assertNotNull(items, plan);
         assertEquals(items.size(), 1, plan);
         assertEquals(items.get(0).getOperands().get(0).getType().getSqlTypeName(), expected[2], plan);
