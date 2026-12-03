@@ -71,10 +71,12 @@ public class NativeUdfLoaderIsolatedTest {
         { "nativeudf.MissingUdf", "ivy://com.example.coral_secret_artifact_5q2:missing-udf:1.0" } };
   }
 
+  private static final String IVY_SETTINGS_READ = "Reading Ivy settings";
+
   /**
-   * A native definition that declares a function is unsupported before any artifact is resolved or class loaded, and
-   * its coordinates are not logged. The same artifact failure through a legacy view still logs as before, which proves
-   * the capture sees the resolver's diagnostics.
+   * A native definition that declares a function is unsupported before any artifact is resolved or class loaded: Ivy
+   * is not set up, and no part of its coordinates is logged. The same artifact failure through a legacy view still
+   * sets up Ivy and logs the coordinates, which proves the capture sees the resolver's diagnostics.
    */
   @Test(dataProvider = "nativeDeclarations")
   public void testNativeDeclarationsLoadNothingAndLogNoCoordinates(String udfClass, String coordinate) {
@@ -87,17 +89,23 @@ public class NativeUdfLoaderIsolatedTest {
         assertFailure(expectNativeFailure(request::expand), UNSUPPORTED, EXPAND, ROOT);
       }
       assertEquals(UdfLoaderRecorder.recordedCount(), 0, "a declared UDF was loaded");
-      assertFalse(logs.contains(coordinate), "native resolution logged an artifact coordinate");
+      assertFalse(logs.contains(IVY_SETTINGS_READ), "native resolution set up Ivy");
+      String[] parts = coordinate.substring("ivy://".length()).split(":");
+      for (String fragment : new String[] { coordinate, parts[0] + ":" + parts[1], parts[0], parts[1] }) {
+        assertFalse(logs.contains(fragment), "native resolution logged an artifact coordinate: " + fragment);
+      }
 
       expectThrowable(() -> new HiveToRelConverter(legacyCatalogWithDynamicUdf("nativeudf.MissingUdf",
           "ivy://com.example.coral_secret_artifact_5q2:missing:1.0")).convertView("db", "v"));
       assertTrue(logs.contains("coral_secret_artifact_5q2"), "control: legacy artifact diagnostics were not captured");
+      assertTrue(logs.contains(IVY_SETTINGS_READ), "control: legacy Ivy setup was not captured");
     }
   }
 
   /**
    * An alias that a legacy view resolved dynamically in the same JVM, by its own name or with the view's prefix, stays
-   * unknown to a native view that declares nothing, and loads nothing more.
+   * unknown to a native view that declares nothing, and loads nothing more, also when the view reads a physical Hive
+   * table whose DALI properties name that alias, its working class and artifact.
    */
   @Test
   public void testLegacyDynamicAliasDoesNotLeakIntoNativeViews() {
@@ -105,15 +113,29 @@ public class NativeUdfLoaderIsolatedTest {
     assertEquals(daliOperators(legacy).size(), 1, RelOptUtil.toString(legacy));
     int loaded = UdfLoaderRecorder.recordedCount();
     assertTrue(loaded > 0, "control: the legacy view did not load its UDF");
+    Map<String, String> daliProperties = new HashMap<>();
+    daliProperties.put("functions", "fixture_fn:" + NativeUdfArtifactFixture.WORKING_UDF);
+    daliProperties.put("dependencies", NativeUdfArtifactFixture.COORDINATE);
 
-    for (String name : new String[] { "fixture_fn", "db_v_fixture_fn" }) {
-      NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
-      NativeCoralView root = localView(ROOT, "SELECT " + name + "(x) AS y FROM base", struct("y:int"));
-      try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
-        assertFailure(expectNativeFailure(request::expand), UNSUPPORTED, EXPAND, ROOT);
+    for (String name : new String[] { "fixture_fn", "db_v_fixture_fn", "db_base_fixture_fn" }) {
+      for (CoralTable base : new CoralTable[] { table(BASE, "x:int"), legacyTable("base", "MANAGED_TABLE", null, "x",
+          daliProperties) }) {
+        NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, base);
+        NativeCoralView root = localView(ROOT, "SELECT " + name + "(x) AS y FROM base", struct("y:int"));
+        try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+          assertFailure(expectNativeFailure(request::expand), UNSUPPORTED, EXPAND, ROOT);
+        }
       }
     }
     assertEquals(UdfLoaderRecorder.recordedCount(), loaded, "a native view loaded a UDF");
+
+    // control: the physical Hive table is a valid native input
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, legacyTable("base", "MANAGED_TABLE", null, "x", daliProperties));
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, "SELECT abs(x) AS y FROM base", struct("y:int")))) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(BASE));
+    }
   }
 
   /** A legacy Hive view whose function property names the fixture UDF, loaded dynamically from its artifact. */

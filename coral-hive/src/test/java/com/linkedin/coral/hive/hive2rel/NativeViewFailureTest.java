@@ -358,26 +358,49 @@ public class NativeViewFailureTest {
     }
   }
 
+  @DataProvider(name = "opaqueFunctionProperties")
+  public Object[][] opaqueFunctionProperties() {
+    return new Object[][] { { false }, { true } };
+  }
+
+  /**
+   * Control: opaque properties naming functions and their artifacts do not make a root or child that calls only
+   * built-ins unsupported.
+   */
+  @Test(dataProvider = "opaqueFunctionProperties")
+  public void testOpaqueFunctionPropertiesDoNotAffectASupportedView(boolean inChild) throws Exception {
+    NativeViewTestCatalog provider = chain();
+    CoralObjectId owner = inChild ? CHILD : ROOT;
+    provider.add(owner,
+        withLegacyShapedProperties(owner, "SELECT abs(x) AS x FROM " + (inChild ? "base" : "child"), struct("x:int")));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, rootOf(provider))) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(BASE));
+    }
+  }
+
   private static final CoralViewUdf DECLARED =
       CoralViewUdf.of("declared_fn", SECRET_CLASS, Collections.singletonList(SECRET_COORDINATE));
+  // without coordinates, so that a call of it could never resolve an artifact in this JVM
+  private static final CoralViewUdf CALLED = CoralViewUdf.of("declared_fn", SECRET_CLASS, Collections.emptyList());
 
   @DataProvider(name = "nativeDeclarations")
   public Object[][] nativeDeclarations() {
     return new Object[][] {
         // a declared function called by the root, and by a child
-        { false, "SELECT declared_fn(x) AS x FROM child", null, new CoralObjectId[] { ROOT } },
+        { false, "SELECT declared_fn(x) AS x FROM child", null, CALLED, new CoralObjectId[] { ROOT } },
 
-        { true, "SELECT declared_fn(x) AS x FROM base", null, new CoralObjectId[] { ROOT, CHILD } },
+        { true, "SELECT declared_fn(x) AS x FROM base", null, CALLED, new CoralObjectId[] { ROOT, CHILD } },
 
         // a declaration does not become acceptable because only built-ins are called, or nothing at all
-        { true, "SELECT abs(x) AS x FROM base", null, new CoralObjectId[] { ROOT, CHILD } },
+        { true, "SELECT abs(x) AS x FROM base", null, DECLARED, new CoralObjectId[] { ROOT, CHILD } },
 
-        { true, "SELECT x FROM base", null, new CoralObjectId[] { ROOT, CHILD } },
+        { true, "SELECT x FROM base", null, DECLARED, new CoralObjectId[] { ROOT, CHILD } },
 
         // declarations are checked before the definition is parsed, and before its dialect
-        { true, "SELECT FROM WHERE", null, new CoralObjectId[] { ROOT, CHILD } },
+        { true, "SELECT FROM WHERE", null, DECLARED, new CoralObjectId[] { ROOT, CHILD } },
 
-        { true, "SELECT x FROM base", "trino", new CoralObjectId[] { ROOT, CHILD } } };
+        { true, "SELECT x FROM base", "trino", DECLARED, new CoralObjectId[] { ROOT, CHILD } } };
   }
 
   /**
@@ -387,11 +410,11 @@ public class NativeViewFailureTest {
    */
   @Test(dataProvider = "nativeDeclarations")
   public void testNativeFunctionDeclarationsAreUnsupported(boolean inChild, String sql, String dialect,
-      CoralObjectId[] path) throws Exception {
+      CoralViewUdf declaration, CoralObjectId[] path) throws Exception {
     NativeViewTestCatalog provider = chain();
     CoralObjectId owner = inChild ? CHILD : ROOT;
     provider.add(owner, view(owner, sql, dialect == null ? SPARK : dialect, "oh", Collections.singletonList("db1"),
-        struct("x:int"), DECLARED));
+        struct("x:int"), declaration));
 
     try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, rootOf(provider))) {
       NativeViewResolutionException first = expectNativeFailure(request::expand);
