@@ -1629,9 +1629,9 @@ public class NativeViewTrinoTranslationTest {
 
   /**
    * An outer derived or CTE input whose alias an inner input reuses keeps its struct field in translation: the one
-   * s.f comparison reads the outer input, not the connections scan, inner references stay on connections, no generated
-   * name reaches the provider, the same-named catalog table outer_src is never read, and the mapper sees only the two
-   * actual tables. A local s is uncorrelated and runs: over member s.f {1, 0} and connections s.f {0}, no row.
+   * s.f comparison reads the outer occurrence that the root projects id from, inner references stay on connections,
+   * neither a generated label nor the authored derived or CTE name is named, discovered or read, nothing reaches the
+   * provider after expansion, and the mapper sees only the two actual tables. A local s is uncorrelated and runs: over member s.f {1, 0} and connections s.f {0}, no row.
    */
   @Test(dataProvider = "shadowedDerivedOuterAliases")
   public void testFieldOfAShadowedDerivedOuterAliasTranslatesAgainstItsOwner(String sql, String innerColumn,
@@ -1639,26 +1639,51 @@ public class NativeViewTrinoTranslationTest {
     CoralObjectId member = id("oh", "db1", "member");
     CoralObjectId connections = id("oh", "db1", "connections");
     CoralObjectId decoy = id("oh", "db1", "outer_src");
-    LabelRejectingCatalog provider = new LabelRejectingCatalog();
+    NamingLogCatalog provider = new NamingLogCatalog();
     provider.put(member, table(member, "id:bigint", "s:struct<f:bigint>"))
         .put(connections, table(connections, "owner_id:bigint", innerColumn))
         .put(decoy, table(decoy, "id:bigint", "s:struct<f:bigint>"))
         .failOn(decoy, new IllegalStateException("sentinel: the CTE must win over the catalog table"));
     List<CoralObjectId> mapped = new ArrayList<>();
-    String trino = translate(provider, localView(ROOT, sql, struct("v:bigint")), source -> {
-      mapped.add(source);
-      return Optional.of(id("trino", source.getNamespace().get(0), source.getName()));
-    }).getSql();
 
-    assertEquals(provider.generatedNames, Collections.emptyList(), trino);
+    String trino;
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, sql, struct("v:bigint")))) {
+      request.expand();
+      int reads = provider.totalReads();
+      IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call after expansion");
+      provider.onRead(id -> {
+        throw sentinel;
+      }).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
+        throw sentinel;
+      });
+      trino = RelToTrinoConverter.convert(request, source -> {
+        mapped.add(source);
+        return Optional.of(id("trino", source.getNamespace().get(0), source.getName()));
+      }).getSql();
+      assertEquals(provider.totalReads(), reads, trino);
+    }
+
+    // neither a generated label nor the authored derived or CTE name reaches the provider
+    for (CoralObjectId named : provider.named) {
+      assertFalse(named.toString().contains("$") || named.getName().equalsIgnoreCase("outer_src")
+          || named.getName().equalsIgnoreCase("a"), "named " + provider.named);
+    }
+    provider.assertNoDiscoveryOf("$");
+    provider.assertNoDiscoveryOf("outer_src");
     assertEquals(new HashSet<>(mapped), new HashSet<>(Arrays.asList(member, connections)), trino);
     assertEquals(provider.reads(member), 1, trino);
     assertEquals(provider.reads(connections), 1, trino);
     assertEquals(provider.reads(decoy), 0, trino);
+    assertEquals(provider.totalReads(), 2, trino);
     String innerAlias = scanAlias(trino, "connections");
     Matcher comparison = Pattern.compile("(\"[^\"]+\")\\.\"s\"\\.\"f\" = 1").matcher(trino);
     assertTrue(comparison.find(), trino);
     if (outerField) {
+      // the comparison reads the same outer occurrence as the root projection of a.id
+      Matcher root = Pattern.compile("^SELECT (\"[^\"]+\")\\.\"id\" AS \"v\"").matcher(trino);
+      assertTrue(root.find(), trino);
+      assertEquals(comparison.group(1), root.group(1), trino);
       assertNotEquals(comparison.group(1), innerAlias, trino);
     } else {
       assertEquals(comparison.group(1), innerAlias, trino);
