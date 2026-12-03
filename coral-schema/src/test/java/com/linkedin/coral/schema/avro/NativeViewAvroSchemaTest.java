@@ -8,15 +8,24 @@ package com.linkedin.coral.schema.avro;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import org.apache.avro.Schema;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rel.core.TableScan;
+import org.apache.hadoop.hive.metastore.api.FieldSchema;
+import org.apache.hadoop.hive.metastore.api.SerDeInfo;
+import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
+import org.apache.hadoop.hive.metastore.api.Table;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.CoralTable;
+import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.catalog.TableType;
@@ -24,6 +33,7 @@ import com.linkedin.coral.common.types.CoralDataType;
 import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
+import com.linkedin.coral.schema.avro.exceptions.SchemaNotFoundException;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
@@ -403,6 +413,229 @@ public class NativeViewAvroSchemaTest {
     for (String field : fieldNames(control)) {
       assertEquals(schema.getField(field).schema(), control.getField(field).schema(), schema.toString());
     }
+  }
+
+  private static String partnerLiteral(String doc) {
+    return "{\"type\":\"record\",\"name\":\"base\",\"namespace\":\"db1\",\"fields\":"
+        + "[{\"name\":\"x\",\"type\":\"int\",\"doc\":\"" + doc + "\"}]}";
+  }
+
+  private static Map<String, String> literal(String key, String value) {
+    Map<String, String> map = new HashMap<>();
+    if (value != null) {
+      map.put(key, value);
+    }
+    return map;
+  }
+
+  /**
+   * A metastore table db1.base (x int), optionally partitioned by dt, with the given table parameters and SerDe
+   * parameters; null SerDe parameters mean no SerDe descriptor.
+   */
+  private static Table hiveTable(Map<String, String> tableParameters, Map<String, String> serdeParameters,
+      boolean partitioned) {
+    StorageDescriptor sd = new StorageDescriptor();
+    sd.setCols(new ArrayList<>(Collections.singletonList(new FieldSchema("x", "int", null))));
+    if (serdeParameters != null) {
+      sd.setSerdeInfo(new SerDeInfo("serde", "org.apache.hadoop.hive.serde2.avro.AvroSerDe", serdeParameters));
+    }
+    Table table = new Table();
+    table.setDbName("db1");
+    table.setTableName("base");
+    table.setTableType("MANAGED_TABLE");
+    table.setSd(sd);
+    table.setPartitionKeys(partitioned
+        ? new ArrayList<>(Collections.singletonList(new FieldSchema("dt", "string", null))) : new ArrayList<>());
+    table.setParameters(tableParameters);
+    return table;
+  }
+
+  private static Table hiveBase(String tableDoc, String serdeDoc) {
+    return hiveTable(literal("avro.schema.literal", tableDoc == null ? null : partnerLiteral(tableDoc)),
+        literal("avro.schema.literal", serdeDoc == null ? null : partnerLiteral(serdeDoc)), false);
+  }
+
+  private static final String AVRO_LITERAL = "avro.schema.literal";
+  private static final String DALI_SCHEMA = "dali.row.schema";
+
+  @DataProvider(name = "hivePartnerLocations")
+  public Object[][] hivePartnerLocations() {
+    List<Object[]> rows = new ArrayList<>();
+    for (boolean strict : new boolean[] { true, false }) {
+      // the partner literal only in the SerDe parameters
+      rows.add(new Object[] { null, partnerLiteral("serde doc"), null, false, "serde doc", strict });
+      // table parameters take precedence; an empty table literal does not
+      rows.add(new Object[] { partnerLiteral("table doc"), null, null, false, "table doc", strict });
+      rows.add(
+          new Object[] { partnerLiteral("table doc"), partnerLiteral("serde doc"), null, false, "table doc", strict });
+      rows.add(new Object[] { "", partnerLiteral("serde doc"), null, false, "serde doc", strict });
+      // a table literal with no SerDe descriptor
+      rows.add(new Object[] { partnerLiteral("table doc"), null, null, true, "table doc", strict });
+      // a SerDe literal beats the table's dali.row.schema, which applies only when both literals are absent
+      rows.add(
+          new Object[] { null, partnerLiteral("serde doc"), partnerLiteral("dali doc"), false, "serde doc", strict });
+      rows.add(new Object[] { null, null, partnerLiteral("dali doc"), false, "dali doc", strict });
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  /**
+   * A captured Hive base table keeps its effective partner Avro: the table literal, else the SerDe literal, else the
+   * table's dali.row.schema. Strict inference finds it and both modes keep the winning doc, as the legacy Hive scan
+   * does. Inference reads nothing from the provider and writes nothing to the borrowed metadata.
+   */
+  @Test(dataProvider = "hivePartnerLocations")
+  public void testHivePartnerSchemaSurvivesCapture(String tableLiteral, String serdeLiteral, String daliSchema,
+      boolean noSerde, String expectedDoc, boolean strict) throws Exception {
+    Map<String, String> tableParameters = literal(AVRO_LITERAL, tableLiteral);
+    tableParameters.putAll(literal(DALI_SCHEMA, daliSchema));
+    Table hive = hiveTable(tableParameters, noSerde ? null : literal(AVRO_LITERAL, serdeLiteral), false);
+    Table before = new Table(hive);
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new HiveTable(hive));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+
+    Schema schema;
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      request.expand();
+      IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call during inference");
+      provider.failOn(BASE, sentinel).failDiscoveryWith(sentinel);
+      schema = ViewToAvroSchemaConverter.inferNativeView(request, strict, false);
+    }
+
+    Schema.Field x = schema.getField("x");
+    assertEquals(x.doc(), expectedDoc, schema.toString());
+    assertEquals(nonNull(x.schema()).getType(), Schema.Type.INT, schema.toString());
+    if (!noSerde) {
+      // The legacy Hive scan requires a SerDe descriptor.
+      assertEquals(SchemaUtilities.getAvroSchemaForTable(new Table(before), strict).getField("x").doc(), expectedDoc,
+          "legacy Hive scan");
+    }
+    if (daliSchema != null && expectedDoc.equals("dali doc")) {
+      assertTrue(isNullable(x.schema()), schema.toString());
+    }
+    assertEquals(provider.reads(BASE), 1);
+    assertEquals(hive, before, "capture or inference changed the borrowed metadata");
+  }
+
+  private static void assertHasCause(Throwable failure, Class<? extends Throwable> type) {
+    for (Throwable t = failure; t != null; t = t.getCause()) {
+      if (type.isInstance(t)) {
+        return;
+      }
+    }
+    fail("no " + type.getSimpleName() + " in the cause chain of " + failure);
+  }
+
+  /**
+   * Control: without any partner, strict inference fails on the base table with the underlying schema-not-found cause,
+   * and flex inference derives the Hive schema.
+   */
+  @Test
+  public void testHiveTableWithoutPartnerSchema() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new HiveTable(hiveBase(null, null)));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+
+    NativeViewResolutionException e = expectNativeFailure(() -> infer(provider, root, true, false));
+    assertFailure(e, INFERENCE, INFER, ROOT, BASE);
+    assertHasCause(e, SchemaNotFoundException.class);
+    Schema flex = infer(provider, root, false, false);
+    assertNull(flex.getField("x").doc());
+    assertEquals(nonNull(flex.getField("x").schema()).getType(), Schema.Type.INT);
+  }
+
+  /** A malformed winning table literal fails inference in both modes rather than falling back to the SerDe literal. */
+  @Test
+  public void testMalformedTableLiteralDoesNotFallBackToSerde() {
+    Table hive =
+        hiveTable(literal(AVRO_LITERAL, "{not a schema"), literal(AVRO_LITERAL, partnerLiteral("serde doc")), false);
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new HiveTable(hive));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+
+    for (boolean strict : new boolean[] { true, false }) {
+      assertFailure(expectNativeFailure(() -> infer(provider, root, strict, false)), INFERENCE, INFER, ROOT, BASE);
+    }
+  }
+
+  private static TableScan baseScan(RelNode rel) {
+    List<TableScan> scans = new ArrayList<>();
+    new RelVisitor() {
+      @Override
+      public void visit(RelNode node, int ordinal, RelNode parent) {
+        if (node instanceof TableScan) {
+          scans.add((TableScan) node);
+        }
+        super.visit(node, ordinal, parent);
+      }
+    }.go(rel);
+    assertEquals(scans.size(), 1);
+    return scans.get(0);
+  }
+
+  /**
+   * The partner metadata is captured with the table. Changing the borrowed table's SerDe and table maps and its nested
+   * descriptor after expansion, or the Hive copy the capture exposes, does not change inference on the open request,
+   * which does not read the provider again; a fresh request sees the new metadata.
+   */
+  @Test
+  public void testHivePartnerSchemaIsSnapshotAtCapture() {
+    Table hive = hiveBase(null, "serde doc");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new HiveTable(hive));
+    NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      RelNode rel = request.expand();
+      hive.getSd().getSerdeInfo().getParameters().put(AVRO_LITERAL, partnerLiteral("mutated doc"));
+      hive.getParameters().put(DALI_SCHEMA, partnerLiteral("mutated dali doc"));
+      hive.getSd().getCols().add(new FieldSchema("added", "string", null));
+
+      assertEquals(ViewToAvroSchemaConverter.inferNativeView(request, true, false).getField("x").doc(), "serde doc");
+
+      CoralTable captured = request.getBaseTable(baseScan(rel));
+      assertTrue(captured instanceof HiveTable, String.valueOf(captured));
+      ((HiveTable) captured).getHiveTable().getSd().getSerdeInfo().getParameters().put(AVRO_LITERAL,
+          partnerLiteral("exposed doc"));
+
+      assertEquals(ViewToAvroSchemaConverter.inferNativeView(request, true, false).getField("x").doc(), "serde doc");
+    }
+    assertEquals(provider.reads(BASE), 1);
+
+    assertEquals(infer(provider, root, true, false).getField("x").doc(), "mutated doc");
+    assertEquals(provider.reads(BASE), 2);
+  }
+
+  private static Schema.Field fieldIgnoringCase(Schema record, String name) {
+    for (Schema.Field field : record.getFields()) {
+      if (field.name().equalsIgnoreCase(name)) {
+        return field;
+      }
+    }
+    throw new AssertionError("no field " + name + " in " + record);
+  }
+
+  /**
+   * Hive-specific scan semantics survive capture: a projected partition key, and a SerDe partner whose field differs in
+   * case and carries a default and nullability, match the legacy Hive scan of the same table.
+   */
+  @Test
+  public void testHiveScanSemanticsSurviveCapture() {
+    String partner = "{\"type\":\"record\",\"name\":\"base\",\"namespace\":\"db1\",\"fields\":"
+        + "[{\"name\":\"X\",\"type\":[\"null\",\"int\"],\"default\":null,\"doc\":\"cased doc\"}]}";
+    Table hive = hiveTable(new HashMap<>(), literal(AVRO_LITERAL, partner), true);
+    Schema legacy = SchemaUtilities.getAvroSchemaForTable(new Table(hive), true);
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new HiveTable(hive));
+    NativeCoralView root = localView(ROOT, "SELECT x, dt FROM base", struct("x:int", "dt:string"));
+
+    Schema schema = infer(provider, root, true, false);
+
+    assertEquals(fieldNames(schema), Arrays.asList("x", "dt"), schema.toString());
+    Schema.Field x = schema.getField("x");
+    Schema.Field legacyX = fieldIgnoringCase(legacy, "x");
+    assertEquals(x.doc(), legacyX.doc(), schema.toString());
+    assertEquals(isNullable(x.schema()), isNullable(legacyX.schema()), schema.toString());
+    assertEquals(nonNull(x.schema()).getType(), nonNull(legacyX.schema()).getType(), schema.toString());
+    Schema.Field dt = schema.getField("dt");
+    assertEquals(nonNull(dt.schema()).getType(), nonNull(fieldIgnoringCase(legacy, "dt").schema()).getType(),
+        schema.toString());
   }
 
   @Test
