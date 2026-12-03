@@ -2145,6 +2145,100 @@ public class NativeViewExpansionTest {
     assertTrue(provider.listings > 0);
   }
 
+  /** Counts catalog listings; when {@code failing}, each listing fails with a sentinel. */
+  private static final class CatalogListingCounter extends NativeViewTestCatalog {
+    private final IllegalStateException sentinel = new IllegalStateException("sentinel: catalog listing");
+    private final boolean failing;
+    private int listings;
+
+    private CatalogListingCounter(boolean failing) {
+      this.failing = failing;
+    }
+
+    @Override
+    public List<String> getCatalogNames() {
+      listings++;
+      if (failing) {
+        throw sentinel;
+      }
+      return super.getCatalogNames();
+    }
+  }
+
+  private static final CoralObjectId DEEP_ROOT = id("oh", "db1", "deep", "root");
+  private static final CoralObjectId DEEP_BASE = id("oh", "db1", "deep", "base");
+  private static final CoralObjectId DEEP_INNER = id("oh", "db1", "deep", "inner_t");
+  private static final CoralObjectId SHALLOW_INNER = id("oh", "db1", "inner_t");
+  private static final String DEEP_OUTER = "SELECT t.payload.id AS v FROM base AS t WHERE EXISTS ";
+
+  @DataProvider(name = "unreachablePhysicalPrefixes")
+  public Object[][] unreachablePhysicalPrefixes() {
+    List<Object[]> rows = new ArrayList<>();
+    for (boolean failing : new boolean[] { true, false }) {
+      // an unaliased inner input in the deep namespace, which no two-part prefix can name
+      rows.add(new Object[] { DEEP_OUTER + "(SELECT 1 FROM inner_t WHERE k = t.payload.id)", failing });
+      // control: an explicitly aliased inner input
+      rows.add(new Object[] { DEEP_OUTER + "(SELECT 1 FROM inner_t AS i WHERE i.k = t.payload.id)", failing });
+    }
+    return rows.toArray(new Object[0][]);
+  }
+
+  /**
+   * In a view in namespace [db1, deep], an inner unaliased input whose qualified names are three or four parts long
+   * cannot be named by the two-part prefix t.payload, so the enclosing alias t owns t.payload.id without listing
+   * catalogs, whether or not listing would fail.
+   */
+  @Test(dataProvider = "unreachablePhysicalPrefixes")
+  public void testUnreachablePhysicalPrefixDoesNotListCatalogs(String sql, boolean failing) throws Exception {
+    CatalogListingCounter provider = new CatalogListingCounter(failing);
+    provider.put(DEEP_BASE, table(DEEP_BASE, "payload:struct<id:int>")).put(DEEP_INNER, table(DEEP_INNER, "k:int"));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, DEEP_ROOT, localView(DEEP_ROOT, sql, struct("v:int")))) {
+      RelNode rel = request.expand();
+      String plan = RelOptUtil.toString(rel);
+      assertEquals(scanIds(request, rel), Arrays.asList(DEEP_BASE, DEEP_INNER), plan);
+      assertTrue(plan.matches("(?s).*=\\(\\$0, \\$cor\\d+\\.payload\\.id\\).*"), plan);
+    }
+    assertEquals(provider.listings, 0, sql);
+    assertEquals(provider.reads(DEEP_BASE), 1, sql);
+    assertEquals(provider.reads(DEEP_INNER), 1, sql);
+    assertEquals(provider.totalReads(), 2, sql);
+  }
+
+  /**
+   * Control: when the unaliased inner input is canonicalized to the shallower oh.db1.inner_t, the provider's remap of
+   * oh.t.payload to it makes t.payload a genuine physical qualifier in the nearer frame, so t.payload.id is the inner
+   * column id and nothing is correlated. With listing failing, that physical recognition fails with its cause.
+   */
+  @DataProvider(name = "listingFailures")
+  public Object[][] listingFailures() {
+    return new Object[][] { { false }, { true } };
+  }
+
+  @Test(dataProvider = "listingFailures")
+  public void testShallowerNearerRemapBindsTheInnerInput(boolean failing) throws Exception {
+    CatalogListingCounter provider = new CatalogListingCounter(failing);
+    provider.canonicalizeWith(id -> id.equals(DEEP_INNER) || id.equals(id("oh", "t", "payload")) ? SHALLOW_INNER : id)
+        .put(DEEP_BASE, table(DEEP_BASE, "payload:struct<id:int>"))
+        .put(SHALLOW_INNER, table(SHALLOW_INNER, "k:int", "id:int"));
+    String sql = DEEP_OUTER + "(SELECT 1 FROM inner_t WHERE k = t.payload.id)";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, DEEP_ROOT, localView(DEEP_ROOT, sql, struct("v:int")))) {
+      if (failing) {
+        NativeViewResolutionException e = expectNativeFailure(request::expand);
+        assertFailure(e, PROVIDER_FAILURE, LOOKUP, DEEP_ROOT);
+        assertSame(e.getCause(), provider.sentinel);
+      } else {
+        RelNode rel = request.expand();
+        String plan = RelOptUtil.toString(rel);
+        assertEquals(scanIds(request, rel), Arrays.asList(DEEP_BASE, SHALLOW_INNER), plan);
+        assertFalse(plan.contains("$cor"), plan);
+      }
+    }
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
