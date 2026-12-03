@@ -1168,7 +1168,10 @@ public class NativeViewAvroSchemaTest {
         { row("x", binary(16)), row("v", binary(4)) }, { row("x", binary(4)), row("v", binary(16)) },
 
         // the same mismatch in a struct leaf
-        { row("x", leaf(16)), row("v", leaf(4)) } };
+        { row("x", leaf(16)), row("v", leaf(4)) },
+
+        // a fixed width against an unbounded one
+        { row("x", binary(16)), row("v", binary(BinaryType.LENGTH_UNBOUNDED)) } };
   }
 
   /** A fixed-width BINARY whose width differs from the stored one is not reconciled, at top level or in a struct. */
@@ -1178,7 +1181,9 @@ public class NativeViewAvroSchemaTest {
 
     try (NativeViewResolution request =
         NativeViewResolution.open(provider, ROOT, localView(ROOT, "SELECT x AS v FROM base", stored))) {
-      assertFailure(expectNativeFailure(request::expand), UNSUPPORTED, RECONCILE, ROOT);
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, UNSUPPORTED, RECONCILE, ROOT);
+      assertTrue(e.getMessage().contains("stored column 0"), e.getMessage());
     }
   }
 
@@ -1223,6 +1228,8 @@ public class NativeViewAvroSchemaTest {
         NativeViewResolution.open(open, ROOT, localView(ROOT, "SELECT x AS v FROM base", row("v", unbounded)))) {
       RelNode rel = request.expand();
       assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("v"));
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(),
+          org.apache.calcite.sql.type.SqlTypeName.BINARY);
       assertEquals(rel.getRowType().getFieldList().get(0).getType().getPrecision(),
           org.apache.calcite.rel.type.RelDataType.PRECISION_NOT_SPECIFIED);
     }
