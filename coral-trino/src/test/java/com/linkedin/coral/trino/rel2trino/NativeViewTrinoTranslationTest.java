@@ -1411,14 +1411,15 @@ public class NativeViewTrinoTranslationTest {
     CoralObjectId member = id("oh", "db1", "member");
     CoralObjectId connections = id("oh", "db1", "connections");
     String structSpec = structClass == UrnAndId.class ? "struct<urn:string,id:bigint>" : "struct<urn:string>";
-    NativeViewTestCatalog provider =
-        new NativeViewTestCatalog().put(member, table(member, "id:bigint", "s:struct<f:bigint>")).put(connections,
-            table(connections, "owner_id:bigint", structName + ":" + structSpec));
+    LabelRejectingCatalog provider = new LabelRejectingCatalog();
+    provider.put(member, table(member, "id:bigint", "s:struct<f:bigint>")).put(connections,
+        table(connections, "owner_id:bigint", structName + ":" + structSpec));
     String trino = translate(provider, localView(ROOT, sql, struct("v:bigint")),
         mapping(member, id("trino", "db1", "member"), connections, id("trino", "db1", "connections"))).getSql();
     assertEquals(provider.reads(member), 1, trino);
     assertEquals(provider.reads(connections), 1, trino);
     assertEquals(provider.totalReads(), 2, trino);
+    assertEquals(provider.generatedNames, Collections.emptyList(), trino);
     if (expected == null) {
       Matcher outer = Pattern.compile("\"trino\"\\.\"db1\"\\.\"member\" AS (\"[^\"]+\")").matcher(trino);
       assertTrue(outer.find(), trino);
