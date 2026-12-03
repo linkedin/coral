@@ -114,7 +114,8 @@ final class NativeRelationQualifier {
           // The use keeps naming the WITH item; only this occurrence is registered under the private alias.
           input.replacement.accept(SqlStdOperatorTable.AS.createCall(SqlParserPos.ZERO, input.declaration, label));
         }
-        transports.put(input.declaration, new NativeViewScope.Transport(input.alias, alias));
+        transports.put(NativeViewScope.transportKey(input.declaration),
+            new NativeViewScope.Transport(input.alias, alias));
       }
     }
   }

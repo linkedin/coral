@@ -23,7 +23,9 @@ import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.prepare.CalciteCatalogReader;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
@@ -263,7 +265,20 @@ final class NativeViewScope implements AutoCloseable {
 
   /** The transport of the input that a declaration node stands for, or null if it was not renamed. */
   Transport transportOf(SqlNode node) {
-    return transports.get(node);
+    return transports.get(transportKey(node));
+  }
+
+  /**
+   * The node that identifies the occurrence an alias was changed for: the operand the occurrence itself retains, below
+   * the replaceable AS and LATERAL wrappers. It is the same node when the declaration is enrolled and when the
+   * validator looks up the input that was registered for it.
+   */
+  static SqlNode transportKey(SqlNode node) {
+    SqlNode key = node;
+    while (key instanceof SqlCall && (key.getKind() == SqlKind.AS || key.getKind() == SqlKind.LATERAL)) {
+      key = ((SqlCall) key).operand(0);
+    }
+    return key;
   }
 
   /** The catalog relation that a relation node of the definition declares, or null if it declares none. */
