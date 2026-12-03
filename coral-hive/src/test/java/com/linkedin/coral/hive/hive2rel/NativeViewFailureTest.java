@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 
 import org.apache.calcite.rel.metadata.DefaultRelMetadataProvider;
 import org.apache.calcite.rel.metadata.JaninoRelMetadataProvider;
@@ -509,6 +510,122 @@ public class NativeViewFailureTest {
       assertSameFailure(expectNativeFailure(request::expand), first);
       assertTrue(Thread.interrupted(), "the interrupt flag must be restored on replay");
       assertEquals(provider.reads(RIGHT), 1);
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  private static final String SELECT_LEFT = "SELECT x AS v FROM left_t";
+
+  /**
+   * A provider cancellation while capturing a dependency is a provider failure that restores the interrupt flag, on
+   * the first expansion and on its replay alike, without fetching again.
+   */
+  @Test
+  public void testProviderCancellationRestoresInterruptOnFirstThrowAndReplay() throws Exception {
+    CancellationException cancelled = new CancellationException("left_t cancelled");
+    NativeViewTestCatalog provider =
+        joinProvider(new IllegalStateException("unused")).clearFailures().failOn(LEFT, cancelled);
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, SELECT_LEFT, struct("v:int")))) {
+      NativeViewResolutionException first = expectNativeFailure(request::expand);
+      assertTrue(Thread.interrupted(), "the first failure must restore the interrupt flag");
+      assertFailure(first, PROVIDER_FAILURE, LOOKUP, ROOT, LEFT);
+      assertSame(first.getCause(), cancelled);
+      provider.clearFailures();
+
+      assertSameFailure(expectNativeFailure(request::expand), first);
+      assertTrue(Thread.interrupted(), "the replay must restore the interrupt flag");
+      assertEquals(provider.reads(LEFT), 1);
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  /**
+   * The same cancellation reached by looking the dependency up directly through the request catalog, outside any
+   * expansion, restores the interrupt flag on the first lookup and on the repeated one, without fetching again.
+   */
+  @Test
+  public void testProviderCancellationThroughTheRequestCatalogRestoresInterrupt() throws Exception {
+    CancellationException cancelled = new CancellationException("left_t cancelled");
+    NativeViewTestCatalog provider =
+        joinProvider(new IllegalStateException("unused")).clearFailures().failOn(LEFT, cancelled);
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, SELECT_LEFT, struct("v:int")))) {
+      NativeViewResolutionException first = expectNativeFailure(() -> request.getCatalog().getTable(LEFT));
+      assertTrue(Thread.interrupted(), "the first lookup must restore the interrupt flag");
+      assertEquals(first.getCategory(), PROVIDER_FAILURE);
+      assertEquals(first.getStage(), LOOKUP);
+      assertSame(first.getCause(), cancelled);
+      provider.clearFailures();
+
+      assertSameFailure(expectNativeFailure(() -> request.getCatalog().getTable(LEFT)), first);
+      assertTrue(Thread.interrupted(), "the repeated lookup must restore the interrupt flag");
+      assertEquals(provider.reads(LEFT), 1);
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  /** A provider whose catalog listing is cancelled, counting each listing. */
+  private static final class CancelledCatalogListing extends NativeViewTestCatalog {
+    private final CancellationException cancelled = new CancellationException("catalog listing cancelled");
+    private int listings;
+
+    @Override
+    public List<String> getCatalogNames() {
+      listings++;
+      throw cancelled;
+    }
+  }
+
+  /**
+   * A cancellation before any dependency is captured, while recognizing the catalog of the first relation, ends the
+   * expansion with the same provider failure and interrupt flag on the first expansion and its replay, listing
+   * catalogs once and fetching nothing.
+   */
+  @Test
+  public void testCancellationBeforeCaptureRestoresInterruptOnFirstThrowAndReplay() throws Exception {
+    CancelledCatalogListing provider = new CancelledCatalogListing();
+    provider.put(LEFT, table(LEFT, "k:int", "x:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT,
+        localView(ROOT, "SELECT x AS v FROM oh.db1.left_t", struct("v:int")))) {
+      NativeViewResolutionException first = expectNativeFailure(request::expand);
+      assertTrue(Thread.interrupted(), "the first failure must restore the interrupt flag");
+      assertEquals(first.getCategory(), PROVIDER_FAILURE);
+      assertSame(first.getCause(), provider.cancelled);
+
+      assertSameFailure(expectNativeFailure(request::expand), first);
+      assertTrue(Thread.interrupted(), "the replay must restore the interrupt flag");
+      assertEquals(provider.listings, 1);
+      assertEquals(provider.totalReads(), 0);
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  /** Control: an ordinary provider failure leaves a clear interrupt flag clear, on the first expansion and replay. */
+  @Test
+  public void testOrdinaryProviderFailureLeavesInterruptClear() throws Exception {
+    IllegalStateException failure = new IllegalStateException("left_t unavailable");
+    NativeViewTestCatalog provider =
+        joinProvider(new IllegalStateException("unused")).clearFailures().failOn(LEFT, failure);
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, SELECT_LEFT, struct("v:int")))) {
+      NativeViewResolutionException first = expectNativeFailure(request::expand);
+      assertFalse(Thread.interrupted(), "an ordinary failure must not set the interrupt flag");
+      assertFailure(first, PROVIDER_FAILURE, LOOKUP, ROOT, LEFT);
+      assertSame(first.getCause(), failure);
+      provider.clearFailures();
+
+      assertSameFailure(expectNativeFailure(request::expand), first);
+      assertFalse(Thread.interrupted(), "an ordinary replay must not set the interrupt flag");
+      assertEquals(provider.reads(LEFT), 1);
     } finally {
       Thread.interrupted();
     }
