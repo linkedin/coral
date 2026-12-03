@@ -1360,6 +1360,15 @@ public class NativeViewTrinoTranslationTest {
     }
   }
 
+  /** A struct value with a bigint f. */
+  public static final class FLong {
+    public final Long f;
+
+    public FLong(Long f) {
+      this.f = f;
+    }
+  }
+
   private static final String MEMBER_EXISTS = "SELECT db1.member.id AS v FROM db1.member WHERE EXISTS "
       + "(SELECT 1 FROM db1.connections WHERE connections.owner_id = ";
 
@@ -1367,41 +1376,65 @@ public class NativeViewTrinoTranslationTest {
   public Object[][] outerPhysicalReferencesBesideLocalStruct() {
     return new Object[][] {
         // the outer physical db1.member.id beside an inner struct named member that has no id
-        { MEMBER_EXISTS + "db1.member.id)", "member", UrnOnly.class, new UrnOnly("u") },
+        { MEMBER_EXISTS + "db1.member.id)", "member", UrnOnly.class, new UrnOnly("u"), "2" },
+
+        // the same reference with its field spelled in another case, plain and quoted
+        { MEMBER_EXISTS + "db1.member.ID)", "member", UrnOnly.class, new UrnOnly("u"), "2" },
+
+        { MEMBER_EXISTS + "db1.member.`ID`)", "member", UrnOnly.class, new UrnOnly("u"), "2" },
+
+        // a nested field of the outer table, with its last component in either case
+        { MEMBER_EXISTS + "db1.member.s.f)", "member", UrnOnly.class, new UrnOnly("u"), null },
+
+        { MEMBER_EXISTS + "db1.member.s.F)", "member", UrnOnly.class, new UrnOnly("u"), null },
 
         // the inner struct member has its own id, 9, which matches no owner
-        { MEMBER_EXISTS + "db1.member.id)", "member", UrnAndId.class, new UrnAndId("u", 9L) },
+        { MEMBER_EXISTS + "db1.member.id)", "member", UrnAndId.class, new UrnAndId("u", 9L), "2" },
 
         // controls: the inner struct renamed, and an explicit outer alias
-        { MEMBER_EXISTS + "db1.member.id)", "decoy", UrnOnly.class, new UrnOnly("u") },
+        { MEMBER_EXISTS + "db1.member.id)", "decoy", UrnOnly.class, new UrnOnly("u"), "2" },
 
         { "SELECT m.id AS v FROM db1.member m WHERE EXISTS "
             + "(SELECT 1 FROM db1.connections WHERE connections.owner_id = m.id)", "member", UrnOnly.class, new UrnOnly(
-                "u") } };
+                "u"), "2" } };
   }
 
   /**
    * An outer physical reference inside a correlated EXISTS keeps its outer occurrence beside an inner struct column
    * named like the outer table. Executed over member ids {1, 2, 3} and connections owner_id {2}, only 2 is returned.
+   * The in-memory engine cannot run a correlated struct field, so a nested field is checked on the emitted SQL: the
+   * inner comparison reads s.f of the outer member input.
    */
   @Test(dataProvider = "outerPhysicalReferencesBesideLocalStruct")
   public void testOuterPhysicalReferenceBesideLocalStructCorrelates(String sql, String structName, Class<?> structClass,
-      Object structValue) throws Exception {
+      Object structValue, String expected) throws Exception {
     CoralObjectId member = id("oh", "db1", "member");
     CoralObjectId connections = id("oh", "db1", "connections");
     String structSpec = structClass == UrnAndId.class ? "struct<urn:string,id:bigint>" : "struct<urn:string>";
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(member, table(member, "id:bigint"))
-        .put(connections, table(connections, "owner_id:bigint", structName + ":" + structSpec));
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(member, table(member, "id:bigint", "s:struct<f:bigint>")).put(connections,
+            table(connections, "owner_id:bigint", structName + ":" + structSpec));
     String trino = translate(provider, localView(ROOT, sql, struct("v:bigint")),
         mapping(member, id("trino", "db1", "member"), connections, id("trino", "db1", "connections"))).getSql();
     assertEquals(provider.reads(member), 1, trino);
     assertEquals(provider.reads(connections), 1, trino);
     assertEquals(provider.totalReads(), 2, trino);
+    if (expected == null) {
+      Matcher outer = Pattern.compile("\"trino\"\\.\"db1\"\\.\"member\" AS (\"[^\"]+\")").matcher(trino);
+      assertTrue(outer.find(), trino);
+      assertEquals(count(trino, Pattern.quote("\"connections\".\"owner_id\" = " + outer.group(1) + ".\"s\".\"f\"")), 1,
+          trino);
+      return;
+    }
 
     Map<List<String>, EmittedTrinoSqlRunner.Table> tables = new HashMap<>();
     tables.put(Arrays.asList("trino", "db1", "member"),
-        new EmittedTrinoSqlRunner.Table(factory -> factory.builder().add("id", SqlTypeName.BIGINT).build(),
-            Arrays.asList(new Object[] { 1L }, new Object[] { 2L }, new Object[] { 3L })));
+        new EmittedTrinoSqlRunner.Table(
+            factory -> factory.builder().add("id", SqlTypeName.BIGINT)
+                .add("s", ((org.apache.calcite.adapter.java.JavaTypeFactory) factory).createStructType(FLong.class))
+                .build(),
+            Arrays.asList(new Object[] { 1L, new FLong(2L) }, new Object[] { 2L, new FLong(9L) },
+                new Object[] { 3L, new FLong(4L) })));
     tables.put(Arrays.asList("trino", "db1", "connections"),
         new EmittedTrinoSqlRunner.Table(
             factory -> factory.builder().add("owner_id", SqlTypeName.BIGINT)
@@ -1413,7 +1446,7 @@ public class NativeViewTrinoTranslationTest {
     for (List<Object> row : EmittedTrinoSqlRunner.runTyped(trino, tables)) {
       actual.add(String.valueOf(row.get(0)));
     }
-    assertEquals(actual, Collections.singletonList("2"), trino);
+    assertEquals(actual, Collections.singletonList(expected), trino);
   }
 
   /**

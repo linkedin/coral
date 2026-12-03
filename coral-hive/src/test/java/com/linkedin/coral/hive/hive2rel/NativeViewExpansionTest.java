@@ -1726,9 +1726,9 @@ public class NativeViewExpansionTest {
   private static final String MEMBER_EXISTS = "SELECT db1.member.id AS v FROM db1.member WHERE EXISTS "
       + "(SELECT 1 FROM db1.connections WHERE connections.owner_id = ";
 
-  /** member (id) and connections (owner_id, a struct column with the given name and type). */
+  /** member (id, s.f) and connections (owner_id, a struct column with the given name and type). */
   private static NativeViewTestCatalog memberAndConnections(String innerStruct) {
-    return new NativeViewTestCatalog().put(MEMBER, table(MEMBER, "id:bigint")).put(CONNECTIONS,
+    return new NativeViewTestCatalog().put(MEMBER, table(MEMBER, "id:bigint", "s:struct<f:bigint>")).put(CONNECTIONS,
         table(CONNECTIONS, "owner_id:bigint", innerStruct));
   }
 
@@ -1736,16 +1736,26 @@ public class NativeViewExpansionTest {
   public Object[][] outerPhysicalReferencesBesideLocalStruct() {
     return new Object[][] {
         // the outer physical db1.member.id beside an inner struct named member that has no id
-        { MEMBER_EXISTS + "db1.member.id)", "member:struct<urn:string>" },
+        { MEMBER_EXISTS + "db1.member.id)", "member:struct<urn:string>", "id" },
+
+        // the same reference with its field spelled in another case, plain and quoted
+        { MEMBER_EXISTS + "db1.member.ID)", "member:struct<urn:string>", "id" },
+
+        { MEMBER_EXISTS + "db1.member.`ID`)", "member:struct<urn:string>", "id" },
+
+        // a nested field of the outer table, with its last component in either case
+        { MEMBER_EXISTS + "db1.member.s.f)", "member:struct<urn:string>", "s\\.f" },
+
+        { MEMBER_EXISTS + "db1.member.s.F)", "member:struct<urn:string>", "s\\.f" },
 
         // the inner struct member has its own id
-        { MEMBER_EXISTS + "db1.member.id)", "member:struct<urn:string,id:bigint>" },
+        { MEMBER_EXISTS + "db1.member.id)", "member:struct<urn:string,id:bigint>", "id" },
 
         // controls: the inner struct renamed, and an explicit outer alias
-        { MEMBER_EXISTS + "db1.member.id)", "decoy:struct<urn:string>" },
+        { MEMBER_EXISTS + "db1.member.id)", "decoy:struct<urn:string>", "id" },
 
         { "SELECT m.id AS v FROM db1.member m WHERE EXISTS "
-            + "(SELECT 1 FROM db1.connections WHERE connections.owner_id = m.id)", "member:struct<urn:string>" } };
+            + "(SELECT 1 FROM db1.connections WHERE connections.owner_id = m.id)", "member:struct<urn:string>", "id" } };
   }
 
   /**
@@ -1754,31 +1764,42 @@ public class NativeViewExpansionTest {
    * correlates the outer id, and each declared table is read once.
    */
   @Test(dataProvider = "outerPhysicalReferencesBesideLocalStruct")
-  public void testOuterPhysicalReferenceKeepsItsOccurrenceOnReentry(String sql, String innerStruct) throws Exception {
+  public void testOuterPhysicalReferenceKeepsItsOccurrenceOnReentry(String sql, String innerStruct,
+      String correlatedField) throws Exception {
     NativeViewTestCatalog provider = memberAndConnections(innerStruct);
     CoralObjectId root = id("oh", "db1", "root");
 
     try (NativeViewResolution request =
         NativeViewResolution.open(provider, root, localView(root, sql, struct("v:bigint")))) {
       String plan = RelOptUtil.toString(request.expand());
-      assertTrue(plan.matches("(?s).*=\\(\\$0, \\$cor\\d+\\.id\\).*"), plan);
+      assertTrue(plan.matches("(?s).*=\\(\\$0, \\$cor\\d+\\." + correlatedField + "\\).*"), plan);
     }
     assertEquals(provider.reads(MEMBER), 1, sql);
     assertEquals(provider.reads(CONNECTIONS), 1, sql);
     assertEquals(provider.totalReads(), 2, sql);
   }
 
+  @DataProvider(name = "invalidMemberReferences")
+  public Object[][] invalidMemberReferences() {
+    return new Object[][] {
+        // an authored short reference, in either case, names the inner struct member, which has no id
+        { "member.id" }, { "member.ID" },
+
+        // the outer table has no such field
+        { "db1.member.nope" } };
+  }
+
   /**
    * Changing only the inner operand to an authored member.id names the inner struct member, which has no id; the
-   * reference does not fall back to the outer table, so the view is invalid SQL.
+   * reference does not fall back to the outer table, so the view is invalid SQL, as is a qualified missing field.
    */
-  @Test
-  public void testAuthoredShortReferenceToLocalStructDoesNotFallBackToOuter() {
+  @Test(dataProvider = "invalidMemberReferences")
+  public void testAuthoredShortReferenceToLocalStructDoesNotFallBackToOuter(String operand) {
     NativeViewTestCatalog provider = memberAndConnections("member:struct<urn:string>");
     CoralObjectId root = id("oh", "db1", "root");
 
     try (NativeViewResolution request =
-        NativeViewResolution.open(provider, root, localView(root, MEMBER_EXISTS + "member.id)", struct("v:bigint")))) {
+        NativeViewResolution.open(provider, root, localView(root, MEMBER_EXISTS + operand + ")", struct("v:bigint")))) {
       assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
     }
     assertEquals(provider.totalReads(), provider.reads(MEMBER) + provider.reads(CONNECTIONS));
