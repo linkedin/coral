@@ -80,7 +80,20 @@ final class NativeSqlValidator extends HiveSqlValidator {
   @Override
   public SqlNode expandGroupByOrHavingExpr(SqlNode expr, SqlValidatorScope scope, SqlSelect select,
       boolean havingExpression) {
-    return super.expandGroupByOrHavingExpr(bound(expr, scope), scope, select, havingExpression);
+    SqlNode boundExpr = bound(expr, scope);
+    // Calcite substitutes the select item that an alias of the expression names, before the select list is bound. The
+    // items are bound in the scope of the select's inputs for the duration of the call, then the authored list returns.
+    SqlNodeList items = select.getSelectList();
+    SqlNodeList boundItems = items == null ? null : (SqlNodeList) bound(items, getWhereScope(select));
+    if (boundItems == null || boundItems == items) {
+      return super.expandGroupByOrHavingExpr(boundExpr, scope, select, havingExpression);
+    }
+    select.setSelectList(boundItems);
+    try {
+      return super.expandGroupByOrHavingExpr(boundExpr, scope, select, havingExpression);
+    } finally {
+      select.setSelectList(items);
+    }
   }
 
   @Override
