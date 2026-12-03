@@ -638,6 +638,15 @@ public class NativeViewFailureTest {
     return new java.io.UncheckedIOException(inner);
   }
 
+  /** An interrupted I/O subtype of no known client. */
+  private static final class StalledTransferException extends java.io.InterruptedIOException {
+    private static final long serialVersionUID = 1L;
+
+    StalledTransferException() {
+      super("synthetic transfer stopped");
+    }
+  }
+
   @DataProvider(name = "wrappedInterruptedIo")
   public Object[][] wrappedInterruptedIo() {
     return new Object[][] {
@@ -654,10 +663,11 @@ public class NativeViewFailureTest {
         // a client connect timeout that extends interrupted I/O directly, not through a socket timeout, is not one
         { ioFailure(new org.apache.http.conn.ConnectTimeoutException("synthetic connect timeout")), false },
 
-        // controls: a connect timeout that is a socket timeout, plain interrupted I/O and a closed-by-interrupt channel
-        { ioFailure(new org.apache.hadoop.net.ConnectTimeoutException("synthetic connect timeout")), false },
+        // nor is any other subtype of interrupted I/O, whatever its client
+        { ioFailure(new StalledTransferException()), false },
 
-        { ioFailure(new java.io.InterruptedIOException("synthetic interrupted read")), true },
+        // controls: a connect timeout that is a socket timeout, and a closed-by-interrupt channel
+        { ioFailure(new org.apache.hadoop.net.ConnectTimeoutException("synthetic connect timeout")), false },
 
         { ioFailure(new java.nio.channels.ClosedByInterruptException()), true },
 
@@ -669,7 +679,8 @@ public class NativeViewFailureTest {
   /**
    * A provider failure caused by a timeout leaves the interrupt flag clear on the first expansion and its replay, while
    * one caused by genuine interrupted I/O, or by a timeout that an interruption caused, sets it on both; either way the
-   * typed failure keeps the provider's exception as its direct cause, and the dependency is fetched once.
+   * typed failure keeps the provider's exception as its direct cause, a replay keeps a flag the caller set, and the
+   * dependency is fetched once.
    */
   @Test(dataProvider = "wrappedInterruptedIo")
   public void testProviderTimeoutIsNotAnInterruption(RuntimeException failure, boolean interrupts) throws Exception {
@@ -688,6 +699,11 @@ public class NativeViewFailureTest {
       assertFalse(Thread.interrupted());
       assertSameFailure(expectNativeFailure(request::expand), first);
       assertEquals(Thread.interrupted(), interrupts, "interrupt flag after the replay");
+
+      // a replay keeps a flag the caller already set
+      Thread.currentThread().interrupt();
+      assertSameFailure(expectNativeFailure(request::expand), first);
+      assertTrue(Thread.interrupted(), "interrupt flag set by the caller before the replay");
       assertEquals(provider.reads(LEFT), 1);
     } finally {
       Thread.interrupted();
