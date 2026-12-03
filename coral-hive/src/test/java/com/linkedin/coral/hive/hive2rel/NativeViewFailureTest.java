@@ -557,8 +557,7 @@ public class NativeViewFailureTest {
         NativeViewResolution.open(provider, ROOT, localView(ROOT, SELECT_LEFT, struct("v:int")))) {
       NativeViewResolutionException first = expectNativeFailure(() -> request.getCatalog().getTable(LEFT));
       assertTrue(Thread.interrupted(), "the first lookup must restore the interrupt flag");
-      assertEquals(first.getCategory(), PROVIDER_FAILURE);
-      assertEquals(first.getStage(), LOOKUP);
+      assertFailure(first, PROVIDER_FAILURE, LOOKUP, LEFT);
       assertSame(first.getCause(), cancelled);
       provider.clearFailures();
 
@@ -596,7 +595,7 @@ public class NativeViewFailureTest {
         localView(ROOT, "SELECT x AS v FROM oh.db1.left_t", struct("v:int")))) {
       NativeViewResolutionException first = expectNativeFailure(request::expand);
       assertTrue(Thread.interrupted(), "the first failure must restore the interrupt flag");
-      assertEquals(first.getCategory(), PROVIDER_FAILURE);
+      assertFailure(first, PROVIDER_FAILURE, LOOKUP, ROOT);
       assertSame(first.getCause(), provider.cancelled);
 
       assertSameFailure(expectNativeFailure(request::expand), first);
