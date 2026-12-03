@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.apache.avro.Schema;
+import org.apache.avro.SchemaParseException;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.TableScan;
@@ -498,7 +499,9 @@ public class NativeViewAvroSchemaTest {
     try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
       request.expand();
       IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call during inference");
-      provider.failOn(BASE, sentinel).failDiscoveryWith(sentinel);
+      provider.failOn(BASE, sentinel).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
+        throw sentinel;
+      });
       schema = ViewToAvroSchemaConverter.inferNativeView(request, strict, false);
     }
 
@@ -507,13 +510,20 @@ public class NativeViewAvroSchemaTest {
     assertEquals(nonNull(x.schema()).getType(), Schema.Type.INT, schema.toString());
     if (!noSerde) {
       // The legacy Hive scan requires a SerDe descriptor.
-      assertEquals(SchemaUtilities.getAvroSchemaForTable(new Table(before), strict).getField("x").doc(), expectedDoc,
-          "legacy Hive scan");
+      Schema.Field legacyX = SchemaUtilities.getAvroSchemaForTable(new Table(before), strict).getField("x");
+      assertEquals(legacyX.doc(), expectedDoc, "legacy Hive scan");
+      if (!expectedDoc.equals("dali doc")) {
+        assertEquals(x.schema(), legacyX.schema(), schema.toString());
+      }
     }
-    if (daliSchema != null && expectedDoc.equals("dali doc")) {
+    if (expectedDoc.equals("dali doc")) {
       assertTrue(isNullable(x.schema()), schema.toString());
+    } else {
+      // A required literal field stays required, unlike a merge with the nullable Coral column.
+      assertFalse(isNullable(x.schema()), schema.toString());
     }
     assertEquals(provider.reads(BASE), 1);
+    assertEquals(provider.totalReads(), 1);
     assertEquals(hive, before, "capture or inference changed the borrowed metadata");
   }
 
@@ -552,7 +562,9 @@ public class NativeViewAvroSchemaTest {
     NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
 
     for (boolean strict : new boolean[] { true, false }) {
-      assertFailure(expectNativeFailure(() -> infer(provider, root, strict, false)), INFERENCE, INFER, ROOT, BASE);
+      NativeViewResolutionException e = expectNativeFailure(() -> infer(provider, root, strict, false));
+      assertFailure(e, INFERENCE, INFER, ROOT, BASE);
+      assertHasCause(e, SchemaParseException.class);
     }
   }
 
@@ -582,25 +594,36 @@ public class NativeViewAvroSchemaTest {
     NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new HiveTable(hive));
     NativeCoralView root = localView(ROOT, "SELECT x FROM base", struct("x:int"));
 
+    Table atCapture = new Table(hive);
+
     try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
       RelNode rel = request.expand();
+      TableScan scan = baseScan(rel);
       hive.getSd().getSerdeInfo().getParameters().put(AVRO_LITERAL, partnerLiteral("mutated doc"));
       hive.getParameters().put(DALI_SCHEMA, partnerLiteral("mutated dali doc"));
       hive.getSd().getCols().add(new FieldSchema("added", "string", null));
 
       assertEquals(ViewToAvroSchemaConverter.inferNativeView(request, true, false).getField("x").doc(), "serde doc");
+      assertEquals(capturedHive(request, scan), atCapture, "the capture aliases the borrowed metadata");
 
-      CoralTable captured = request.getBaseTable(baseScan(rel));
-      assertTrue(captured instanceof HiveTable, String.valueOf(captured));
-      ((HiveTable) captured).getHiveTable().getSd().getSerdeInfo().getParameters().put(AVRO_LITERAL,
-          partnerLiteral("exposed doc"));
+      Table exposed = capturedHive(request, scan);
+      exposed.getSd().getSerdeInfo().getParameters().put(AVRO_LITERAL, partnerLiteral("exposed doc"));
+      exposed.getParameters().put(DALI_SCHEMA, partnerLiteral("exposed dali doc"));
+      exposed.getSd().getCols().add(new FieldSchema("exposed", "string", null));
 
       assertEquals(ViewToAvroSchemaConverter.inferNativeView(request, true, false).getField("x").doc(), "serde doc");
+      assertEquals(capturedHive(request, scan), atCapture, "the capture exposes its own metadata");
     }
-    assertEquals(provider.reads(BASE), 1);
+    assertEquals(provider.totalReads(), 1);
 
     assertEquals(infer(provider, root, true, false).getField("x").doc(), "mutated doc");
     assertEquals(provider.reads(BASE), 2);
+  }
+
+  private static Table capturedHive(NativeViewResolution request, TableScan scan) {
+    CoralTable captured = request.getBaseTable(scan);
+    assertTrue(captured instanceof HiveTable, String.valueOf(captured));
+    return ((HiveTable) captured).getHiveTable();
   }
 
   private static Schema.Field fieldIgnoringCase(Schema record, String name) {
@@ -619,7 +642,7 @@ public class NativeViewAvroSchemaTest {
   @Test
   public void testHiveScanSemanticsSurviveCapture() {
     String partner = "{\"type\":\"record\",\"name\":\"base\",\"namespace\":\"db1\",\"fields\":"
-        + "[{\"name\":\"X\",\"type\":[\"null\",\"int\"],\"default\":null,\"doc\":\"cased doc\"}]}";
+        + "[{\"name\":\"X\",\"type\":[\"int\",\"null\"],\"default\":7,\"doc\":\"cased doc\"}]}";
     Table hive = hiveTable(new HashMap<>(), literal(AVRO_LITERAL, partner), true);
     Schema legacy = SchemaUtilities.getAvroSchemaForTable(new Table(hive), true);
     NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new HiveTable(hive));
@@ -631,8 +654,9 @@ public class NativeViewAvroSchemaTest {
     Schema.Field x = schema.getField("x");
     Schema.Field legacyX = fieldIgnoringCase(legacy, "x");
     assertEquals(x.doc(), legacyX.doc(), schema.toString());
-    assertEquals(isNullable(x.schema()), isNullable(legacyX.schema()), schema.toString());
-    assertEquals(nonNull(x.schema()).getType(), nonNull(legacyX.schema()).getType(), schema.toString());
+    assertEquals(x.schema(), legacyX.schema(), schema.toString());
+    assertEquals(x.defaultVal(), legacyX.defaultVal(), schema.toString());
+    assertEquals(x.defaultVal(), 7, schema.toString());
     Schema.Field dt = schema.getField("dt");
     assertEquals(nonNull(dt.schema()).getType(), nonNull(fieldIgnoringCase(legacy, "dt").schema()).getType(),
         schema.toString());
