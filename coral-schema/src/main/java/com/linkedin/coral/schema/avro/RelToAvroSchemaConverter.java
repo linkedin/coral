@@ -426,10 +426,12 @@ public class RelToAvroSchemaConverter {
         java.util.Set<String> used, boolean forceNullable) {
       String name = field.name();
       if (!used.add(name.toLowerCase(java.util.Locale.ROOT))) {
-        name = joinName;
+        // The row type's name is not an Avro name in general, so it is made one before it is claimed or suffixed.
+        String base = SchemaUtilities.makeCompatibleName(joinName);
+        name = base;
         int suffix = 0;
         while (!used.add(name.toLowerCase(java.util.Locale.ROOT))) {
-          name = joinName + (suffix++);
+          name = base + (suffix++);
         }
       }
       Schema schema = field.schema();
