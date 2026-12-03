@@ -798,24 +798,26 @@ public class NativeViewTrinoTranslationTest {
   @DataProvider(name = "unrelatedSiblingCorrelations")
   public Object[][] unrelatedSiblingCorrelations() {
     String correlated = "SELECT db1.x FROM db1.db1 WHERE EXISTS (SELECT 1 FROM db1.base WHERE db1.base.x = db1.x)";
+    List<Integer> inner = Collections.singletonList(2);
     return new Object[][] {
         // an unrelated sibling subquery scans another relation named db1
-        { correlated + " AND EXISTS (SELECT 1 FROM db2.db1)", Collections.singletonList(2), true },
+        { correlated + " AND EXISTS (SELECT 1 FROM db2.db1)", inner, true },
 
-        // controls: without the sibling, and with a sibling of another basename
-        { correlated, Collections.singletonList(2), true },
+        // controls: without the sibling, with a sibling of another basename, and with an aliased sibling
+        { correlated, inner, true }, { correlated + " AND EXISTS (SELECT 1 FROM db2.other)", inner, true },
 
-        { correlated + " AND EXISTS (SELECT 1 FROM db2.other)", Collections.singletonList(2), true },
+        { correlated + " AND EXISTS (SELECT 1 FROM db2.db1 s)", inner, true },
 
-        // control: the outer-vs-outer predicate keeps 1, so the result tells the two bindings apart
-        { "SELECT o.x FROM db1.db1 o WHERE o.base.x = o.x AND EXISTS (SELECT 1 FROM db1.base i)", Collections
-            .singletonList(1), false } };
+        // control: the outer-vs-outer predicate keeps 1 and 3, so the result tells the two bindings apart
+        { "SELECT o.x FROM db1.db1 o WHERE o.base.x = o.x AND EXISTS (SELECT 1 FROM db1.base i)", Arrays.asList(1,
+            3), false } };
   }
 
   /**
    * The outer relation db1.db1 has x and a struct base with field x; the inner db1.base.x is the nearer binding.
-   * Executed over db1.db1 (x, base.x) rows (1, 1) and (2, 9) and db1.base {2, 3}, the correlated predicate keeps only
-   * 2. An unrelated sibling scanning another relation named db1 must not turn it into the outer-vs-outer predicate.
+   * Executed over db1.db1 (x, base.x) rows (1, 1), (2, 9) and (3, 3) and db1.base {2}, the correlated predicate keeps
+   * only 2, while the outer-vs-outer predicate would keep 1 and 3. An unrelated sibling scanning another relation named
+   * db1 must not change the binding.
    */
   @Test(dataProvider = "unrelatedSiblingCorrelations")
   public void testUnrelatedSiblingKeepsTheInnerCorrelation(String sql, List<Integer> expected, boolean correlated)
@@ -830,9 +832,9 @@ public class NativeViewTrinoTranslationTest {
         outer, id("trino", "db1", "db1"), sibling, id("trino", "db2", "db1"), other, id("trino", "db2", "other")))
         .getSql();
     if (correlated) {
-      Matcher inner = Pattern.compile("\"trino\"\\.\"db1\"\\.\"base\" AS \"([^\"]+)\"").matcher(trino);
-      assertTrue(inner.find(), trino);
-      assertTrue(count(trino, "(?<!\\.)" + Pattern.quote("\"" + inner.group(1) + "\".\"x\"")) > 0,
+      Matcher innerScan = Pattern.compile("\"trino\"\\.\"db1\"\\.\"base\" AS \"([^\"]+)\"").matcher(trino);
+      assertTrue(innerScan.find(), trino);
+      assertTrue(count(trino, "(?<!\\.)" + Pattern.quote("\"" + innerScan.group(1) + "\".\"x\"")) > 0,
           "the predicate does not read the inner scan: " + trino);
     }
 
@@ -843,9 +845,10 @@ public class NativeViewTrinoTranslationTest {
         new EmittedTrinoSqlRunner.Table(
             factory -> factory.builder().add("x", SqlTypeName.INTEGER)
                 .add("base", factory.builder().add("x", SqlTypeName.INTEGER).build()).build(),
-            Arrays.asList(new Object[] { 1, new Object[] { 1 } }, new Object[] { 2, new Object[] { 9 } })));
+            Arrays.asList(new Object[] { 1, new Object[] { 1 } }, new Object[] { 2, new Object[] { 9 } },
+                new Object[] { 3, new Object[] { 3 } })));
     tables.put(Arrays.asList("trino", "db1", "base"),
-        new EmittedTrinoSqlRunner.Table(xOnly, Arrays.asList(new Object[] { 2 }, new Object[] { 3 })));
+        new EmittedTrinoSqlRunner.Table(xOnly, Collections.singletonList(new Object[] { 2 })));
     tables.put(Arrays.asList("trino", "db2", "db1"),
         new EmittedTrinoSqlRunner.Table(xOnly, Collections.singletonList(new Object[] { 5 })));
     tables.put(Arrays.asList("trino", "db2", "other"),
@@ -854,6 +857,31 @@ public class NativeViewTrinoTranslationTest {
     for (List<Object> row : EmittedTrinoSqlRunner.runTyped(trino, tables)) {
       actual.add((Integer) row.get(0));
     }
+    Collections.sort(actual);
     assertEquals(actual, expected, trino);
+  }
+
+  /**
+   * A type-dependent rewrite over the short table oh.db1.base, beside a namespace with the same path holding
+   * oh.db1.base.other, validates the generated source against the exact table: concat casts the INT to VARCHAR, the
+   * mapper sees only the canonical ID, and the SQL names only the mapped target.
+   */
+  @Test
+  public void testTypeDependentRewriteOverATableBesideASamePathNamespace() {
+    CoralObjectId deeper = id("oh", "db1", "base", "other");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, table(BASE, "x:int")).put(deeper, table(deeper, "y:string"));
+    List<CoralObjectId> mapped = new ArrayList<>();
+    String trino = translate(provider,
+        localView(ROOT, "SELECT concat(x, 'k') AS v FROM oh.db1.base", struct("v:string")), source -> {
+          mapped.add(source);
+          return Optional.of(id("trino", "tgt", "short_t"));
+        }).getSql();
+
+    assertEquals(new HashSet<>(mapped), Collections.singleton(BASE), trino);
+    assertEquals(provider.reads(deeper), 0, trino);
+    assertTrue(trino.contains("\"trino\".\"tgt\".\"short_t\""), trino);
+    assertFalse(trino.contains("\"oh\""), trino);
+    assertTrue(trino.matches("(?s).*CAST\\([^()]*\"x\" AS VARCHAR.*"), trino);
   }
 }

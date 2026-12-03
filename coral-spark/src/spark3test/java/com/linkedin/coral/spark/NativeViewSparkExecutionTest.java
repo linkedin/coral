@@ -74,6 +74,11 @@ public class NativeViewSparkExecutionTest {
     // The target of a canonicalized relation, under yet another name.
     spark.sql("CREATE TABLE db1.renamed (x INT) USING parquet");
     spark.sql("INSERT INTO db1.renamed VALUES (7), (8)");
+    // A map keyed from 0 and an array, both named items.
+    spark.sql("CREATE TABLE db1.map_tbl (items MAP<INT, INT>) USING parquet");
+    spark.sql("INSERT INTO db1.map_tbl VALUES (map(0, 100, 1, 101))");
+    spark.sql("CREATE TABLE db1.array_tbl (items ARRAY<INT>) USING parquet");
+    spark.sql("INSERT INTO db1.array_tbl VALUES (array(200, 201))");
   }
 
   @AfterClass(alwaysRun = true)
@@ -273,5 +278,44 @@ public class NativeViewSparkExecutionTest {
     }
     Collections.sort(actual);
     assertEquals(actual, Arrays.asList(7, 8), sql);
+  }
+
+  @DataProvider(name = "indexedUnionArms")
+  public Object[][] indexedUnionArms() {
+    String map = "SELECT items[0] AS x FROM map_tbl";
+    String array = "SELECT items[0] AS x FROM array_tbl";
+    return new Object[][] { { map + " UNION ALL " + array, Arrays.asList(100, 200) },
+
+        { array + " UNION ALL " + map, Arrays.asList(100, 200) },
+
+        // controls: each arm alone
+        { map, Collections.singletonList(100) }, { array, Collections.singletonList(200) } };
+  }
+
+  /**
+   * items[0] reads map key 0 in one UNION ALL arm and array element 0 in the other. Executed over map {0: 100, 1: 101}
+   * and array [200, 201], each arm keeps its own meaning in either order.
+   */
+  @Test(dataProvider = "indexedUnionArms")
+  public void testIndexedUnionArmsKeepTheirOwnCollectionType(String rootSql, List<Integer> expected) {
+    CoralObjectId root = id("oh", "db1", "root");
+    CoralObjectId map = id("oh", "db1", "map_tbl");
+    CoralObjectId array = id("oh", "db1", "array_tbl");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(map, table(map, "items:map<int,int>")).put(array,
+        table(array, "items:array<int>"));
+    String sql;
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, rootSql, struct("x:int")))) {
+      sql = CoralSpark.expandNativeView(request,
+          source -> Optional.of(CoralObjectId.of("spark_catalog", source.getNamespace(), source.getName())),
+          Optional.empty()).getSql();
+    }
+
+    List<Integer> actual = new ArrayList<>();
+    for (Row row : spark.sql(sql).collectAsList()) {
+      actual.add(row.isNullAt(0) ? null : row.getInt(0));
+    }
+    actual.sort(java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder()));
+    assertEquals(actual, expected, sql);
   }
 }

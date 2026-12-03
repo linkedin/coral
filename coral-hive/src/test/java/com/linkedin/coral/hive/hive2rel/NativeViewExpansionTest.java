@@ -1128,14 +1128,28 @@ public class NativeViewExpansionTest {
   @DataProvider(name = "expressionOnlyCatalogPaths")
   public Object[][] expressionOnlyCatalogPaths() {
     return new Object[][] {
-        // a two-component catalog path to a relation that is not in FROM
-        { "SELECT elsewhere.base.x FROM oh.base", false },
+        // a two-component catalog path, and its star, to a relation that is not in FROM
+        { "SELECT elsewhere.base.x FROM oh.base", false }, { "SELECT elsewhere.base.* FROM oh.base", false },
 
         // the same spelling is a local alias, its struct column and a field
         { "SELECT elsewhere.base.x FROM derivedval elsewhere JOIN oh.base ON TRUE", true },
 
-        // controls: the in-scope catalog path, and an alias not spelled like a catalog
-        { "SELECT oh.base.x FROM oh.base", true }, { "SELECT z.base.x FROM derivedval z JOIN oh.base ON TRUE", true } };
+        // a bad field after the local alias stays a SQL error
+        { "SELECT elsewhere.base.nope FROM derivedval elsewhere JOIN oh.base ON TRUE", false },
+
+        // controls: the in-scope catalog path and table name, and an alias not spelled like a catalog
+        { "SELECT oh.base.x FROM oh.base", true }, { "SELECT base.x FROM oh.base", true },
+
+        { "SELECT z.base.x FROM derivedval z JOIN oh.base ON TRUE", true } };
+  }
+
+  /** The empty-namespace tables oh.base and elsewhere.base, the latter a read sentinel, and derivedval.base.x INT. */
+  private static NativeViewTestCatalog providerWithElsewhereSentinel(CoralObjectId elsewhere) {
+    CoralObjectId inScope = id("oh", "base");
+    CoralObjectId derived = id("oh", "db1", "derivedval");
+    return new NativeViewTestCatalog().put(inScope, table(inScope, "x:int"))
+        .put(elsewhere, table(elsewhere, "x:string")).put(derived, table(derived, "base:struct<x:int>"))
+        .failOn(elsewhere, new IllegalStateException("sentinel: elsewhere.base was read"));
   }
 
   /**
@@ -1144,12 +1158,8 @@ public class NativeViewExpansionTest {
    */
   @Test(dataProvider = "expressionOnlyCatalogPaths")
   public void testExpressionOnlyCatalogPathIsNotRead(String sql, boolean binds) throws Exception {
-    CoralObjectId inScope = id("oh", "base");
     CoralObjectId elsewhere = id("elsewhere", "base");
-    CoralObjectId derived = id("oh", "db1", "derivedval");
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(inScope, table(inScope, "x:int"))
-        .put(elsewhere, table(elsewhere, "x:string")).put(derived, table(derived, "base:struct<x:int>"))
-        .failOn(elsewhere, new IllegalStateException("sentinel: an expression-only relation must not be read"));
+    NativeViewTestCatalog provider = providerWithElsewhereSentinel(elsewhere);
     CoralObjectId root = id("oh", "db1", "root");
 
     try (NativeViewResolution request =
@@ -1164,38 +1174,74 @@ public class NativeViewExpansionTest {
     assertEquals(provider.reads(elsewhere), 0, sql);
   }
 
+  /** Control: when FROM declares elsewhere.base, its read failure is a typed provider failure with the exact cause. */
+  @Test
+  public void testDeclaredSentinelIsAProviderFailure() throws Exception {
+    CoralObjectId elsewhere = id("elsewhere", "base");
+    NativeViewTestCatalog provider = providerWithElsewhereSentinel(elsewhere);
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, "SELECT x FROM elsewhere.base", struct("x:int")))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, PROVIDER_FAILURE, LOOKUP, root, elsewhere);
+      assertEquals(e.getCause().getMessage(), "sentinel: elsewhere.base was read");
+    }
+  }
+
+  private static final CoralObjectId SHORT_TABLE = id("oh", "db1", "base");
+  private static final CoralObjectId DEEPER_TABLE = id("oh", "db1", "base", "other");
+
   @DataProvider(name = "tableBesideSamePathNamespace")
   public Object[][] tableBesideSamePathNamespace() {
-    return new Object[][] { { "SELECT x FROM oh.db1.base", true, id("oh", "db1", "base") },
+    return new Object[][] { { "SELECT x FROM oh.db1.base", true, "x:int", Collections.singletonList(SHORT_TABLE) },
 
-        { "SELECT x FROM base", true, id("oh", "db1", "base") },
+        { "SELECT x FROM base", true, "x:int", Collections.singletonList(SHORT_TABLE) },
 
-        // the deeper table in the namespace that shares the table's path
-        { "SELECT y FROM oh.db1.base.other", true, id("oh", "db1", "base", "other") },
+        // the deeper table in the namespace that shares the short table's path
+        { "SELECT y FROM oh.db1.base.other", true, "y:string", Collections.singletonList(DEEPER_TABLE) },
 
-        // control: the same table without the colliding namespace
-        { "SELECT x FROM oh.db1.base", false, id("oh", "db1", "base") } };
+        // both in one statement
+        { "SELECT b.x, o.y FROM oh.db1.base b JOIN oh.db1.base.other o ON TRUE", true, "x:int;y:string", Arrays
+            .asList(SHORT_TABLE, DEEPER_TABLE) },
+
+        // control: the short table without the colliding namespace
+        { "SELECT x FROM oh.db1.base", false, "x:int", Collections.singletonList(SHORT_TABLE) } };
   }
 
   /**
-   * The provider has both a table oh.db1.base and a namespace oh.db1.base holding the table other. Each FROM binds the
-   * terminal table it names.
+   * The provider has both a table oh.db1.base and a namespace oh.db1.base holding the table other, with different row
+   * types. Each FROM binds the terminal table it names, and only the declared tables are read.
    */
   @Test(dataProvider = "tableBesideSamePathNamespace")
-  public void testTableBindsBesideANamespaceWithTheSamePath(String sql, boolean withNamespace, CoralObjectId expected)
-      throws Exception {
-    CoralObjectId base = id("oh", "db1", "base");
-    CoralObjectId deeper = id("oh", "db1", "base", "other");
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int"));
+  public void testTableBindsBesideANamespaceWithTheSamePath(String sql, boolean withNamespace, String stored,
+      List<CoralObjectId> expected) throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(SHORT_TABLE, table(SHORT_TABLE, "x:int"));
     if (withNamespace) {
-      provider.put(deeper, table(deeper, "y:string"));
+      provider.put(DEEPER_TABLE, table(DEEPER_TABLE, "y:string"));
     }
     CoralObjectId root = id("oh", "db1", "root");
-    String stored = sql.startsWith("SELECT y") ? "y:string" : "x:int";
 
     try (NativeViewResolution request =
-        NativeViewResolution.open(provider, root, localView(root, sql, struct(stored)))) {
-      assertEquals(scanIds(request, request.expand()), Collections.singletonList(expected), sql);
+        NativeViewResolution.open(provider, root, localView(root, sql, struct(stored.split(";"))))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), expected, sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(),
+          stored.startsWith("x") ? SqlTypeName.INTEGER : SqlTypeName.VARCHAR, sql);
+    }
+    assertEquals(provider.reads(SHORT_TABLE), expected.contains(SHORT_TABLE) ? 1 : 0, sql);
+    assertEquals(provider.reads(DEEPER_TABLE), expected.contains(DEEPER_TABLE) ? 1 : 0, sql);
+  }
+
+  /** Without the short table, naming it is not found at its exact path, even though the same-path namespace exists. */
+  @Test
+  public void testMissingTableBesideASamePathNamespaceIsNotFound() throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(DEEPER_TABLE, table(DEEPER_TABLE, "y:string"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, "SELECT x FROM oh.db1.base", struct("x:int")))) {
+      assertFailure(expectNativeFailure(request::expand), NOT_FOUND, LOOKUP, root, SHORT_TABLE);
     }
   }
 
