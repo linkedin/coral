@@ -19,10 +19,18 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.apache.avro.Schema;
+import org.apache.calcite.plan.RelOptUtil;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Aggregate;
+import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.TableScan;
+import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexInputRef;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.util.SqlBasicVisitor;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
@@ -465,6 +473,192 @@ public class NativeEmitterUdfLoaderIsolatedTest {
     assertFailure(e, TRANSLATION, TRANSLATE, ROOT);
     assertTrue(e.getMessage().contains("incompatible requirements"), e.getMessage());
     assertTrue(e.getMessage().contains(TRINO_FUNCTION), e.getMessage());
+    assertRecordedLoadersClosed();
+  }
+
+  private static final List<String> UNSHARED_INT_ARTIFACT =
+      Collections.singletonList(NativeUdfArtifactFixture.COORDINATE + "?transitive=false");
+
+  /** The call computing output {@code ordinal}, through projections and grouping that only pass it on. */
+  private static RexCall callOf(RelNode rel, int ordinal) {
+    RelNode node = rel;
+    int index = ordinal;
+    while (node instanceof Project || node instanceof Aggregate) {
+      if (node instanceof Aggregate) {
+        Aggregate aggregate = (Aggregate) node;
+        assertTrue(index < aggregate.getGroupCount(), RelOptUtil.toString(rel));
+        index = aggregate.getGroupSet().nth(index);
+      } else {
+        RexNode expression = ((Project) node).getProjects().get(index);
+        if (expression instanceof RexCall) {
+          return (RexCall) expression;
+        }
+        index = ((RexInputRef) expression).getIndex();
+      }
+      node = node.getInput(0);
+    }
+    throw new AssertionError("no call for output " + ordinal + " in " + RelOptUtil.toString(rel));
+  }
+
+  private static int groupCount(RelNode rel) {
+    RelNode node = rel;
+    while (!(node instanceof Aggregate)) {
+      assertFalse(node.getInputs().isEmpty(), "no grouping in " + RelOptUtil.toString(rel));
+      node = node.getInput(0);
+    }
+    return ((Aggregate) node).getGroupCount();
+  }
+
+  /** Asserts output {@code ordinal} calls the declaration {@code name} with {@code artifacts}, returning {@code type}. */
+  private static void assertDeclaredCall(RelNode rel, int ordinal, String name, List<String> artifacts,
+      SqlTypeName type) {
+    String plan = RelOptUtil.toString(rel);
+    RexCall call = callOf(rel, ordinal);
+    assertTrue(call.getOperator() instanceof VersionedSqlUserDefinedFunction, plan);
+    VersionedSqlUserDefinedFunction udf = (VersionedSqlUserDefinedFunction) call.getOperator();
+    assertEquals(udf.getOriginalViewTextFunctionName(), name, plan);
+    assertEquals(udf.getFunctionClassName(), NativeUdfArtifactFixture.WORKING_UDF, plan);
+    assertEquals(udf.getIvyDependencies(), artifacts, plan);
+    assertEquals(call.getOperands().size(), 1, plan);
+    assertEquals(call.getType().getSqlTypeName(), type, plan);
+    assertEquals(rel.getRowType().getFieldList().get(ordinal).getType().getSqlTypeName(), type, plan);
+  }
+
+  private static RelNode expanded(NativeViewResolution request) {
+    return request.expand();
+  }
+
+  @DataProvider(name = "distinctDeclarationsOfOneClass")
+  public Object[][] distinctDeclarationsOfOneClass() {
+    String plain = "SELECT fn_a(x) AS a, fn_b(x) AS b FROM base";
+    String plainReversed = "SELECT fn_b(x) AS b, fn_a(x) AS a FROM base";
+    String grouped = plain + " GROUP BY fn_a(x), fn_b(x)";
+    String groupedReversed = plainReversed + " GROUP BY fn_b(x), fn_a(x)";
+    return new Object[][] {
+        // INT and STRING artifacts
+        { grouped, "a:int;b:string", STRING_ARTIFACT, SqlTypeName.VARCHAR },
+
+        { groupedReversed, "b:string;a:int", STRING_ARTIFACT, SqlTypeName.VARCHAR },
+
+        // one artifact, with different exact coordinates: the same type
+        { plain, "a:int;b:int", UNSHARED_INT_ARTIFACT, SqlTypeName.INTEGER },
+
+        { plainReversed, "b:int;a:int", UNSHARED_INT_ARTIFACT, SqlTypeName.INTEGER },
+
+        { grouped, "a:int;b:int", UNSHARED_INT_ARTIFACT, SqlTypeName.INTEGER },
+
+        { groupedReversed, "b:int;a:int", UNSHARED_INT_ARTIFACT, SqlTypeName.INTEGER } };
+  }
+
+  /**
+   * Two declarations of one class from artifacts with different exact coordinates, called on the same operand, stay
+   * two calls, also as group keys, each in its own output with its own type: Spark requires each declaration with its
+   * coordinates, and Trino, which emits both under one function name, fails on their incompatible requirements.
+   */
+  @Test(dataProvider = "distinctDeclarationsOfOneClass")
+  public void testDeclarationsWithDifferentCoordinatesStayDistinct(String sql, String stored, List<String> bArtifacts,
+      SqlTypeName bType) {
+    CoralViewUdf fnB = CoralViewUdf.of("fn_b", NativeUdfArtifactFixture.WORKING_UDF, bArtifacts);
+    boolean aFirst = stored.startsWith("a");
+
+    RelNode rel = emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::expanded, FN_A, fnB).output;
+    if (sql.contains("GROUP BY")) {
+      assertEquals(groupCount(rel), 2, RelOptUtil.toString(rel));
+    }
+    assertDeclaredCall(rel, aFirst ? 0 : 1, "fn_a", INT_ARTIFACT, SqlTypeName.INTEGER);
+    assertDeclaredCall(rel, aFirst ? 1 : 0, "fn_b", bArtifacts, bType);
+
+    SparkViewExpansion spark = emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::spark, FN_A, fnB).output;
+    assertEquals(count(spark.getSql(), Pattern.quote("fn_a(base.x) a")), 1, spark.getSql());
+    assertEquals(count(spark.getSql(), Pattern.quote("fn_b(base.x) b")), 1, spark.getSql());
+    List<SparkUDFInfo> requirements = fixtureRequirements(spark);
+    assertEquals(requirements.size(), 2, String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement("fn_a", INT_ARTIFACT)), String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement("fn_b", bArtifacts)), String.valueOf(requirements));
+
+    NativeViewResolutionException e =
+        expectNativeFailure(() -> emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::trino, FN_A, fnB));
+    assertFailure(e, TRANSLATION, TRANSLATE, ROOT);
+    assertTrue(e.getMessage().contains("incompatible requirements"), e.getMessage());
+    assertTrue(e.getMessage().contains(TRINO_FUNCTION), e.getMessage());
+    assertRecordedLoadersClosed();
+  }
+
+  private static final CoralViewUdf FN_B_SAME_ARTIFACT =
+      CoralViewUdf.of("fn_b", NativeUdfArtifactFixture.WORKING_UDF, INT_ARTIFACT);
+
+  @DataProvider(name = "aliasesOfOneArtifact")
+  public Object[][] aliasesOfOneArtifact() {
+    return new Object[][] { { "SELECT fn_a(x) AS a, fn_b(x) AS b FROM base", "a:int;b:int" }, { "SELECT fn_b(x) AS b, fn_a(x) AS a FROM base", "b:int;a:int" }, { "SELECT fn_a(x) AS a, fn_b(x) AS b FROM base GROUP BY fn_a(x), fn_b(x)", "a:int;b:int" }, { "SELECT fn_b(x) AS b, fn_a(x) AS a FROM base GROUP BY fn_b(x), fn_a(x)", "b:int;a:int" } };
+  }
+
+  /**
+   * Two declared names of one class and artifact, called on the same operand, stay two declarations, also as group
+   * keys: each output keeps its authored name, and Spark requires each name.
+   */
+  @Test(dataProvider = "aliasesOfOneArtifact")
+  public void testAliasesOfOneArtifactKeepTheirNames(String sql, String stored) {
+    boolean aFirst = stored.startsWith("a");
+
+    RelNode rel = emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::expanded, FN_A, FN_B_SAME_ARTIFACT).output;
+    if (sql.contains("GROUP BY")) {
+      assertEquals(groupCount(rel), 2, RelOptUtil.toString(rel));
+    }
+    assertDeclaredCall(rel, aFirst ? 0 : 1, "fn_a", INT_ARTIFACT, SqlTypeName.INTEGER);
+    assertDeclaredCall(rel, aFirst ? 1 : 0, "fn_b", INT_ARTIFACT, SqlTypeName.INTEGER);
+
+    SparkViewExpansion spark =
+        emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::spark, FN_A, FN_B_SAME_ARTIFACT).output;
+    assertEquals(count(spark.getSql(), Pattern.quote("fn_a(base.x) a")), 1, spark.getSql());
+    assertEquals(count(spark.getSql(), Pattern.quote("fn_b(base.x) b")), 1, spark.getSql());
+    List<SparkUDFInfo> requirements = fixtureRequirements(spark);
+    assertEquals(requirements.size(), 2, String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement("fn_a", INT_ARTIFACT)), String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement("fn_b", INT_ARTIFACT)), String.valueOf(requirements));
+    assertRecordedLoadersClosed();
+  }
+
+  /** Projecting only the second of two grouped aliases of one artifact keeps that alias, not the first. */
+  @Test
+  public void testProjectedGroupedAliasIsNotReplacedByAnother() {
+    String sql = "SELECT fn_b(x) AS b FROM base GROUP BY fn_a(x), fn_b(x)";
+
+    RelNode rel = emit(sql, "b:int", NativeEmitterUdfLoaderIsolatedTest::expanded, FN_A, FN_B_SAME_ARTIFACT).output;
+    assertEquals(groupCount(rel), 2, RelOptUtil.toString(rel));
+    assertDeclaredCall(rel, 0, "fn_b", INT_ARTIFACT, SqlTypeName.INTEGER);
+
+    SparkViewExpansion spark =
+        emit(sql, "b:int", NativeEmitterUdfLoaderIsolatedTest::spark, FN_A, FN_B_SAME_ARTIFACT).output;
+    assertEquals(count(spark.getSql(), Pattern.quote("fn_b(base.x) b")), 1, spark.getSql());
+    assertTrue(fixtureRequirements(spark).contains(sparkRequirement("fn_b", INT_ARTIFACT)),
+        String.valueOf(fixtureRequirements(spark)));
+    assertRecordedLoadersClosed();
+  }
+
+  @DataProvider(name = "repeatedDeclaration")
+  public Object[][] repeatedDeclaration() {
+    return new Object[][] { { "SELECT fn_a(x) AS a, fn_a(x) AS b FROM base GROUP BY fn_a(x)", "a:int;b:int" },
+
+        // matched case-insensitively
+        { "SELECT fn_a(x) AS a, FN_A(x) AS b FROM base GROUP BY Fn_A(x)", "a:int;b:int" } };
+  }
+
+  /**
+   * Control: calls of one declaration with one arity on the same operand are one group key, and each emitter requires
+   * the declaration once.
+   */
+  @Test(dataProvider = "repeatedDeclaration")
+  public void testRepeatedCallsOfOneDeclarationShareTheirGroupKey(String sql, String stored) {
+    RelNode rel = emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::expanded, FN_A, FN_B).output;
+    assertEquals(groupCount(rel), 1, RelOptUtil.toString(rel));
+    assertDeclaredCall(rel, 0, "fn_a", INT_ARTIFACT, SqlTypeName.INTEGER);
+    assertDeclaredCall(rel, 1, "fn_a", INT_ARTIFACT, SqlTypeName.INTEGER);
+
+    SparkViewExpansion spark = emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::spark, FN_A, FN_B).output;
+    assertEquals(fixtureRequirements(spark), Collections.singletonList(sparkRequirement("fn_a", INT_ARTIFACT)));
+    TrinoViewTranslation trino = emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::trino, FN_A, FN_B).output;
+    assertEquals(trino.getUdfs(), Collections
+        .singletonList(new TrinoUdfRequirement(TRINO_FUNCTION, NativeUdfArtifactFixture.WORKING_UDF, INT_ARTIFACT)));
     assertRecordedLoadersClosed();
   }
 }
