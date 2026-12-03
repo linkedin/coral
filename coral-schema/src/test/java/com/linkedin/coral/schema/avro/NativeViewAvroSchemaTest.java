@@ -1362,6 +1362,9 @@ public class NativeViewAvroSchemaTest {
 
         { row("x", varchar(10)), row("v", varchar(100)) },
 
+        // a CHAR computed for a VARCHAR stored with another width
+        { row("x", fixedChar(100)), row("v", varchar(10)) },
+
         // the same mismatch in a struct leaf
         { row("x", row("s", varchar(100))), row("v", row("s", varchar(10))) } };
   }
@@ -1394,16 +1397,24 @@ public class NativeViewAvroSchemaTest {
 
   @DataProvider(name = "matchingCharacterWidths")
   public Object[][] matchingCharacterWidths() {
-    return new Object[][] { { fixedChar(100), SqlTypeName.CHAR }, { varchar(100), SqlTypeName.VARCHAR } };
+    return new Object[][] { { fixedChar(100), fixedChar(100), SqlTypeName.CHAR }, { varchar(100), varchar(
+        100), SqlTypeName.VARCHAR },
+
+        // a CHAR computed for a VARCHAR stored with the same width keeps its CHAR type
+        { fixedChar(100), varchar(100), SqlTypeName.CHAR } };
   }
 
-  /** Control: an equal bounded width reconciles under the stored name with its width unchanged. */
+  /**
+   * Control: an equal bounded width reconciles under the stored name with its computed type and width unchanged,
+   * also across CHAR and VARCHAR.
+   */
   @Test(dataProvider = "matchingCharacterWidths")
-  public void testMatchingCharacterWidthsReconcile(CoralDataType type, SqlTypeName sqlType) throws Exception {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, row("x", type)));
+  public void testMatchingCharacterWidthsReconcile(CoralDataType computed, CoralDataType stored, SqlTypeName sqlType)
+      throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, row("x", computed)));
 
     try (NativeViewResolution request =
-        NativeViewResolution.open(provider, ROOT, localView(ROOT, "SELECT x AS v FROM base", row("v", type)))) {
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, "SELECT x AS v FROM base", row("v", stored)))) {
       RelNode rel = request.expand();
       assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("v"));
       assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), sqlType);
