@@ -42,20 +42,19 @@ import com.linkedin.coral.common.catalog.CoralObjectId;
  * <p>Names that Calcite binds before any catalog lookup are left alone: a name that refers to a common table
  * expression in scope. Only relations in {@code FROM} positions, at any depth, are rewritten.
  *
- * <p>References that spell a relation by its physical path, as in {@code ns.table.col} or {@code catalog.ns.table.*},
- * are bound lexically to a relation occurrence of the query block that contains them or of an enclosing one: a name
- * that is visible in a block (an alias, a common table expression, a table's own name) or a column of one of its
- * relations is always local and never the start of a physical path. Only the remaining references are resolved to a
- * relation identity, which must be that of an occurrence without an explicit alias. They are rewritten to the name
- * the occurrence is visible under. Occurrences of different relations that would be visible under the same implicit
- * name, in one block or through a nested block that hides an enclosing one, are given aliases of their own, so that
- * they stay distinguishable.
+ * <p>Declarations are the only thing decided here. A reference written {@code name.rest} whose first name is an alias
+ * of an enclosing block is rewritten when that alias was renamed. Whether a reference spells a relation by its
+ * physical path, as in {@code ns.table.col} or {@code catalog.ns.table.*}, depends on what the inputs of its scope
+ * expose, which only the validator knows; {@link NativeSqlValidator} decides it there. For it to be able to name each
+ * occurrence unambiguously, every occurrence without an explicit alias whose name is declared again by another
+ * occurrence of its block, or by any block nested in it, is given an alias of its own here.
  */
 final class NativeRelationQualifier {
   private final NativeViewScope scope;
   private final Set<List<String>> qualified;
   private final List<Occurrence> occurrences = new ArrayList<>();
   private final List<Reference> references = new ArrayList<>();
+  private final List<Frame> frames = new ArrayList<>();
   private final Set<String> allNames = new HashSet<>();
 
   /**
@@ -69,6 +68,14 @@ final class NativeRelationQualifier {
 
   void qualify(SqlNode root) {
     visit(root, new HashMap<String, String>(), null);
+    for (Frame frame : frames) {
+      separateImplicitCollisions(frame);
+      for (Occurrence occurrence : frame.occurrences) {
+        if (!occurrence.explicit && frame.descendantNames.contains(lower(occurrence.alias))) {
+          occurrence.needsAlias = true;
+        }
+      }
+    }
     for (Occurrence occurrence : occurrences) {
       if (occurrence.needsAlias && !occurrence.explicit) {
         int n = 0;
@@ -85,6 +92,15 @@ final class NativeRelationQualifier {
     }
   }
 
+  /** The catalog relations the definition reads, with the name each is visible under in its own block. */
+  List<NativeViewScope.VisibleRelation> relations() {
+    List<NativeViewScope.VisibleRelation> relations = new ArrayList<>();
+    for (Occurrence occurrence : occurrences) {
+      relations.add(new NativeViewScope.VisibleRelation(occurrence.id, occurrence.visibleAs(), occurrence.explicit));
+    }
+    return relations;
+  }
+
   /** A catalog relation of one query block, with the alias it is visible under. */
   private final class Occurrence {
     final CoralObjectId id;
@@ -94,8 +110,6 @@ final class NativeRelationQualifier {
     final Consumer<SqlNode> replacement;
     boolean needsAlias;
     String internalAlias;
-    private Set<String> columns;
-    private boolean columnsKnown;
 
     Occurrence(CoralObjectId id, String alias, boolean explicit, SqlIdentifier relation,
         Consumer<SqlNode> replacement) {
@@ -110,14 +124,6 @@ final class NativeRelationQualifier {
       return internalAlias != null ? internalAlias : alias;
     }
 
-    boolean hasColumn(String lowerName) {
-      if (!columnsKnown) {
-        columns = scope.columnsOf(id);
-        columnsKnown = true;
-      }
-      return columns != null && columns.contains(lowerName);
-    }
-
     void wrap(String newAlias) {
       replacement.accept(SqlStdOperatorTable.AS.createCall(SqlParserPos.ZERO, relation,
           new SqlIdentifier(newAlias, SqlParserPos.ZERO)));
@@ -129,8 +135,8 @@ final class NativeRelationQualifier {
     final Frame parent;
     final Map<String, Integer> names = new HashMap<>();
     final List<Occurrence> occurrences = new ArrayList<>();
-    // The block reads something whose columns are not known here: a subquery, a common table expression, a lateral.
-    boolean opaque;
+    // Every name declared by a block nested in this one, which could hide a name of this block there.
+    final Set<String> descendantNames = new HashSet<>();
 
     Frame(Frame parent) {
       this.parent = parent;
@@ -150,23 +156,22 @@ final class NativeRelationQualifier {
   private static final class Reference {
     final SqlIdentifier identifier;
     final Occurrence occurrence;
-    final int prefixLength;
-    final boolean physical;
+    // Captured before any rewrite: the parser may use one identifier node in several places.
+    final List<String> suffix;
 
-    Reference(SqlIdentifier identifier, Occurrence occurrence, int prefixLength, boolean physical) {
+    Reference(SqlIdentifier identifier, Occurrence occurrence) {
       this.identifier = identifier;
       this.occurrence = occurrence;
-      this.prefixLength = prefixLength;
-      this.physical = physical;
+      this.suffix = ImmutableList.copyOf(identifier.names.subList(1, identifier.names.size()));
     }
 
     void rewrite() {
-      if (!physical && occurrence.internalAlias == null) {
+      if (occurrence.internalAlias == null) {
         return;
       }
       List<String> names = new ArrayList<>();
-      names.add(occurrence.visibleAs());
-      names.addAll(identifier.names.subList(prefixLength, identifier.names.size()));
+      names.add(occurrence.internalAlias);
+      names.addAll(suffix);
       identifier.setNames(ImmutableList.copyOf(names), null);
     }
   }
@@ -194,9 +199,9 @@ final class NativeRelationQualifier {
       SqlSelect select = (SqlSelect) node;
       // The relations of enclosing blocks stay visible to a correlated subquery; this block's own take precedence.
       Frame own = new Frame(frame);
+      frames.add(own);
       List<Runnable> bodies = new ArrayList<>();
       from(select.getFrom(), select::setFrom, commonTableExpressions, own, bodies);
-      separateImplicitCollisions(own);
       for (Runnable body : bodies) {
         body.run();
       }
@@ -232,7 +237,6 @@ final class NativeRelationQualifier {
       String declared = declared(relation, commonTableExpressions);
       if (declared != null) {
         relation.setNames(ImmutableList.of(declared), null);
-        frame.opaque = true;
         show(frame, declared);
       } else {
         CoralObjectId id = qualifyRelation(relation);
@@ -259,7 +263,6 @@ final class NativeRelationQualifier {
         String declared = declared(relation, commonTableExpressions);
         if (declared != null) {
           relation.setNames(ImmutableList.of(declared), null);
-          frame.opaque = true;
         } else {
           CoralObjectId id = qualifyRelation(relation);
           if (alias != null) {
@@ -267,15 +270,12 @@ final class NativeRelationQualifier {
             occurrences.add(occurrence);
             frame.occurrences.add(occurrence);
           } else {
-            frame.opaque = true;
           }
         }
       } else {
-        frame.opaque = true;
         bodies.add(() -> visit(operand, commonTableExpressions, frame));
       }
     } else {
-      frame.opaque = true;
       bodies.add(() -> visit(from, commonTableExpressions, frame));
     }
   }
@@ -298,6 +298,9 @@ final class NativeRelationQualifier {
   private void show(Frame frame, String name) {
     frame.names.merge(lower(name), 1, Integer::sum);
     allNames.add(lower(name));
+    for (Frame ancestor = frame.parent; ancestor != null; ancestor = ancestor.parent) {
+      ancestor.descendantNames.add(lower(name));
+    }
   }
 
   /** Distinct relations of one block that share an implicit name each get an alias of their own. */
@@ -322,24 +325,18 @@ final class NativeRelationQualifier {
   }
 
   /**
-   * Binds a reference written as {@code name.rest} or {@code name.*} where {@code name} may be a relation. A name
-   * that is visible in a block, or a column of one of its relations, is local: it is never the start of a physical
-   * path. Otherwise the longest prefix that spells the identity of a relation of the innermost block that has one is
-   * its physical path, and the rest of the reference is kept as is.
+   * Binds a reference written {@code name.rest} or {@code name.*} whose first name is an alias declared by this block
+   * or an enclosing one, so that it can follow a renamed occurrence. Anything else is left for the validator.
    */
   private void bind(SqlIdentifier identifier, Frame frame) {
     if (frame == null) {
       return;
     }
-    boolean star = identifier.isStar();
     List<String> names = identifier.names;
-    int parts = star ? names.size() - 1 : names.size();
-    if (parts < (star ? 1 : 2)) {
+    if (names.size() < 2) {
       return;
     }
     String first = lower(names.get(0));
-    int longest = star ? parts : parts - 1;
-    boolean opaque = false;
     for (Frame f = frame; f != null; f = f.parent) {
       Integer count = f.names.get(first);
       if (count != null) {
@@ -348,55 +345,8 @@ final class NativeRelationQualifier {
         }
         Occurrence occurrence = f.occurrenceNamed(first);
         if (occurrence != null) {
-          references.add(new Reference(identifier, occurrence, 1, false));
-          hiddenBetween(frame, f, occurrence);
+          references.add(new Reference(identifier, occurrence));
         }
-        return;
-      }
-      if (longest < 2) {
-        continue;
-      }
-      for (Occurrence occurrence : f.occurrences) {
-        if (occurrence.hasColumn(first)) {
-          return;
-        }
-      }
-      opaque |= f.opaque;
-    }
-    CoralObjectId[] identities = new CoralObjectId[longest + 1];
-    for (Frame f = frame; f != null; f = f.parent) {
-      for (int length = longest; length >= 2; length--) {
-        if (identities[length] == null) {
-          identities[length] = scope.qualifyReference(names.subList(0, length));
-        }
-        Occurrence match = null;
-        for (Occurrence occurrence : f.occurrences) {
-          if (!occurrence.explicit && occurrence.id.equals(identities[length])) {
-            if (match != null) {
-              throw scope.invalidReference("the qualifier names more than one relation in scope");
-            }
-            match = occurrence;
-          }
-        }
-        if (match != null) {
-          references.add(new Reference(identifier, match, length, true));
-          hiddenBetween(frame, f, match);
-          return;
-        }
-      }
-    }
-    // A qualifier that names no relation in scope must not be left for validation to look up: that could read a
-    // relation the query does not use. Where a block's columns are not known, it may be a column instead.
-    if (!opaque && (longest >= 3 && scope.isCatalogName(names.get(0)) || star && parts >= 2)) {
-      throw scope.invalidReference("the qualifier names no relation in scope");
-    }
-  }
-
-  /** An occurrence reached from a nested block whose own names would hide it must be visible under another name. */
-  private static void hiddenBetween(Frame from, Frame owner, Occurrence occurrence) {
-    for (Frame f = from; f != owner; f = f.parent) {
-      if (f.names.containsKey(lower(occurrence.alias))) {
-        occurrence.needsAlias = true;
         return;
       }
     }

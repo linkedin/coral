@@ -362,6 +362,27 @@ public class RelToAvroSchemaConverter {
       return assembler.endRecord();
     }
 
+    /**
+     * The schema of a correlate of a native view, built like a join: the input fields in order with their captured
+     * types and properties, a name already taken taking the unique name of the correlate's own row type, and the
+     * right side nullable when the correlate is a left one.
+     */
+    private Schema nativeCorrelateSchema(LogicalCorrelate correlate, Schema leftSchema, Schema rightSchema) {
+      SchemaBuilder.FieldAssembler<Schema> assembler =
+          SchemaBuilder.record(leftSchema.getName()).namespace(leftSchema.getNamespace()).fields();
+      List<RelDataTypeField> correlateFields = correlate.getRowType().getFieldList();
+      java.util.Set<String> used = new java.util.HashSet<>();
+      int ordinal = 0;
+      for (Schema.Field field : leftSchema.getFields()) {
+        appendJoinField(assembler, field, correlateFields.get(ordinal++).getName(), used, false);
+      }
+      boolean rightNullable = correlate.getJoinType() == JoinRelType.LEFT;
+      for (Schema.Field field : rightSchema.getFields()) {
+        appendJoinField(assembler, field, correlateFields.get(ordinal++).getName(), used, rightNullable);
+      }
+      return assembler.endRecord();
+    }
+
     private void appendJoinField(SchemaBuilder.FieldAssembler<Schema> assembler, Schema.Field field, String joinName,
         java.util.Set<String> used, boolean forceNullable) {
       String name = field.name();
@@ -412,6 +433,10 @@ public class RelToAvroSchemaConverter {
 
       Schema leftSchema = schemaMap.get(logicalCorrelate.getLeft());
       Schema rightSchema = schemaMap.get(logicalCorrelate.getRight());
+      if (nativeRequest != null) {
+        schemaMap.put(logicalCorrelate, nativeCorrelateSchema(logicalCorrelate, leftSchema, rightSchema));
+        return relNode;
+      }
       Schema logicalCorrelateSchema = SchemaUtilities.joinSchemas(leftSchema, rightSchema);
       schemaMap.put(logicalCorrelate, logicalCorrelateSchema);
 

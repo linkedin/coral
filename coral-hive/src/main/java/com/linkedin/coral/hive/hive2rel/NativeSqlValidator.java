@@ -5,16 +5,33 @@
  */
 package com.linkedin.coral.hive.hive2rel;
 
+import java.util.ArrayList;
+import java.util.List;
+
+import com.google.common.collect.ImmutableList;
+
 import org.apache.calcite.adapter.java.JavaTypeFactory;
 import org.apache.calcite.prepare.CalciteCatalogReader;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.runtime.CalciteContextException;
 import org.apache.calcite.runtime.Resources;
+import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlOperatorTable;
+import org.apache.calcite.sql.SqlSelect;
+import org.apache.calcite.sql.util.SqlShuttle;
+import org.apache.calcite.sql.validate.DelegatingScope;
+import org.apache.calcite.sql.validate.ListScope;
 import org.apache.calcite.sql.validate.SqlConformance;
+import org.apache.calcite.sql.validate.SqlNameMatcher;
 import org.apache.calcite.sql.validate.SqlValidatorException;
+import org.apache.calcite.sql.validate.SqlValidatorScope;
+import org.apache.calcite.util.Static;
 
+import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 
 
@@ -23,6 +40,13 @@ import com.linkedin.coral.common.catalog.NativeViewResolutionException;
  * reports an error on a relation of the definition whose absence the request has confirmed, the failure is the typed
  * absence of that qualified identity instead of a generic validation error. The decision rests on the structured
  * relation node and on what the request captured, never on the kind or text of Calcite's error.
+ *
+ * <p>It also decides what a qualified reference in an expression means, in the scope where the reference is written,
+ * before Calcite resolves it. A first name that is visible in the scope, as an alias or as a column of any of its
+ * inputs, derived or not, is a local name and Calcite binds the whole reference. Only a name that is not visible can
+ * start the physical path of a relation, which must then be an input of the scope without an explicit alias; the
+ * reference is rewritten to the alias of that input. A physical path that is no input of the scope is a validation
+ * error, and Calcite never gets to look it up, so a relation the query does not read is never read.
  */
 final class NativeSqlValidator extends HiveSqlValidator {
   private final NativeViewScope scope;
@@ -42,5 +66,165 @@ final class NativeSqlValidator extends HiveSqlValidator {
       }
     }
     return super.newValidationError(node, e);
+  }
+
+  @Override
+  public SqlNode expand(SqlNode expr, SqlValidatorScope scope) {
+    return super.expand(bound(expr, scope), scope);
+  }
+
+  @Override
+  public SqlNode expandGroupByOrHavingExpr(SqlNode expr, SqlValidatorScope scope, SqlSelect select,
+      boolean havingExpression) {
+    return super.expandGroupByOrHavingExpr(bound(expr, scope), scope, select, havingExpression);
+  }
+
+  @Override
+  public SqlNode expandOrderExpr(SqlSelect select, SqlNode orderExpr) {
+    return super.expandOrderExpr(select, bound(orderExpr, getOrderScope(select)));
+  }
+
+  @Override
+  protected RelDataType validateSelectList(SqlNodeList selectItems, SqlSelect select, RelDataType targetRowType) {
+    // Stars are expanded before the items around them are, so the whole list is bound first.
+    SqlNodeList items = (SqlNodeList) bound(selectItems, getWhereScope(select));
+    if (items != selectItems) {
+      select.setSelectList(items);
+    }
+    return super.validateSelectList(items, select, targetRowType);
+  }
+
+  @Override
+  public RelDataType deriveType(SqlValidatorScope scope, SqlNode expr) {
+    if (expr instanceof SqlIdentifier) {
+      SqlNode bound = bound(expr, scope);
+      if (bound != expr) {
+        RelDataType type = super.deriveType(scope, bound);
+        setValidatedNodeType(expr, type);
+        return type;
+      }
+    }
+    return super.deriveType(scope, expr);
+  }
+
+  /**
+   * The expression with each qualified reference bound in the scope it is written in. The authored nodes are never
+   * changed, since the parser may use one node in several places; a reference that changes is replaced by a new node.
+   * Queries nested in the expression are left alone: they have scopes of their own.
+   */
+  private SqlNode bound(SqlNode expr, SqlValidatorScope sqlScope) {
+    if (expr == null || sqlScope == null) {
+      return expr;
+    }
+    return expr.accept(new SqlShuttle() {
+      @Override
+      public SqlNode visit(SqlIdentifier identifier) {
+        return bindIdentifier(identifier, sqlScope);
+      }
+
+      @Override
+      public SqlNode visit(SqlCall call) {
+        return SqlKind.QUERY.contains(call.getKind()) ? call : super.visit(call);
+      }
+    });
+  }
+
+  /**
+   * Binds one reference, one lexical frame at a time from the innermost. In a frame a first name that is an alias or
+   * a column of one of its inputs is local, and Calcite binds the whole reference. Failing that, the longest prefix
+   * that denotes the identity of an input of that frame without an explicit alias is a physical path, and the
+   * reference is replaced by one through that input's alias. Only a reference that the frame claims neither way is
+   * considered in the enclosing frame.
+   */
+  private SqlNode bindIdentifier(SqlIdentifier identifier, SqlValidatorScope sqlScope) {
+    List<String> names = identifier.names;
+    boolean star = identifier.isStar();
+    int parts = star ? names.size() - 1 : names.size();
+    // The shortest physical path is namespace.table, followed by a column unless the reference is a star.
+    if (parts < (star ? 2 : 3)) {
+      return identifier;
+    }
+    SqlNameMatcher matcher = getCatalogReader().nameMatcher();
+    String first = names.get(0);
+    int longest = star ? parts : parts - 1;
+    CoralObjectId[] targets = new CoralObjectId[longest + 1];
+    for (SqlValidatorScope frame = sqlScope; frame != null; frame = parentOf(frame)) {
+      if (!(frame instanceof ListScope)) {
+        continue;
+      }
+      ListScope inputs = (ListScope) frame;
+      if (isAliasOf(first, inputs, matcher)) {
+        return identifier;
+      }
+      List<String> owners = inputsWithColumn(identifier, first, inputs, matcher);
+      if (owners.size() > 1) {
+        throw notFound(identifier);
+      }
+      if (owners.size() == 1) {
+        // Calcite would try the longest prefix as a table first, so the column is named through its input.
+        List<String> lexical = new ArrayList<>();
+        lexical.add(owners.get(0));
+        lexical.addAll(names);
+        return new SqlIdentifier(ImmutableList.copyOf(lexical), null, identifier.getParserPosition(), null);
+      }
+      for (int length = longest; length >= 2; length--) {
+        if (targets[length] == null) {
+          targets[length] = scope.qualifyReference(names.subList(0, length));
+        }
+        NativeViewScope.VisibleRelation match = null;
+        for (NativeViewScope.VisibleRelation relation : scope.relations()) {
+          if (!relation.explicitAlias && relation.id.equals(targets[length])
+              && isAliasOf(relation.alias, frame, matcher)) {
+            if (match != null) {
+              throw notFound(identifier);
+            }
+            match = relation;
+          }
+        }
+        if (match != null) {
+          List<String> bound = new ArrayList<>();
+          bound.add(match.alias);
+          bound.addAll(names.subList(length, names.size()));
+          return new SqlIdentifier(ImmutableList.copyOf(bound), null, identifier.getParserPosition(), null);
+        }
+      }
+    }
+    // A path that names no input of the scope must not be left for Calcite to look up: that could read a relation
+    // the query does not use.
+    if (longest >= 3 && scope.isCatalogName(first) || star) {
+      throw notFound(identifier);
+    }
+    return identifier;
+  }
+
+  private CalciteContextException notFound(SqlIdentifier identifier) {
+    return newValidationError(identifier, Static.RESOURCE.tableNameNotFound(String.join(".", identifier.names)));
+  }
+
+  private static SqlValidatorScope parentOf(SqlValidatorScope scope) {
+    return scope instanceof DelegatingScope ? ((DelegatingScope) scope).getParent() : null;
+  }
+
+  /** The aliases of the inputs of the frame itself, not of an enclosing one, that have a column {@code name}. */
+  private List<String> inputsWithColumn(SqlIdentifier identifier, String name, ListScope frame,
+      SqlNameMatcher matcher) {
+    List<String> owners = new ArrayList<>();
+    // Without a match in the frame this answers for an enclosing one, so each answer is checked to be an input here.
+    for (String alias : frame.findQualifyingTableNames(name, identifier, matcher).keySet()) {
+      SqlValidatorScope.ResolvedImpl resolved = new SqlValidatorScope.ResolvedImpl();
+      frame.resolve(ImmutableList.of(alias), matcher, false, resolved);
+      if (resolved.count() == 1 && resolved.only().scope == frame
+          && frame.getChildren().contains(resolved.only().namespace)
+          && matcher.field(resolved.only().namespace.getRowType(), name) != null) {
+        owners.add(alias);
+      }
+    }
+    return owners;
+  }
+
+  private static boolean isAliasOf(String alias, SqlValidatorScope frame, SqlNameMatcher matcher) {
+    SqlValidatorScope.ResolvedImpl resolved = new SqlValidatorScope.ResolvedImpl();
+    frame.resolve(ImmutableList.of(alias), matcher, false, resolved);
+    return resolved.count() == 1 && resolved.only().scope == frame;
   }
 }

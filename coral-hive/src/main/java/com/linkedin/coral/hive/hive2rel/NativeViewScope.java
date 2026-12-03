@@ -8,7 +8,6 @@ package com.linkedin.coral.hive.hive2rel;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -33,13 +32,10 @@ import org.apache.calcite.sql2rel.SqlToRelConverter;
 
 import com.linkedin.coral.common.HiveRelBuilder;
 import com.linkedin.coral.common.catalog.CoralObjectId;
-import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.CoralViewDefinition;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException.Category;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
-import com.linkedin.coral.common.types.StructField;
-import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.common.utils.TypeDerivationUtil;
 import com.linkedin.coral.hive.hive2rel.functions.HiveFunctionResolver;
 import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
@@ -72,6 +68,7 @@ final class NativeViewScope implements AutoCloseable {
   private final ParseTreeBuilder parseTreeBuilder;
   // The fully qualified names of the relations of the definition, as this scope rewrote them before validation.
   private final Set<List<String>> relationNames = new HashSet<>();
+  private List<VisibleRelation> relations = ImmutableList.of();
 
   /**
    * @param viewId the view whose definition this scope serves, or null for qualified-only validation
@@ -116,7 +113,9 @@ final class NativeViewScope implements AutoCloseable {
   /** Parses {@code definition} and applies the Hive-to-Coral SQL tree conversions that need type derivation. */
   SqlNode parse(CoralViewDefinition definition) {
     SqlNode sqlNode = parseTreeBuilder.processNative(trimParenthesis(definition.getSql()), definition);
-    new NativeRelationQualifier(this, relationNames).qualify(sqlNode);
+    NativeRelationQualifier qualifier = new NativeRelationQualifier(this, relationNames);
+    qualifier.qualify(sqlNode);
+    relations = qualifier.relations();
     TypeDerivationUtil typeDerivation = TypeDerivationUtil.forNativeView(validator, sqlNode, Stage.EXPAND, viewId);
     return sqlNode.accept(new HiveSqlNodeToCoralSqlNodeConverter(typeDerivation));
   }
@@ -139,17 +138,22 @@ final class NativeViewScope implements AutoCloseable {
     return request.resolveRelation(qualify(names, request.uniqueRecognizedCatalog(names.get(0))));
   }
 
-  /** The lowercase names of the top-level columns of a relation, or null if the relation does not exist. */
-  Set<String> columnsOf(CoralObjectId id) {
-    CoralTable table = request.requestCatalog().lookup(id);
-    if (table == null || !(table.getSchema() instanceof StructType)) {
-      return null;
+  /** A catalog relation of the definition, with the name it is visible under in its query block. */
+  static final class VisibleRelation {
+    final CoralObjectId id;
+    final String alias;
+    final boolean explicitAlias;
+
+    VisibleRelation(CoralObjectId id, String alias, boolean explicitAlias) {
+      this.id = id;
+      this.alias = alias;
+      this.explicitAlias = explicitAlias;
     }
-    Set<String> columns = new HashSet<>();
-    for (StructField field : ((StructType) table.getSchema()).getFields()) {
-      columns.add(field.getName().toLowerCase(Locale.ROOT));
-    }
-    return columns;
+  }
+
+  /** The catalog relations the definition reads. */
+  List<VisibleRelation> relations() {
+    return relations;
   }
 
   private List<String> qualify(List<String> names, String explicitCatalog) {
