@@ -139,7 +139,8 @@ public class NativeGeneratedCandidateLifecycleTest {
         from = SqlStdOperatorTable.AS.createCall(POS, select(ref("t" + (i - 1), "x"), from),
             new SqlIdentifier("t" + i, POS));
       }
-      TypeDerivationUtil derivation = derivation(request, select(ref("t24", "x"), from));
+      SqlSelect top = select(ref("t24", "x"), from);
+      TypeDerivationUtil derivation = derivation(request, top);
       Hook hook = new Hook(request);
       request.setBeforeGeneratedCandidateValidation(hook);
       long created = request.createdGeneratedCandidates();
@@ -152,7 +153,11 @@ public class NativeGeneratedCandidateLifecycleTest {
         assertEquals(hook.calls(), probe);
       }
       hook.assertEveryCallSawOneLiveCandidate();
-      assertSame(innermost.operand(0), marker);
+      SqlNode live = top.getFrom();
+      while (((SqlCall) live).operand(0) instanceof SqlSelect) {
+        live = ((SqlSelect) ((SqlCall) live).operand(0)).getFrom();
+      }
+      assertSame(((SqlCall) live).operand(0), marker);
       assertEquals(((NativeScanTargets.ScanIdentifier) marker).getSource(), BASE);
       assertEquals(provider.totalReads(), reads);
       request.setBeforeGeneratedCandidateValidation(null);
@@ -217,16 +222,21 @@ public class NativeGeneratedCandidateLifecycleTest {
           Collections.singletonList(ROOT), "injected typed failure", null);
       hook.firstFailure = typed;
       request.setBeforeGeneratedCandidateValidation(hook);
-      long created = request.createdGeneratedCandidates();
+      try {
+        long created = request.createdGeneratedCandidates();
+        int reads = provider.totalReads();
 
-      assertSame(expectThrowable(() -> derivation.getRelDataType(ref("t", "y"))), typed);
+        assertSame(expectThrowable(() -> derivation.getRelDataType(ref("t", "y"))), typed);
 
-      assertEquals(request.liveGeneratedCandidates(), 0);
-      assertEquals(request.createdGeneratedCandidates() - created, 1);
-      assertEquals(hook.calls(), 1);
-      hook.assertEveryCallSawOneLiveCandidate();
-    } finally {
-      Thread.interrupted();
+        assertEquals(request.liveGeneratedCandidates(), 0);
+        assertEquals(request.createdGeneratedCandidates() - created, 1);
+        assertEquals(hook.calls(), 1);
+        hook.assertEveryCallSawOneLiveCandidate();
+        assertEquals(provider.totalReads(), reads);
+      } finally {
+        request.setBeforeGeneratedCandidateValidation(null);
+        Thread.interrupted();
+      }
     }
   }
 
@@ -243,19 +253,24 @@ public class NativeGeneratedCandidateLifecycleTest {
       InterruptedException interruption = new InterruptedException("injected interruption");
       hook.firstFailure = interruption;
       request.setBeforeGeneratedCandidateValidation(hook);
-      long created = request.createdGeneratedCandidates();
+      try {
+        long created = request.createdGeneratedCandidates();
+        int reads = provider.totalReads();
 
-      NativeViewResolutionException e = expectNativeFailure(() -> derivation.getRelDataType(ref("t", "y")));
+        NativeViewResolutionException e = expectNativeFailure(() -> derivation.getRelDataType(ref("t", "y")));
 
-      assertFailure(e, INTERRUPTED, TRANSLATE, ROOT);
-      assertSame(e.getCause(), interruption);
-      assertTrue(Thread.interrupted(), "the interrupt flag must be set");
-      assertEquals(request.liveGeneratedCandidates(), 0);
-      assertEquals(request.createdGeneratedCandidates() - created, 1);
-      assertEquals(hook.calls(), 1);
-      hook.assertEveryCallSawOneLiveCandidate();
-    } finally {
-      Thread.interrupted();
+        assertFailure(e, INTERRUPTED, TRANSLATE, ROOT);
+        assertSame(e.getCause(), interruption);
+        assertTrue(Thread.interrupted(), "the interrupt flag must be set");
+        assertEquals(request.liveGeneratedCandidates(), 0);
+        assertEquals(request.createdGeneratedCandidates() - created, 1);
+        assertEquals(hook.calls(), 1);
+        hook.assertEveryCallSawOneLiveCandidate();
+        assertEquals(provider.totalReads(), reads);
+      } finally {
+        request.setBeforeGeneratedCandidateValidation(null);
+        Thread.interrupted();
+      }
     }
   }
 
