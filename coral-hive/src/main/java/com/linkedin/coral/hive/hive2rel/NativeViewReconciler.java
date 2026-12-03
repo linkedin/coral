@@ -80,7 +80,7 @@ final class NativeViewReconciler {
       RexNode ref = rexBuilder.makeInputRef(input, actualField.getIndex());
       RelDataType actual = actualField.getType();
       RelDataType target = CoralTypeToRelDataTypeConverter.convert(storedField.getType(), typeFactory);
-      if (target.getSqlTypeName() == SqlTypeName.ANY) {
+      if (!isSupported(target)) {
         throw new ReconciliationException(i, "the stored type is not supported");
       }
       if (needsCast(i, target, actual)) {
@@ -106,6 +106,9 @@ final class NativeViewReconciler {
     if (isNull(actual)) {
       return true;
     }
+    if (isStructured(actual) && !isSupported(actual)) {
+      throw new ReconciliationException(ordinal, "the computed type is not supported");
+    }
     if (isStructured(stored) || isStructured(actual)) {
       if (!sameShape(stored, actual)) {
         throw new ReconciliationException(ordinal, "the computed type is not compatible with the stored type");
@@ -119,6 +122,32 @@ final class NativeViewReconciler {
       return true;
     }
     throw new ReconciliationException(ordinal, "the computed type cannot be widened to the stored type");
+  }
+
+  /**
+   * Whether a type is made only of types Coral supports (none converts to ANY) and no struct in it has two fields
+   * whose names differ only in case, at any depth.
+   */
+  private static boolean isSupported(RelDataType type) {
+    if (type.getSqlTypeName() == SqlTypeName.ANY) {
+      return false;
+    }
+    if (type.isStruct()) {
+      java.util.Set<String> names = new java.util.HashSet<>();
+      for (RelDataTypeField field : type.getFieldList()) {
+        if (!names.add(field.getName().toLowerCase(Locale.ROOT)) || !isSupported(field.getType())) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (type.getComponentType() != null) {
+      return isSupported(type.getComponentType());
+    }
+    if (type.getKeyType() != null) {
+      return isSupported(type.getKeyType()) && isSupported(type.getValueType());
+    }
+    return true;
   }
 
   private static boolean isNull(RelDataType type) {

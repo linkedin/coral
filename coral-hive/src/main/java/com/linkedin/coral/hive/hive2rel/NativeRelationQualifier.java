@@ -5,6 +5,7 @@
  */
 package com.linkedin.coral.hive.hive2rel;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -52,7 +53,7 @@ final class NativeRelationQualifier {
   }
 
   void qualify(SqlNode root) {
-    visit(root, new HashMap<String, String>());
+    visit(root, new HashMap<String, String>(), new HashMap<List<String>, String>());
   }
 
   /**
@@ -60,7 +61,8 @@ final class NativeRelationQualifier {
    *                               they were declared with: Calcite binds a reference to one by exact spelling, while
    *                               the name matches case-insensitively
    */
-  private void visit(SqlNode node, Map<String, String> commonTableExpressions) {
+  private void visit(SqlNode node, Map<String, String> commonTableExpressions,
+      Map<List<String>, String> visibleRelations) {
     if (node == null) {
       return;
     }
@@ -69,27 +71,30 @@ final class NativeRelationQualifier {
       Map<String, String> inScope = new HashMap<>(commonTableExpressions);
       for (SqlNode item : with.withList) {
         SqlWithItem withItem = (SqlWithItem) item;
-        visit(withItem.query, inScope);
+        visit(withItem.query, inScope, visibleRelations);
         inScope.put(withItem.name.getSimple().toLowerCase(Locale.ROOT), withItem.name.getSimple());
       }
-      visit(with.body, inScope);
+      visit(with.body, inScope, visibleRelations);
     } else if (node instanceof SqlSelect) {
       SqlSelect select = (SqlSelect) node;
-      Map<List<String>, String> aliases = new HashMap<>();
+      // Relations of enclosing selects stay visible to a correlated subquery; this select's own take precedence.
+      Map<List<String>, String> aliases = new HashMap<>(visibleRelations);
       from(select.getFrom(), commonTableExpressions, aliases);
       qualifyStars(select.getSelectList(), aliases);
       for (SqlNode operand : select.getOperandList()) {
         if (operand != select.getFrom()) {
-          visit(operand, commonTableExpressions);
+          visit(operand, commonTableExpressions, aliases);
         }
       }
+    } else if (node instanceof SqlIdentifier) {
+      qualifyColumn((SqlIdentifier) node, visibleRelations);
     } else if (node instanceof SqlCall) {
       for (SqlNode operand : ((SqlCall) node).getOperandList()) {
-        visit(operand, commonTableExpressions);
+        visit(operand, commonTableExpressions, visibleRelations);
       }
     } else if (node instanceof SqlNodeList) {
       for (SqlNode element : (SqlNodeList) node) {
-        visit(element, commonTableExpressions);
+        visit(element, commonTableExpressions, visibleRelations);
       }
     }
   }
@@ -102,26 +107,25 @@ final class NativeRelationQualifier {
     if (from instanceof SqlIdentifier) {
       SqlIdentifier relation = (SqlIdentifier) from;
       if (relation(relation, commonTableExpressions)) {
-        aliases.put(ImmutableList.copyOf(relation.names), Util.last(relation.names));
+        aliases.put(key(relation.names), Util.last(relation.names));
       }
     } else if (from instanceof SqlJoin) {
       SqlJoin join = (SqlJoin) from;
       from(join.getLeft(), commonTableExpressions, aliases);
       from(join.getRight(), commonTableExpressions, aliases);
-      visit(join.getCondition(), commonTableExpressions);
+      visit(join.getCondition(), commonTableExpressions, aliases);
     } else if (from instanceof SqlBasicCall && from.getKind() == SqlKind.AS) {
       SqlBasicCall as = (SqlBasicCall) from;
       SqlNode operand = as.operand(0);
       if (operand instanceof SqlIdentifier) {
         SqlIdentifier relation = (SqlIdentifier) operand;
-        if (relation(relation, commonTableExpressions)) {
-          aliases.put(ImmutableList.copyOf(relation.names), ((SqlIdentifier) as.operand(1)).getSimple());
-        }
+        // Once aliased, the table name is hidden: it no longer names this occurrence.
+        relation(relation, commonTableExpressions);
       } else {
-        visit(operand, commonTableExpressions);
+        visit(operand, commonTableExpressions, aliases);
       }
     } else {
-      visit(from, commonTableExpressions);
+      visit(from, commonTableExpressions, aliases);
     }
   }
 
@@ -154,11 +158,36 @@ final class NativeRelationQualifier {
       if (item instanceof SqlIdentifier && ((SqlIdentifier) item).isStar() && ((SqlIdentifier) item).names.size() > 2) {
         SqlIdentifier star = (SqlIdentifier) item;
         List<String> prefix = star.names.subList(0, star.names.size() - 1);
-        String alias = aliases.get(qualification.apply(prefix));
+        String alias = aliases.get(key(qualification.apply(prefix)));
         if (alias != null) {
           star.setNames(ImmutableList.of(alias, ""), null);
         }
       }
     }
+  }
+
+  /**
+   * A column qualified by more than an alias, as in {@code ns.table.col}, names a column of a relation visible in
+   * this select by its table name. It is rewritten to the alias of that relation. Anything else, such as a field of a
+   * struct column ({@code alias.col.field}), is left alone.
+   */
+  private void qualifyColumn(SqlIdentifier column, Map<List<String>, String> visibleRelations) {
+    if (column.isStar() || column.names.size() < 3) {
+      return;
+    }
+    List<String> prefix = column.names.subList(0, column.names.size() - 1);
+    String alias = visibleRelations.get(key(qualification.apply(prefix)));
+    if (alias != null) {
+      column.setNames(ImmutableList.of(alias, Util.last(column.names)), null);
+    }
+  }
+
+  /** Relation names compare case-insensitively, as everywhere else in a native definition. */
+  private static List<String> key(List<String> names) {
+    List<String> key = new ArrayList<>();
+    for (String name : names) {
+      key.add(name.toLowerCase(Locale.ROOT));
+    }
+    return key;
   }
 }

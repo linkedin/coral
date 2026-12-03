@@ -245,15 +245,24 @@ public final class NativeViewResolution implements AutoCloseable {
         return known;
       }
     }
+    // No exact spelling: a case-insensitive match is accepted only if it is unique, never picked arbitrarily.
+    Set<String> candidates = new LinkedHashSet<>();
     for (String known : implicitCatalogs) {
       if (known.equalsIgnoreCase(name)) {
-        return known;
+        candidates.add(known);
       }
     }
     for (String known : names) {
       if (known.equalsIgnoreCase(name)) {
-        return known;
+        candidates.add(known);
       }
+    }
+    if (candidates.size() > 1) {
+      throw catalog.failure(Category.INVALID_SQL, Stage.EXPAND, null,
+          "the catalog name matches more than one catalog and is ambiguous", null);
+    }
+    if (candidates.size() == 1) {
+      return candidates.iterator().next();
     }
     return null;
   }

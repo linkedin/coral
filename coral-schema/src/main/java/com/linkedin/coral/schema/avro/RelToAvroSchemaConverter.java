@@ -373,19 +373,37 @@ public class RelToAvroSchemaConverter {
         }
       }
       Schema schema = field.schema();
-      if (forceNullable && !AvroSerdeUtils.isNullableType(schema)) {
-        // Null joins the branches of an existing union; a union may not directly contain another union.
+      if (forceNullable && !containsNullBranch(schema)) {
+        // Null joins the branches of an existing union; a union may not directly contain another union. A field with
+        // a default keeps its first branch, which the default must match, so null goes last; otherwise it goes first.
         List<Schema> branches = new ArrayList<>();
-        branches.add(Schema.create(Schema.Type.NULL));
-        if (schema.getType() == Schema.Type.UNION) {
-          branches.addAll(schema.getTypes());
+        List<Schema> existing =
+            schema.getType() == Schema.Type.UNION ? schema.getTypes() : java.util.Collections.singletonList(schema);
+        if (field.hasDefaultValue()) {
+          branches.addAll(existing);
+          branches.add(Schema.create(Schema.Type.NULL));
         } else {
-          branches.add(schema);
+          branches.add(Schema.create(Schema.Type.NULL));
+          branches.addAll(existing);
         }
         SchemaUtilities.appendField(name, field, Schema.createUnion(branches), assembler);
       } else {
         SchemaUtilities.appendField(name, field, assembler);
       }
+    }
+
+    private boolean containsNullBranch(Schema schema) {
+      if (schema.getType() == Schema.Type.NULL) {
+        return true;
+      }
+      if (schema.getType() == Schema.Type.UNION) {
+        for (Schema branch : schema.getTypes()) {
+          if (branch.getType() == Schema.Type.NULL) {
+            return true;
+          }
+        }
+      }
+      return false;
     }
 
     @Override
