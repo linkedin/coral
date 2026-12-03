@@ -32,7 +32,9 @@ import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
 import com.linkedin.coral.common.catalog.TableType;
+import com.linkedin.coral.common.types.BinaryType;
 import com.linkedin.coral.common.types.CoralDataType;
+import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
@@ -1145,6 +1147,85 @@ public class NativeViewAvroSchemaTest {
     assertNullableField(schema, "RightV", Schema.Type.LONG);
     assertNullableField(schema, "Decoy", Schema.Type.STRING);
     assertNullableField(schema, "LeftV", Schema.Type.INT);
+  }
+
+  private static StructType row(String name, CoralDataType type) {
+    return StructType.of(Collections.singletonList(StructField.of(name, type)), true);
+  }
+
+  private static BinaryType binary(int length) {
+    return BinaryType.of(length, true);
+  }
+
+  private static StructType leaf(int length) {
+    return row("leaf", binary(length));
+  }
+
+  @DataProvider(name = "binaryWidthMismatches")
+  public Object[][] binaryWidthMismatches() {
+    return new Object[][] {
+        // a computed fixed width other than the stored one, narrower or wider
+        { row("x", binary(16)), row("v", binary(4)) }, { row("x", binary(4)), row("v", binary(16)) },
+
+        // the same mismatch in a struct leaf
+        { row("x", leaf(16)), row("v", leaf(4)) } };
+  }
+
+  /** A fixed-width BINARY whose width differs from the stored one is not reconciled, at top level or in a struct. */
+  @Test(dataProvider = "binaryWidthMismatches")
+  public void testFixedBinaryWidthMismatchIsUnsupported(StructType base, StructType stored) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, base));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, "SELECT x AS v FROM base", stored))) {
+      assertFailure(expectNativeFailure(request::expand), UNSUPPORTED, RECONCILE, ROOT);
+    }
+  }
+
+  /** A child view with a mismatched fixed width fails reconciliation at the child, on the root's path. */
+  @Test
+  public void testFixedBinaryWidthMismatchInAChildView() {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, row("x", binary(16))));
+    provider.add(CHILD, localView(CHILD, "SELECT x AS v FROM base", row("v", binary(4))));
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, "SELECT v FROM child", row("v", binary(4))))) {
+      assertFailure(expectNativeFailure(request::expand), UNSUPPORTED, RECONCILE, ROOT, CHILD);
+    }
+  }
+
+  /**
+   * Control: matching fixed widths reconcile to BINARY(16) under the stored name and infer a nullable Avro fixed of
+   * size 16; equal unbounded widths reconcile unchanged.
+   */
+  @Test
+  public void testMatchingBinaryWidthsReconcile() throws Exception {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, row("x", binary(16))));
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, "SELECT x AS v FROM base", row("v", binary(16))))) {
+      RelNode rel = request.expand();
+      assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("v"));
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(),
+          org.apache.calcite.sql.type.SqlTypeName.BINARY);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getPrecision(), 16);
+      Schema schema = ViewToAvroSchemaConverter.inferNativeView(request, false, false);
+      Schema v = schema.getField("v").schema();
+      assertTrue(isNullable(v), schema.toString());
+      assertEquals(nonNull(v).getType(), Schema.Type.FIXED, schema.toString());
+      assertEquals(nonNull(v).getFixedSize(), 16, schema.toString());
+    }
+
+    BinaryType unbounded = binary(BinaryType.LENGTH_UNBOUNDED);
+    NativeViewTestCatalog open = new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, row("x", unbounded)));
+    try (NativeViewResolution request =
+        NativeViewResolution.open(open, ROOT, localView(ROOT, "SELECT x AS v FROM base", row("v", unbounded)))) {
+      RelNode rel = request.expand();
+      assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("v"));
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getPrecision(),
+          org.apache.calcite.rel.type.RelDataType.PRECISION_NOT_SPECIFIED);
+    }
   }
 
   @Test
