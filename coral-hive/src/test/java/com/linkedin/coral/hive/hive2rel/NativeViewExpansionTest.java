@@ -1430,68 +1430,112 @@ public class NativeViewExpansionTest {
     }
   }
 
-  @DataProvider(name = "outOfScopeHavingAliases")
-  public Object[][] outOfScopeHavingAliases() {
-    String select = "SELECT oh.DB1.base.x AS k2, count(*) AS n FROM oh.db1.base GROUP BY oh.db1.base.x";
-    return new Object[][] { { select + " HAVING k2 > 0" },
+  @DataProvider(name = "havingAliasBindings")
+  public Object[][] havingAliasBindings() {
+    String select = "SELECT oh.DB1.base.k AS k2, count(*) AS n FROM oh.db1.base GROUP BY oh.db1.base.k";
+    return new Object[][] {
+        // the aliased projection names the case-distinct oh.DB1.base, which is not in FROM
+        { select + " HAVING k2 > 0", false },
 
         // control: the same projection without HAVING
-        { select } };
+        { select, false },
+
+        // control: a derived input aliased like the catalog
+        { "SELECT oh.k AS k2, count(*) AS n FROM (SELECT k FROM oh.db1.base) oh GROUP BY oh.k HAVING k2 > 0", true } };
   }
 
   /**
-   * The projection names the case-distinct oh.DB1.base, which is not in FROM. Referencing its alias from HAVING still
-   * fails validation, and the out-of-scope relation is never read.
+   * A projection that names the out-of-scope oh.DB1.base fails validation, also when HAVING references its alias, and
+   * that relation is never read; a local alias spelled like the catalog still binds.
    */
-  @Test(dataProvider = "outOfScopeHavingAliases")
-  public void testHavingAliasOfAnOutOfScopeProjectionFails(String sql) throws Exception {
+  @Test(dataProvider = "havingAliasBindings")
+  public void testHavingAliasOfAnOutOfScopeProjectionFails(String sql, boolean binds) throws Exception {
     CoralObjectId inScope = id("oh", "db1", "base");
     CoralObjectId outOfScope = id("oh", "DB1", "base");
     NativeViewTestCatalog provider =
-        new NativeViewTestCatalog().put(inScope, table(inScope, "x:int")).put(outOfScope, table(outOfScope, "x:int"))
+        new NativeViewTestCatalog().put(inScope, table(inScope, "k:int")).put(outOfScope, table(outOfScope, "k:int"))
             .failOn(outOfScope, new IllegalStateException("sentinel: the out-of-scope relation must not be read"));
     CoralObjectId root = id("oh", "db1", "root");
 
     try (NativeViewResolution request =
         NativeViewResolution.open(provider, root, localView(root, sql, struct("k2:int", "n:bigint")))) {
-      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+      if (binds) {
+        RelNode rel = request.expand();
+        assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("k2", "n"), sql);
+      } else {
+        assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+      }
     }
     assertEquals(provider.reads(outOfScope), 0, sql);
   }
 
-  @DataProvider(name = "unknownColumnsBesideIndexes")
-  public Object[][] unknownColumnsBesideIndexes() {
-    return new Object[][] { { "SELECT arr[0] AS v FROM base WHERE nosuch = 1" },
-
-        // control: the same unknown column beside a plain projection
-        { "SELECT x AS v FROM base WHERE nosuch = 1" } };
+  private static void assertHasValidatorCause(Throwable failure) {
+    for (Throwable t = failure; t != null; t = t.getCause()) {
+      if (t instanceof org.apache.calcite.sql.validate.SqlValidatorException) {
+        return;
+      }
+    }
+    fail("no SqlValidatorException in the cause chain of " + failure);
   }
 
-  /** An unknown column is invalid SQL, also when an array index in the projection triggers type derivation. */
+  @DataProvider(name = "unknownColumnsBesideIndexes")
+  public Object[][] unknownColumnsBesideIndexes() {
+    return new Object[][] { { "SELECT arr[0] AS v FROM base WHERE nosuch = 1", "v:int" },
+
+        // control: the same unknown column beside a plain projection
+        { "SELECT arr AS v FROM base WHERE nosuch = 1", "v:array<int>" } };
+  }
+
+  /**
+   * An unknown column is invalid SQL, also when an array index is in the projection, and the validator's cause is
+   * retained.
+   */
   @Test(dataProvider = "unknownColumnsBesideIndexes")
-  public void testUnknownColumnBesideAnArrayIndexIsInvalidSql(String sql) throws Exception {
+  public void testUnknownColumnBesideAnArrayIndexIsInvalidSql(String sql, String stored) throws Exception {
     CoralObjectId base = id("oh", "db1", "base");
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int", "arr:array<int>"));
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "arr:array<int>"));
     CoralObjectId root = id("oh", "db1", "root");
 
     try (NativeViewResolution request =
-        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:int")))) {
-      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+        NativeViewResolution.open(provider, root, localView(root, sql, struct(stored)))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, INVALID_SQL, EXPAND, root);
+      assertHasValidatorCause(e);
     }
   }
 
-  /** Control: the same array index with a valid predicate expands to the shifted INT element. */
+  /** The same failure in a child view is attributed to the child. */
   @Test
-  public void testArrayIndexWithAValidPredicateExpands() throws Exception {
+  public void testUnknownColumnBesideAnArrayIndexInAChildView() throws Exception {
     CoralObjectId base = id("oh", "db1", "base");
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int", "arr:array<int>"));
+    CoralObjectId child = id("oh", "db1", "child");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "arr:array<int>"));
+    provider.add(child, localView(child, "SELECT arr[0] AS v FROM base WHERE nosuch = 1", struct("v:int")));
     CoralObjectId root = id("oh", "db1", "root");
 
-    try (NativeViewResolution request = NativeViewResolution.open(provider, root,
-        localView(root, "SELECT arr[0] AS v FROM base WHERE x = 1", struct("v:int")))) {
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, "SELECT v FROM child", struct("v:int")))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, INVALID_SQL, EXPAND, root, child);
+      assertHasValidatorCause(e);
+    }
+  }
+
+  /**
+   * Control: arr[0] selects the first element, Coral's internal index 1. The emitters' first-element forms are covered
+   * by the standalone array arms of the UNION index regressions.
+   */
+  @Test
+  public void testArrayIndexSelectsTheFirstElement() throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "arr:array<int>"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, "SELECT arr[0] AS v FROM base", struct("v:int")))) {
       RelNode rel = request.expand();
       assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
-      assertTrue(RelOptUtil.toString(rel).contains("ITEM($1, 1)"), RelOptUtil.toString(rel));
+      assertTrue(RelOptUtil.toString(rel).contains("ITEM($0, 1)"), RelOptUtil.toString(rel));
     }
   }
 

@@ -79,6 +79,9 @@ public class NativeViewSparkExecutionTest {
     spark.sql("INSERT INTO db1.map_tbl VALUES (map(0, 10, 1, 99))");
     spark.sql("CREATE TABLE db1.array_tbl (items ARRAY<INT>) USING parquet");
     spark.sql("INSERT INTO db1.array_tbl VALUES (array(20, 88))");
+    // Grouping keys for HAVING.
+    spark.sql("CREATE TABLE db1.kvals (k INT) USING parquet");
+    spark.sql("INSERT INTO db1.kvals VALUES (-1), (1), (1), (2)");
   }
 
   @AfterClass(alwaysRun = true)
@@ -316,6 +319,50 @@ public class NativeViewSparkExecutionTest {
       actual.add(row.isNullAt(0) ? null : row.getInt(0));
     }
     actual.sort(java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder()));
+    assertEquals(actual, expected, sql);
+  }
+
+  @DataProvider(name = "havingProjectionAliases")
+  public Object[][] havingProjectionAliases() {
+    String select = "SELECT db1.base.k AS k2, count(*) AS n FROM db1.base GROUP BY db1.base.k";
+    String compound = "SELECT db1.base.k + 1 AS k2, count(*) AS n FROM db1.base GROUP BY db1.base.k + 1";
+    List<String> plain = Arrays.asList("1,2", "2,1");
+    List<String> shifted = Arrays.asList("2,2", "3,1");
+    return new Object[][] { { select + " HAVING k2 > 0", plain },
+
+        // controls: HAVING on the grouped column, and a lexical alias
+        { select + " HAVING db1.base.k > 0", plain },
+
+        { "SELECT b.k AS k2, count(*) AS n FROM db1.base b GROUP BY b.k HAVING k2 > 0", plain },
+
+        // the alias of a compound expression, and its explicit control
+        { compound + " HAVING k2 > 0", shifted }, { compound + " HAVING db1.base.k + 1 > 0", shifted } };
+  }
+
+  /**
+   * HAVING references the alias of a qualified projection. The emitted Spark SQL, run over k {-1, 1, 1, 2}, keeps the
+   * positive groups with their counts under the output aliases.
+   */
+  @Test(dataProvider = "havingProjectionAliases")
+  public void testHavingAliasOfAQualifiedProjection(String rootSql, List<String> expected) {
+    CoralObjectId root = id("oh", "db1", "root");
+    CoralObjectId base = id("oh", "db1", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "k:int"));
+    String sql;
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, rootSql, struct("k2:int", "n:bigint")))) {
+      sql = CoralSpark
+          .expandNativeView(request, source -> Optional.of(id("spark_catalog", "db1", "kvals")), Optional.empty())
+          .getSql();
+    }
+
+    Dataset<Row> result = spark.sql(sql);
+    assertEquals(Arrays.asList(result.columns()), Arrays.asList("k2", "n"), sql);
+    List<String> actual = new ArrayList<>();
+    for (Row row : result.collectAsList()) {
+      actual.add(row.mkString(","));
+    }
+    Collections.sort(actual);
     assertEquals(actual, expected, sql);
   }
 }

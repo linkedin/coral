@@ -926,31 +926,45 @@ public class NativeViewTrinoTranslationTest {
 
   @DataProvider(name = "havingProjectionAliases")
   public Object[][] havingProjectionAliases() {
-    String select = "SELECT db1.base.x AS k2, count(*) AS n FROM db1.base GROUP BY db1.base.x";
-    return new Object[][] { { select + " HAVING k2 > 0" },
+    String select = "SELECT db1.base.k AS k2, count(*) AS n FROM db1.base GROUP BY db1.base.k";
+    String compound = "SELECT db1.base.k + 1 AS k2, count(*) AS n FROM db1.base GROUP BY db1.base.k + 1";
+    List<String> plain = Arrays.asList("1,2", "2,1");
+    List<String> shifted = Arrays.asList("2,2", "3,1");
+    return new Object[][] { { select + " HAVING k2 > 0", plain },
 
-        // control: HAVING on the grouped column
-        { select + " HAVING db1.base.x > 0" } };
+        // controls: HAVING on the grouped column, and a lexical alias
+        { select + " HAVING db1.base.k > 0", plain },
+
+        { "SELECT b.k AS k2, count(*) AS n FROM db1.base b GROUP BY b.k HAVING k2 > 0", plain },
+
+        // the alias of a compound expression
+        { compound + " HAVING k2 > 0", shifted },
+
+        // control: the explicit compound expression
+        { compound + " HAVING db1.base.k + 1 > 0", shifted } };
   }
 
   /**
-   * HAVING references the alias of a qualified projection. Executed over db1.base x {-1, 1, 1, 2}, the positive groups
-   * are kept with their counts.
+   * HAVING references the alias of a qualified projection. Executed over db1.base k {-1, 1, 1, 2}, the positive groups
+   * are kept with their counts, under the output aliases.
    */
   @Test(dataProvider = "havingProjectionAliases")
-  public void testHavingAliasOfAQualifiedProjection(String sql) throws Exception {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+  public void testHavingAliasOfAQualifiedProjection(String sql, List<String> expected) throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "k:int"));
     String trino = translate(provider, localView(ROOT, sql, struct("k2:int", "n:bigint")),
         mapping(BASE, id("trino", "db1", "base"))).getSql();
 
-    Map<List<String>, List<Integer>> tables = new HashMap<>();
-    tables.put(Arrays.asList("trino", "db1", "base"), Arrays.asList(-1, 1, 1, 2));
+    assertTrue(trino.contains("AS \"k2\"") && trino.contains("AS \"n\""), trino);
+    Map<List<String>, EmittedTrinoSqlRunner.Table> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "base"),
+        new EmittedTrinoSqlRunner.Table(factory -> factory.builder().add("k", SqlTypeName.INTEGER).build(),
+            Arrays.asList(new Object[] { -1 }, new Object[] { 1 }, new Object[] { 1 }, new Object[] { 2 })));
     List<String> actual = new ArrayList<>();
-    for (List<Object> row : EmittedTrinoSqlRunner.run(trino, tables)) {
+    for (List<Object> row : EmittedTrinoSqlRunner.runTyped(trino, tables)) {
       actual.add(row.get(0) + "," + row.get(1));
     }
     Collections.sort(actual);
-    assertEquals(actual, Arrays.asList("1,2", "2,1"), trino);
+    assertEquals(actual, expected, trino);
     assertEquals(provider.totalReads(), 1, trino);
   }
 }
