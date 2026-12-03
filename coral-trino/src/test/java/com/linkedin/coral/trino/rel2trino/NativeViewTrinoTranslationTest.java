@@ -967,4 +967,126 @@ public class NativeViewTrinoTranslationTest {
     assertEquals(actual, expected, trino);
     assertEquals(provider.totalReads(), 1, trino);
   }
+
+  private static final CoralObjectId DEEPER = id("oh", "db1", "base", "other");
+  private static final CoralObjectId NONCOLLIDING = id("oh", "db1", "others", "other");
+
+  /** oh.db1.base (x INT), the same-path namespace's oh.db1.base.other (d INT, payload STRING), and a noncolliding copy. */
+  private static NativeViewTestCatalog providerWithCollidingTables() {
+    return new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"))
+        .put(DEEPER, table(DEEPER, "d:int", "payload:string"))
+        .put(NONCOLLIDING, table(NONCOLLIDING, "d:int", "payload:string"));
+  }
+
+  private static Function<CoralObjectId, Optional<CoralObjectId>> collidingTargets(List<CoralObjectId> mapped) {
+    return source -> {
+      mapped.add(source);
+      return Optional.of(source.equals(BASE) ? id("trino", "tgt", "short_t") : id("trino", "tgt", "deep_t"));
+    };
+  }
+
+  /** Runs emitted SQL over short_t x {1, 2} and deep_t (d, payload) {(2, p2), (3, p3)}; rows as sorted "z|p". */
+  private static List<String> runOverCollidingTargets(String trino) throws Exception {
+    Map<List<String>, EmittedTrinoSqlRunner.Table> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "tgt", "short_t"),
+        new EmittedTrinoSqlRunner.Table(factory -> factory.builder().add("x", SqlTypeName.INTEGER).build(),
+            Arrays.asList(new Object[] { 1 }, new Object[] { 2 })));
+    tables.put(Arrays.asList("trino", "tgt", "deep_t"),
+        new EmittedTrinoSqlRunner.Table(
+            factory -> factory.builder().add("d", SqlTypeName.INTEGER).add("payload", SqlTypeName.VARCHAR).build(),
+            Arrays.asList(new Object[] { 2, "p2" }, new Object[] { 3, "p3" })));
+    List<String> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.runTyped(EmittedTrinoSqlRunner.withConcatAsOperator(trino), tables)) {
+      actual.add(row.get(0) + "|" + row.get(1));
+    }
+    Collections.sort(actual);
+    return actual;
+  }
+
+  @DataProvider(name = "typeDependentCollidingCaptures")
+  public Object[][] typeDependentCollidingCaptures() {
+    String join = " FROM oh.db1.base a JOIN oh.db1.base.other c ON a.x = c.d";
+    List<String> joined = Collections.singletonList("2s|p2");
+    List<CoralObjectId> both = Arrays.asList(BASE, DEEPER);
+    return new Object[][] {
+        // both oh.db1.base and the table oh.db1.base.other in its same-path namespace are captured
+        { "SELECT concat(a.x, 's') AS z, c.payload AS p" + join, both, joined, true },
+
+        { "SELECT concat(c.d, 's') AS z, c.payload AS p" + join, both, joined, true },
+
+        // the type-dependent expression is in the later UNION ALL arm
+        { "SELECT 'k' AS z, 'none' AS p FROM oh.db1.base "
+            + "UNION ALL SELECT concat(d, 's') AS z, payload AS p FROM oh.db1.base.other", both, Arrays.asList("2s|p2",
+                "3s|p3", "k|none", "k|none"), true },
+
+        // controls: the colliding join without a type-dependent rewrite, the deeper table alone, and a noncolliding join
+        { "SELECT c.payload AS z, c.payload AS p" + join, both, Collections.singletonList("p2|p2"), false },
+
+        { "SELECT concat(d, 's') AS z, payload AS p FROM oh.db1.base.other", Collections.singletonList(DEEPER), Arrays
+            .asList("2s|p2", "3s|p3"), true },
+
+        { "SELECT concat(a.x, 's') AS z, c.payload AS p FROM oh.db1.base a JOIN oh.db1.others.other c ON a.x = c.d", Arrays
+            .asList(BASE, NONCOLLIDING), joined, true } };
+  }
+
+  /**
+   * Generated source validation sees every captured table, including oh.db1.base and oh.db1.base.other together. The
+   * mapper sees exactly the captured canonical IDs, the SQL names only mapped targets, a type-dependent INT operand is
+   * cast to VARCHAR, and the executed rows show which table each column came from.
+   */
+  @Test(dataProvider = "typeDependentCollidingCaptures")
+  public void testTypeDependentRewriteWithCollidingCaptures(String sql, List<CoralObjectId> captured,
+      List<String> expected, boolean rewritten) throws Exception {
+    NativeViewTestCatalog provider = providerWithCollidingTables();
+    List<CoralObjectId> mapped = new ArrayList<>();
+    String trino =
+        translate(provider, localView(ROOT, sql, struct("z:string", "p:string")), collidingTargets(mapped)).getSql();
+
+    assertEquals(new HashSet<>(mapped), new HashSet<>(captured), trino);
+    for (CoralObjectId id : captured) {
+      assertEquals(provider.reads(id), 1, trino);
+    }
+    assertFalse(trino.contains("\"oh\""), trino);
+    assertEquals(trino.matches("(?s).*CAST\\([^()]*\"[xd]\" AS VARCHAR.*"), rewritten, trino);
+    assertEquals(runOverCollidingTargets(trino), expected, trino);
+  }
+
+  @DataProvider(name = "deeperTables")
+  public Object[][] deeperTables() {
+    return new Object[][] { { DEEPER },
+
+        // control: a noncolliding namespace
+        { NONCOLLIDING } };
+  }
+
+  /**
+   * After expansion has captured both tables, Trino emission makes no provider calls: reads, discovery and
+   * canonicalization all fail if attempted, and the type-dependent join still emits both mapped targets.
+   */
+  @Test(dataProvider = "deeperTables")
+  public void testGeneratedValidationMakesNoProviderCalls(CoralObjectId deeper) throws Exception {
+    NativeViewTestCatalog provider = providerWithCollidingTables();
+    String sql = "SELECT concat(a.x, 's') AS z, c.payload AS p FROM oh.db1.base a JOIN "
+        + String.join(".", deeper.getCatalog(), String.join(".", deeper.getNamespace()), deeper.getName())
+        + " c ON a.x = c.d";
+    List<CoralObjectId> mapped = new ArrayList<>();
+    List<CoralObjectId> canonicalized = new ArrayList<>();
+    String trino;
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, sql, struct("z:string", "p:string")))) {
+      request.expand();
+      int readsAfterExpansion = provider.totalReads();
+      IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call during emission");
+      provider.failOn(BASE, sentinel).failOn(deeper, sentinel).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
+        canonicalized.add(id);
+        throw sentinel;
+      });
+
+      trino = RelToTrinoConverter.convert(request, collidingTargets(mapped)).getSql();
+      assertEquals(provider.totalReads(), readsAfterExpansion, trino);
+    }
+    assertEquals(canonicalized, Collections.emptyList(), trino);
+    assertEquals(new HashSet<>(mapped), new HashSet<>(Arrays.asList(BASE, deeper)), trino);
+    assertEquals(runOverCollidingTargets(trino), Collections.singletonList("2s|p2"), trino);
+  }
 }

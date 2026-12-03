@@ -6,9 +6,11 @@
 package com.linkedin.coral.spark;
 
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -19,6 +21,7 @@ import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
@@ -254,6 +257,45 @@ public class NativeViewSparkExpansionTest {
     assertTrue(expansion.getSql().contains("FROM oh.db1.t2 t1"), expansion.getSql());
     assertEquals(expansion.getUdfs().size(), 1);
     assertEquals(expansion.getUdfs().get(0).getFunctionName(), "coalesce_struct");
+  }
+
+  @DataProvider(name = "unionRewritesOverCollidingCaptures")
+  public Object[][] unionRewritesOverCollidingCaptures() {
+    return new Object[][] {
+        // both oh.db1.base and the table oh.db1.base.other in its same-path namespace are captured
+        { "oh.db1.base.other" },
+
+        // control: a noncolliding namespace
+        { "oh.db1.others.other" } };
+  }
+
+  /**
+   * Spark's type-dependent union rewrite over a join that captures oh.db1.base and a deeper table: generated validation
+   * types the deeper table's single union, and each scan maps to its own target.
+   */
+  @Test(dataProvider = "unionRewritesOverCollidingCaptures")
+  public void testTypeDependentRewriteWithCollidingCaptures(String deeperName) {
+    CoralObjectId deeper =
+        deeperName.contains("others") ? id("oh", "db1", "others", "other") : id("oh", "db1", "base", "other");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "k:int")).put(deeper,
+        table(deeper, "k:int", "u:struct<tag:int,field0:int>"));
+    NativeCoralView root = localView(ROOT,
+        "SELECT extract_union(c.u).tag_0 AS v FROM oh.db1.base a JOIN " + deeperName + " c ON a.k = c.k",
+        struct("v:int"));
+    List<CoralObjectId> mapped = new ArrayList<>();
+
+    SparkViewExpansion expansion = expand(provider, root, source -> {
+      mapped.add(source);
+      return Optional
+          .of(source.equals(BASE) ? id("spark_catalog", "tgt", "short_t") : id("spark_catalog", "tgt", "deep_t"));
+    });
+
+    assertEquals(new HashSet<>(mapped), new HashSet<>(Arrays.asList(BASE, deeper)), expansion.getSql());
+    String sql = expansion.getSql();
+    java.util.regex.Matcher deep = java.util.regex.Pattern.compile("spark_catalog\\.tgt\\.deep_t (\\w+)").matcher(sql);
+    assertTrue(deep.find(), sql);
+    assertTrue(sql.contains("coalesce_struct(" + deep.group(1) + ".u, 'uniontype<int>')"), sql);
+    assertTrue(sql.contains("spark_catalog.tgt.short_t "), sql);
   }
 
   @Test

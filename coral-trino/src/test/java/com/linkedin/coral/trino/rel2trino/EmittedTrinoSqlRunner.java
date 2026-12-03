@@ -82,6 +82,38 @@ final class EmittedTrinoSqlRunner {
     }
   }
 
+  /**
+   * Rewrites each two-argument Trino {@code "concat"(a, b)} as the equivalent {@code (a || b)}, which this in-memory
+   * engine can execute; the emitted SQL is otherwise unchanged.
+   */
+  static String withConcatAsOperator(String sql) {
+    String call = "\"concat\"(";
+    StringBuilder out = new StringBuilder();
+    int from = 0;
+    int at;
+    while ((at = sql.indexOf(call, from)) >= 0) {
+      out.append(sql, from, at);
+      int depth = 0;
+      int comma = -1;
+      int end = at + call.length();
+      for (; depth >= 0; end++) {
+        char c = sql.charAt(end);
+        if (c == '(') {
+          depth++;
+        } else if (c == ')') {
+          depth--;
+        } else if (c == ',' && depth == 0) {
+          comma = end;
+        }
+      }
+      String first = withConcatAsOperator(sql.substring(at + call.length(), comma));
+      String second = withConcatAsOperator(sql.substring(comma + 1, end - 1));
+      out.append('(').append(first.trim()).append(" || ").append(second.trim()).append(')');
+      from = end;
+    }
+    return out.append(sql.substring(from)).toString();
+  }
+
   static final class Table extends AbstractTable implements ScannableTable {
     private final Function<RelDataTypeFactory, RelDataType> rowType;
     private final List<Object[]> rows;
