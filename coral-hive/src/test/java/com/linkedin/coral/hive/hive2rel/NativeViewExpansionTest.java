@@ -441,6 +441,113 @@ public class NativeViewExpansionTest {
     return new NativeViewTestCatalog().put(lower, table(lower, "x:string")).put(upper, table(upper, "x:int"));
   }
 
+  /** One catalog with case-distinct namespaces and tables, each with a differently typed x. */
+  private static NativeViewTestCatalog providerWithCaseDistinctIds() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(id("oh", "db1", "base"), table(id("oh", "db1", "base"), "x:int"));
+    provider.put(id("oh", "DB1", "base"), table(id("oh", "DB1", "base"), "x:string"));
+    provider.put(id("oh", "db1", "BASE"), table(id("oh", "db1", "BASE"), "x:string"));
+    return provider;
+  }
+
+  @DataProvider(name = "exactCaseDistinctIds")
+  public Object[][] exactCaseDistinctIds() {
+    return new Object[][] { { "SELECT oh.DB1.base.x FROM oh.DB1.base", id("oh", "DB1", "base"), "x:string" },
+
+        { "SELECT oh.db1.BASE.* FROM oh.db1.BASE", id("oh", "db1", "BASE"), "x:string" },
+
+        { "SELECT oh.db1.base.x FROM oh.db1.base", id("oh", "db1", "base"), "x:int" } };
+  }
+
+  /** Control: an exactly spelled qualifier binds its own relation among case-distinct namespaces and tables. */
+  @Test(dataProvider = "exactCaseDistinctIds")
+  public void testQualifierBindsTheExactCaseDistinctRelation(String sql, CoralObjectId expected, String column)
+      throws Exception {
+    NativeViewTestCatalog provider = providerWithCaseDistinctIds();
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct(column)))) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(expected), sql);
+    }
+  }
+
+  @DataProvider(name = "crossCaseDistinctIds")
+  public Object[][] crossCaseDistinctIds() {
+    return new Object[][] {
+        // the qualifier names the distinct namespace DB1; only db1 is in scope
+        { "SELECT oh.DB1.base.x FROM oh.db1.base", id("oh", "DB1", "base") },
+
+        // the qualifier names the distinct table BASE; only base is in scope
+        { "SELECT oh.db1.BASE.* FROM oh.db1.base", id("oh", "db1", "BASE") },
+
+        { "SELECT oh.db1.base.x FROM oh.DB1.base", id("oh", "db1", "base") } };
+  }
+
+  /**
+   * Within one catalog, case-distinct namespaces and tables are distinct relations. A qualifier naming one that is not
+   * in scope must fail rather than case-fold onto the in-scope relation, and must not load the relation it names.
+   */
+  @Test(dataProvider = "crossCaseDistinctIds")
+  public void testQualifierDoesNotBindAcrossCaseDistinctRelations(String sql, CoralObjectId named) throws Exception {
+    NativeViewTestCatalog provider = providerWithCaseDistinctIds();
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:string")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+    assertEquals(provider.reads(named), 0, sql);
+  }
+
+  @DataProvider(name = "catalogLikeColumns")
+  public Object[][] catalogLikeColumns() {
+    return new Object[][] {
+        // a top-level struct column named like the catalog, dereferenced through nested fields
+        { "SELECT oh.a.b.x FROM structbase" },
+
+        // controls: an ordinary column name, and the same column through an explicit alias
+        { "SELECT normal.a.b.x FROM structbase" }, { "SELECT z.oh.a.b.x FROM structbase z" } };
+  }
+
+  /**
+   * A column in scope binds before a catalog path, even when it is named like the catalog. The catalog path oh.a.b
+   * names a real table, which must not be read.
+   */
+  @Test(dataProvider = "catalogLikeColumns")
+  public void testCatalogLikeColumnBindsBeforeCatalogPath(String sql) throws Exception {
+    CoralObjectId structBase = id("oh", "db1", "structbase");
+    CoralObjectId catalogPath = id("oh", "a", "b");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(structBase,
+        table(structBase, "oh:struct<a:struct<b:struct<x:int>>>", "normal:struct<a:struct<b:struct<x:int>>>"));
+    provider.put(catalogPath, table(catalogPath, "x:string"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Collections.singletonList(structBase), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+    }
+    assertEquals(provider.reads(catalogPath), 0, sql);
+  }
+
+  /** Two same-named relations in one FROM clause leave a bare table-name qualifier ambiguous. */
+  @Test
+  public void testBareQualifierOverSameNamedJoinInputsIsAmbiguous() throws Exception {
+    CoralObjectId first = id("oh", "db1", "base");
+    CoralObjectId second = id("oh", "db2", "base");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(first, table(first, "x:int")).put(second, table(second, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+    String sql = "SELECT base.x FROM db1.base JOIN db2.base ON db1.base.x < db2.base.x";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+  }
+
   @DataProvider(name = "catalogLikeLocalNames")
   public Object[][] catalogLikeLocalNames() {
     return new Object[][] {

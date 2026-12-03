@@ -527,4 +527,43 @@ public class NativeViewTrinoTranslationTest {
     assertEquals(EmittedTrinoSqlRunner.run(trino, tables), Collections.singletonList(Collections.singletonList(2)),
         trino);
   }
+
+  @DataProvider(name = "sameNameJoins")
+  public Object[][] sameNameJoins() {
+    return new Object[][] {
+        // both join inputs are named base; the qualifiers select each side
+        { "SELECT db1.base.x FROM db1.base JOIN db2.base ON db1.base.x < db2.base.x", Arrays.asList(1, 1, 2) },
+
+        { "SELECT db2.base.x FROM db1.base JOIN db2.base ON db1.base.x < db2.base.x", Arrays.asList(2, 3, 3) },
+
+        { "SELECT oh.db2.base.x FROM oh.db1.base JOIN oh.db2.base ON oh.db1.base.x < oh.db2.base.x", Arrays.asList(2, 3,
+            3) },
+
+        // control: the same join through aliases
+        { "SELECT b.x FROM db1.base a JOIN db2.base b ON a.x < b.x", Arrays.asList(2, 3, 3) } };
+  }
+
+  /**
+   * Two same-named relations in one FROM clause stay distinct. Executed over db1.base {1, 2} and db2.base {2, 3}, the
+   * non-equi join keeps the pairs (1,2), (1,3) and (2,3), so the result shows both which side each join key binds to
+   * and which side is projected.
+   */
+  @Test(dataProvider = "sameNameJoins")
+  public void testSameNameJoinInputsStayDistinct(String sql, List<Integer> expected) throws Exception {
+    CoralObjectId second = id("oh", "db2", "base");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, table(BASE, "x:int")).put(second, table(second, "x:int"));
+    String trino = translate(provider, localView(ROOT, sql, struct("x:int")),
+        mapping(BASE, id("trino", "db1", "base"), second, id("trino", "db2", "base"))).getSql();
+
+    Map<List<String>, List<Integer>> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "base"), Arrays.asList(1, 2));
+    tables.put(Arrays.asList("trino", "db2", "base"), Arrays.asList(2, 3));
+    List<Integer> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.run(trino, tables)) {
+      actual.add((Integer) row.get(0));
+    }
+    Collections.sort(actual);
+    assertEquals(actual, expected, trino);
+  }
 }
