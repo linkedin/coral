@@ -2052,6 +2052,99 @@ public class NativeViewExpansionTest {
     }
   }
 
+  /** A provider whose catalog listing fails with a sentinel, counting each attempt. */
+  private static final class CatalogListingSentinel extends NativeViewTestCatalog {
+    private final IllegalStateException sentinel = new IllegalStateException("sentinel: catalog listing");
+    private int listings;
+
+    @Override
+    public List<String> getCatalogNames() {
+      listings++;
+      throw sentinel;
+    }
+  }
+
+  private static final CoralObjectId LAZY_BASE = id("oh", "db1", "base");
+  private static final CoralObjectId LAZY_INNER = id("oh", "db1", "inner_t");
+
+  @DataProvider(name = "lexicalReferencesWithoutCatalogs")
+  public Object[][] lexicalReferencesWithoutCatalogs() {
+    String correlated = "(?s).*=\\(\\$0, \\$cor\\d+\\.payload\\.id\\).*";
+    return new Object[][] {
+        // an alias whose reference is as long as a catalog-qualified path
+        { "SELECT t.payload.id AS v FROM base AS t", null },
+
+        { "SELECT t.payload.n.id AS v FROM base AS t", null },
+
+        // a struct column of an unaliased input, short and long
+        { "SELECT payload.id AS v FROM base", null }, { "SELECT payload.n.id AS v FROM base", null },
+
+        // an inner frame with only an alias, referring to the enclosing alias
+        { "SELECT t.payload.id AS v FROM base AS t WHERE EXISTS (SELECT 1 FROM inner_t AS i WHERE i.k = t.payload.id)", correlated } };
+  }
+
+  /**
+   * A reference that a lexical alias or column owns is bound without asking the provider for its catalogs, however
+   * long it is: with catalog listing failing, the view expands to the declared base and lists no catalog.
+   */
+  @Test(dataProvider = "lexicalReferencesWithoutCatalogs")
+  public void testLexicalReferenceDoesNotListCatalogs(String sql, String correlation) throws Exception {
+    CatalogListingSentinel provider = new CatalogListingSentinel();
+    provider.put(LAZY_BASE, table(LAZY_BASE, "payload:struct<id:int,n:struct<id:int>>")).put(LAZY_INNER,
+        table(LAZY_INNER, "k:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:int")))) {
+      RelNode rel = request.expand();
+      String plan = RelOptUtil.toString(rel);
+      List<CoralObjectId> scans = scanIds(request, rel);
+      assertEquals(scans.get(0), LAZY_BASE, plan);
+      assertEquals(scans.size(), correlation == null ? 1 : 2, plan);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, plan);
+      if (correlation != null) {
+        assertTrue(plan.matches(correlation), plan);
+      }
+    }
+    assertEquals(provider.listings, 0, sql);
+    assertEquals(provider.reads(LAZY_BASE), 1, sql);
+    assertEquals(provider.totalReads(), correlation == null ? 1 : 2, sql);
+  }
+
+  /** A missing field under a lexical alias is invalid SQL, decided without listing catalogs. */
+  @Test
+  public void testMissingFieldUnderALexicalAliasDoesNotListCatalogs() {
+    CatalogListingSentinel provider = new CatalogListingSentinel();
+    provider.put(LAZY_BASE, table(LAZY_BASE, "payload:struct<id:int,n:struct<id:int>>"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root,
+        localView(root, "SELECT t.payload.missing AS v FROM base AS t", struct("v:int")))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, INVALID_SQL, EXPAND, root);
+      for (Throwable t = e; t != null; t = t.getCause()) {
+        assertNotSame(t, provider.sentinel);
+      }
+    }
+    assertEquals(provider.listings, 0);
+  }
+
+  /** Control: a genuine physical qualifier needs catalog recognition, and its failure keeps the provider's cause. */
+  @Test
+  public void testPhysicalQualifierCatalogListingFailureKeepsItsCause() {
+    CatalogListingSentinel provider = new CatalogListingSentinel();
+    provider.put(LAZY_BASE, table(LAZY_BASE, "payload:struct<id:int,n:struct<id:int>>"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root,
+        localView(root, "SELECT db1.base.payload.id AS v FROM base", struct("v:int")))) {
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, PROVIDER_FAILURE, LOOKUP, root);
+      assertSame(e.getCause(), provider.sentinel);
+    }
+    assertTrue(provider.listings > 0);
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
