@@ -7,7 +7,9 @@ package com.linkedin.coral.spark;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
@@ -18,6 +20,7 @@ import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
@@ -57,6 +60,13 @@ public class NativeViewSparkExecutionTest {
     spark.sql(
         "CREATE TABLE db.profiles (id INT, info STRUCT<a: INT, b: STRING, c: DOUBLE>, added STRING) USING parquet");
     spark.sql("INSERT INTO db.profiles VALUES (1, named_struct('a', 1, 'b', 'bee', 'c', 2.5D), 'extra')");
+    // Two tables with the same name in different namespaces; tag marks the side of each row.
+    spark.sql("CREATE DATABASE db1");
+    spark.sql("CREATE DATABASE db2");
+    spark.sql("CREATE TABLE db1.base (x INT, tag STRING) USING parquet");
+    spark.sql("INSERT INTO db1.base VALUES (1, 'l1'), (2, 'l2')");
+    spark.sql("CREATE TABLE db2.base (x INT, tag STRING) USING parquet");
+    spark.sql("INSERT INTO db2.base VALUES (2, 'r2'), (3, 'r3')");
   }
 
   @AfterClass(alwaysRun = true)
@@ -136,5 +146,52 @@ public class NativeViewSparkExecutionTest {
   public void testParentFieldReadsThroughOlderChildReturnTheRightValues() {
     assertEquals(runNested("SELECT info.c AS c FROM child", "c:double").get(0).getDouble(0), 2.5);
     assertEquals(runNested("SELECT info.b AS b FROM child", "b:string").get(0).getString(0), "bee");
+  }
+
+  @DataProvider(name = "sameNameJoins")
+  public Object[][] sameNameJoins() {
+    return new Object[][] {
+        // both join inputs are named base; the qualifiers select each side
+        { "SELECT db1.base.tag FROM db1.base JOIN db2.base ON db1.base.x < db2.base.x", "tag:string", Arrays
+            .asList("l1", "l1", "l2") },
+
+        { "SELECT db2.base.tag FROM db1.base JOIN db2.base ON db1.base.x < db2.base.x", "tag:string", Arrays
+            .asList("r2", "r3", "r3") },
+
+        // a qualified star of one side
+        { "SELECT db2.base.* FROM db1.base JOIN db2.base ON db1.base.x < db2.base.x", "x:int;tag:string", Arrays
+            .asList("2,r2", "3,r3", "3,r3") },
+
+        // control: the same join through aliases
+        { "SELECT b.tag FROM db1.base a JOIN db2.base b ON a.x < b.x", "tag:string", Arrays.asList("r2", "r3",
+            "r3") } };
+  }
+
+  /**
+   * Two same-named relations in one FROM clause stay distinct in emitted Spark SQL. Executed over db1.base x {1, 2}
+   * and db2.base x {2, 3}, the non-equi join keeps the pairs (1,2), (1,3) and (2,3); the side-specific tags show which
+   * side each join key binds to and which side is projected.
+   */
+  @Test(dataProvider = "sameNameJoins")
+  public void testSameNameJoinInputsStayDistinct(String rootSql, String stored, List<String> expected) {
+    CoralObjectId root = id("oh", "db1", "root");
+    CoralObjectId first = id("oh", "db1", "base");
+    CoralObjectId second = id("oh", "db2", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(first, table(first, "x:int", "tag:string"))
+        .put(second, table(second, "x:int", "tag:string"));
+    String sql;
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, rootSql, struct(stored.split(";"))))) {
+      sql = CoralSpark.expandNativeView(request,
+          source -> Optional.of(CoralObjectId.of("spark_catalog", source.getNamespace(), source.getName())),
+          Optional.empty()).getSql();
+    }
+
+    List<String> actual = new ArrayList<>();
+    for (Row row : spark.sql(sql).collectAsList()) {
+      actual.add(row.mkString(","));
+    }
+    Collections.sort(actual);
+    assertEquals(actual, expected, sql);
   }
 }

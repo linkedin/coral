@@ -456,7 +456,11 @@ public class NativeViewExpansionTest {
 
         { "SELECT oh.db1.BASE.* FROM oh.db1.BASE", id("oh", "db1", "BASE"), "x:string" },
 
-        { "SELECT oh.db1.base.x FROM oh.db1.base", id("oh", "db1", "base"), "x:int" } };
+        { "SELECT oh.db1.base.x FROM oh.db1.base", id("oh", "db1", "base"), "x:int" },
+
+        { "SELECT oh.DB1.base.* FROM oh.DB1.base", id("oh", "DB1", "base"), "x:string" },
+
+        { "SELECT oh.db1.BASE.x FROM oh.db1.BASE", id("oh", "db1", "BASE"), "x:string" } };
   }
 
   /** Control: an exactly spelled qualifier binds its own relation among case-distinct namespaces and tables. */
@@ -500,6 +504,66 @@ public class NativeViewExpansionTest {
     assertEquals(provider.reads(named), 0, sql);
   }
 
+  @DataProvider(name = "ambiguousCaseFoldedIds")
+  public Object[][] ambiguousCaseFoldedIds() {
+    return new Object[][] { { "SELECT x FROM oh.Db1.base", null },
+
+        { "SELECT oh.Db1.base.x FROM oh.db1.base", id("oh", "DB1", "base") },
+
+        { "SELECT oh.Db1.base.* FROM oh.db1.base", id("oh", "DB1", "base") },
+
+        // BaSe matches the distinct tables base and BASE
+        { "SELECT oh.db1.BaSe.x FROM oh.db1.base", id("oh", "db1", "BASE") } };
+  }
+
+  /**
+   * Db1 matches neither namespace exactly and both db1 and DB1 case-insensitively (as BaSe does both tables), so it is
+   * ambiguous even when only one candidate is in FROM: it fails rather than picking one, and no other candidate is read.
+   */
+  @Test(dataProvider = "ambiguousCaseFoldedIds")
+  public void testAmbiguousCaseFoldedNameFails(String sql, CoralObjectId outOfScope) throws Exception {
+    NativeViewTestCatalog provider = providerWithCaseDistinctIds();
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+    if (outOfScope != null) {
+      assertEquals(provider.reads(outOfScope), 0, sql);
+    } else {
+      assertEquals(provider.totalReads(), 0, sql);
+    }
+  }
+
+  @DataProvider(name = "sameNameEquiJoinSides")
+  public Object[][] sameNameEquiJoinSides() {
+    return new Object[][] { { "SELECT db1.base.v FROM db1.base JOIN db2.base ON db1.base.x = db2.base.x", "v:int", SqlTypeName.INTEGER },
+
+        { "SELECT db2.base.v FROM db1.base JOIN db2.base ON db1.base.x = db2.base.x", "v:string", SqlTypeName.VARCHAR },
+
+        // control: explicit aliases
+        { "SELECT b.v FROM db1.base a JOIN db2.base b ON a.x = b.x", "v:string", SqlTypeName.VARCHAR } };
+  }
+
+  /** In an equi-join of two same-named relations, a qualified column selects its own side, shown by its type. */
+  @Test(dataProvider = "sameNameEquiJoinSides")
+  public void testSameNameEquiJoinQualifierSelectsItsSide(String sql, String stored, SqlTypeName expected)
+      throws Exception {
+    CoralObjectId first = id("oh", "db1", "base");
+    CoralObjectId second = id("oh", "db2", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(first, table(first, "x:int", "v:int")).put(second,
+        table(second, "x:int", "v:string"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct(stored)))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Arrays.asList(first, second), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), expected, sql);
+    }
+  }
+
   @DataProvider(name = "catalogLikeColumns")
   public Object[][] catalogLikeColumns() {
     return new Object[][] {
@@ -532,15 +596,26 @@ public class NativeViewExpansionTest {
     assertEquals(provider.reads(catalogPath), 0, sql);
   }
 
-  /** Two same-named relations in one FROM clause leave a bare table-name qualifier ambiguous. */
-  @Test
-  public void testBareQualifierOverSameNamedJoinInputsIsAmbiguous() throws Exception {
+  @DataProvider(name = "bareSameNameQualifiers")
+  public Object[][] bareSameNameQualifiers() {
+    return new Object[][] {
+        // only the second input has y, so dropping the qualifier would bind it unambiguously
+        { "SELECT base.y FROM db1.base JOIN db2.base ON db1.base.x < db2.base.x" },
+
+        { "SELECT base.* FROM db1.base JOIN db2.base ON db1.base.x < db2.base.x" } };
+  }
+
+  /**
+   * Two same-named relations in one FROM clause leave a bare table-name qualifier ambiguous, even for a field that
+   * only one of them has.
+   */
+  @Test(dataProvider = "bareSameNameQualifiers")
+  public void testBareQualifierOverSameNamedJoinInputsIsAmbiguous(String sql) throws Exception {
     CoralObjectId first = id("oh", "db1", "base");
     CoralObjectId second = id("oh", "db2", "base");
     NativeViewTestCatalog provider =
-        new NativeViewTestCatalog().put(first, table(first, "x:int")).put(second, table(second, "x:int"));
+        new NativeViewTestCatalog().put(first, table(first, "x:int")).put(second, table(second, "x:int", "y:int"));
     CoralObjectId root = id("oh", "db1", "root");
-    String sql = "SELECT base.x FROM db1.base JOIN db2.base ON db1.base.x < db2.base.x";
 
     try (NativeViewResolution request =
         NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {

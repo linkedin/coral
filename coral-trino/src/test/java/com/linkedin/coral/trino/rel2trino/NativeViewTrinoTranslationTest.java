@@ -539,6 +539,9 @@ public class NativeViewTrinoTranslationTest {
         { "SELECT oh.db2.base.x FROM oh.db1.base JOIN oh.db2.base ON oh.db1.base.x < oh.db2.base.x", Arrays.asList(2, 3,
             3) },
 
+        // a qualified star of one side
+        { "SELECT db2.base.* FROM db1.base JOIN db2.base ON db1.base.x < db2.base.x", Arrays.asList(2, 3, 3) },
+
         // control: the same join through aliases
         { "SELECT b.x FROM db1.base a JOIN db2.base b ON a.x < b.x", Arrays.asList(2, 3, 3) } };
   }
