@@ -25,6 +25,7 @@ import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.SqlSelect;
+import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.util.SqlShuttle;
 import org.apache.calcite.sql.validate.DelegatingScope;
 import org.apache.calcite.sql.validate.ListScope;
@@ -176,6 +177,11 @@ final class NativeSqlValidator extends HiveSqlValidator {
    * Only a reference that the frame claims in none of these ways is considered in the enclosing frame.
    */
   private SqlNode bindIdentifier(SqlIdentifier identifier, SqlValidatorScope sqlScope) {
+    if (identifier instanceof BoundIdentifier) {
+      // Already bound to its occurrence by this validator: the name is that occurrence's registered alias and the
+      // rest a field path. It is not looked up again, in this frame or any other, and no provider is asked about it.
+      return identifier;
+    }
     List<String> names = identifier.names;
     boolean star = identifier.isStar();
     int parts = star ? names.size() - 1 : names.size();
@@ -227,7 +233,7 @@ final class NativeSqlValidator extends HiveSqlValidator {
         List<String> lexical = new ArrayList<>();
         lexical.add(owners.get(0));
         lexical.addAll(names);
-        return new SqlIdentifier(ImmutableList.copyOf(lexical), null, identifier.getParserPosition(), null);
+        return new BoundIdentifier(ImmutableList.copyOf(lexical), identifier.getParserPosition());
       }
       if (!physicalPath) {
         continue;
@@ -272,7 +278,7 @@ final class NativeSqlValidator extends HiveSqlValidator {
           List<String> bound = new ArrayList<>();
           bound.add(match.alias);
           bound.addAll(names.subList(length, names.size()));
-          return new SqlIdentifier(ImmutableList.copyOf(bound), null, identifier.getParserPosition(), null);
+          return new BoundIdentifier(ImmutableList.copyOf(bound), identifier.getParserPosition());
         }
       }
     }
@@ -289,7 +295,7 @@ final class NativeSqlValidator extends HiveSqlValidator {
     }
     List<String> names = new ArrayList<>(identifier.names);
     names.set(0, first);
-    return new SqlIdentifier(ImmutableList.copyOf(names), null, identifier.getParserPosition(), null);
+    return new BoundIdentifier(ImmutableList.copyOf(names), identifier.getParserPosition());
   }
 
   private CalciteContextException notFound(SqlIdentifier identifier) {
@@ -330,5 +336,25 @@ final class NativeSqlValidator extends HiveSqlValidator {
     // The input is judged by identity: a scope may answer for an input of the scope it was registered beside.
     return resolved.count() == 1 && frame.getChildren().contains(resolved.only().namespace)
         && scope.relationOf(declarationOf(resolved.only().namespace)) == null;
+  }
+
+  /**
+   * A reference that this validator has bound to an input: its first name is the alias the input is registered under
+   * and the rest is the field path. The mark survives the copies Calcite makes of it.
+   */
+  private static final class BoundIdentifier extends SqlIdentifier {
+    BoundIdentifier(List<String> names, SqlParserPos pos) {
+      super(names, null, pos, null);
+    }
+
+    @Override
+    public SqlIdentifier clone(SqlParserPos pos) {
+      return new BoundIdentifier(names, pos);
+    }
+
+    @Override
+    public SqlIdentifier getComponent(int ordinal) {
+      return super.getComponent(ordinal);
+    }
   }
 }
