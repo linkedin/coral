@@ -8,6 +8,7 @@ package com.linkedin.coral.spark.dialect;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 import com.google.common.collect.ImmutableList;
 
@@ -42,7 +43,17 @@ public class SparkSqlDialect extends SqlDialect {
       .withNullCollation(NullCollation.LOW).withUnquotedCasing(Casing.UNCHANGED).withQuotedCasing(Casing.UNCHANGED)
       .withCaseSensitive(false).withIdentifierQuoteString("`");
 
-  public static final SparkSqlDialect INSTANCE = new SparkSqlDialect(DEFAULT_CONTEXT);
+  public static final SparkSqlDialect INSTANCE = new SparkSqlDialect(DEFAULT_CONTEXT, false);
+
+  /**
+   * The dialect for the final render of a native view. It is {@link #INSTANCE} in every respect, but also quotes any
+   * identifier that is not a plain name, so that names a view stores or a target supplies, such as one containing
+   * {@code $}, a space, a dot or a backtick, or starting with a digit, are valid Spark SQL that decodes to the exact name.
+   */
+  public static final SparkSqlDialect NATIVE_INSTANCE = new SparkSqlDialect(DEFAULT_CONTEXT, true);
+
+  // A name Spark reads back unchanged without delimiters; digit-leading names compete with numeric tokens.
+  private static final Pattern BARE_IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
   private static final List<String> RESERVED_KEYWORDS = ImmutableList.copyOf(
       Arrays.asList("ALL", "ALTER", "AND", "ARRAY", "AS", "AUTHORIZATION", "BETWEEN", "BIGINT", "BINARY", "BOOLEAN",
@@ -57,8 +68,11 @@ public class SparkSqlDialect extends SqlDialect {
           "TIMESTAMP", "TO", "TRANSFORM", "TRIGGER", "TRUE", "TRUNCATE", "UNBOUNDED", "UNION", "UNIQUEJOIN", "UPDATE",
           "USER", "USING", "UTC_TMESTAMP", "VALUES", "VARCHAR", "WHEN", "WHERE", "WINDOW", "WITH"));
 
-  private SparkSqlDialect(Context context) {
+  private final boolean quoteNonBareIdentifiers;
+
+  private SparkSqlDialect(Context context, boolean quoteNonBareIdentifiers) {
     super(context);
+    this.quoteNonBareIdentifiers = quoteNonBareIdentifiers;
   }
 
   /**
@@ -156,7 +170,8 @@ public class SparkSqlDialect extends SqlDialect {
 
   @Override
   protected boolean identifierNeedsQuote(String val) {
-    return RESERVED_KEYWORDS.contains(val.toUpperCase(Locale.ROOT));
+    return RESERVED_KEYWORDS.contains(val.toUpperCase(Locale.ROOT))
+        || quoteNonBareIdentifiers && !BARE_IDENTIFIER.matcher(val).matches();
   }
 
   @Override

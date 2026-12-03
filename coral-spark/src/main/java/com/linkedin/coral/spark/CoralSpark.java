@@ -273,7 +273,7 @@ public class CoralSpark {
       }
     }
     List<SparkUDFInfo> udfs = new ArrayList<>(byRegistrationKey.values());
-    return new SparkViewExpansion(constructSparkSQL(mapped), udfs);
+    return new SparkViewExpansion(mapped.toSqlString(SparkSqlDialect.NATIVE_INSTANCE).getSql(), udfs);
   }
 
   private static NativeViewResolutionException emissionFailure(Throwable failure, CoralObjectId rootId) {
