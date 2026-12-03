@@ -537,4 +537,12 @@ public class NativeViewSparkExpansionTest {
     assertNotEquals(syntheticUdf(Arrays.asList(SECOND_URI, FIRST_URI)), returned);
     assertTrue(ordinary.toString().contains(MARKER), ordinary.toString());
   }
+
+  /** A directly constructed requirement with no artifact list still formats it as null, as before. */
+  @Test
+  public void testDirectRequirementWithoutArtifactListFormatsNull() {
+    SparkUDFInfo direct = new SparkUDFInfo("fixture.Example", "no_uris", null, SparkUDFInfo.UDFTYPE.HIVE_CUSTOM_UDF);
+
+    assertTrue(direct.toString().contains("artifactoryUrls='null'"), direct.toString());
+  }
 }
