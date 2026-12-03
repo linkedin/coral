@@ -1063,17 +1063,26 @@ public class NativeViewAvroSchemaTest {
 
   /**
    * Strict inference over two Hive tables whose partner records share a namespace infers a UNION ALL from the partners'
-   * INT X, whether the arms label x differently or alike.
+   * INT X, keeping the left arm's doc and default, whether the arms label x differently or alike.
    */
   @Test(dataProvider = "unionArmLabels")
   public void testStrictUnionOfHivePartnersWithDifferentLabels(String sql) throws Exception {
-    NativeViewTestCatalog provider =
-        new NativeViewTestCatalog().put(BASE, hiveIntTable("base", Collections.singletonList("x"), "X")).put(SECOND_T,
-            hiveIntTable("second_t", Collections.singletonList("x"), "X"));
+    Table right = hiveTable(new HashMap<>(),
+        literal(AVRO_LITERAL, "{\"type\":\"record\",\"name\":\"base\",\"namespace\":\"db1\",\"fields\":"
+            + "[{\"name\":\"X\",\"type\":\"int\",\"default\":9,\"doc\":\"right doc\"}]}"),
+        false);
+    right.setTableName("second_t");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog()
+        .put(BASE, hiveIntTable("base", Collections.singletonList("x"), "X")).put(SECOND_T, new HiveTable(right));
+
     Schema schema = inferFromCapture(provider, localView(ROOT, sql, struct("stored_v:int")), true);
 
     assertEquals(fieldNames(schema), Collections.singletonList("stored_v"), schema.toString());
-    assertEquals(nonNull(schema.getField("stored_v").schema()).getType(), Schema.Type.INT, schema.toString());
+    // the left arm's required INT X, with its doc and default
+    Schema.Field v = schema.getField("stored_v");
+    assertEquals(v.schema().getType(), Schema.Type.INT, schema.toString());
+    assertEquals(v.doc(), "X doc", schema.toString());
+    assertEquals(v.defaultVal(), 0, schema.toString());
     assertEquals(provider.totalReads(), 2);
   }
 
@@ -1095,6 +1104,7 @@ public class NativeViewAvroSchemaTest {
     assertFailure(
         expectNativeFailure(() -> inferFromCapture(provider, localView(ROOT, sql, struct("stored_v:int")), true)),
         INFERENCE, INFER, ROOT);
+    assertEquals(provider.totalReads(), 2);
   }
 
   @DataProvider(name = "strictModes")
