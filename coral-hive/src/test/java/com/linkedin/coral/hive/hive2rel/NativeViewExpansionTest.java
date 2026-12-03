@@ -1995,8 +1995,8 @@ public class NativeViewExpansionTest {
   }
 
   /**
-   * Stored output names that are equal, exactly or ignoring case, are invalid metadata of the captured root, before
-   * anything else is read, whether the view is a NativeCoralView or another object with a native definition.
+   * Stored output names that are equal, exactly or ignoring case, are invalid metadata of the captured root, reported at
+   * the later ordinal with no cause, before anything else is read, whether the view is a NativeCoralView or another object with a native definition.
    */
   @Test(dataProvider = "duplicateStoredNames")
   public void testDuplicateStoredNamesOfTheRootAreInvalidMetadata(StructType stored, boolean generic) {
@@ -2007,6 +2007,8 @@ public class NativeViewExpansionTest {
     NativeViewResolutionException e = expectNativeFailure(
         () -> NativeViewResolution.open(provider, root, generic ? new DefinitionOnlyView(view) : view).close());
     assertFailure(e, INVALID_METADATA, OPEN, root);
+    assertTrue(e.getMessage().contains("stored column 1"), e.getMessage());
+    assertNull(e.getCause());
     assertEquals(provider.totalReads(), 0);
   }
 
@@ -2020,7 +2022,10 @@ public class NativeViewExpansionTest {
 
     try (NativeViewResolution request =
         NativeViewResolution.open(provider, root, localView(root, "SELECT a FROM child", struct("a:int")))) {
-      assertFailure(expectNativeFailure(request::expand), INVALID_METADATA, LOOKUP, root, STORED_CHILD);
+      NativeViewResolutionException e = expectNativeFailure(request::expand);
+      assertFailure(e, INVALID_METADATA, LOOKUP, root, STORED_CHILD);
+      assertTrue(e.getMessage().contains("stored column 1"), e.getMessage());
+      assertNull(e.getCause());
     }
     assertEquals(provider.reads(STORED_BASE), 0);
   }

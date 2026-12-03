@@ -1235,6 +1235,19 @@ public class NativeViewAvroSchemaTest {
     }
   }
 
+  /** Distinct mixed-case stored names are inferred exactly, in order, with their own types, without lowercasing. */
+  @Test
+  public void testMixedCaseStoredNamesAreInferredExactly() {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int", "y:string"));
+
+    Schema schema =
+        infer(provider, localView(ROOT, "SELECT x, y FROM base", struct("lower:int", "UPPER:string")), false, false);
+
+    assertEquals(fieldNames(schema), Arrays.asList("lower", "UPPER"), schema.toString());
+    assertEquals(nonNull(schema.getField("lower").schema()).getType(), Schema.Type.INT, schema.toString());
+    assertEquals(nonNull(schema.getField("UPPER").schema()).getType(), Schema.Type.STRING, schema.toString());
+  }
+
   @Test
   public void testInferenceUsesCapturesOnly() {
     NativeViewTestCatalog provider = provider("x:int");
