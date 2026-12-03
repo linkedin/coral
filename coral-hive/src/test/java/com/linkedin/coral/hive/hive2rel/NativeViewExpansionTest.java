@@ -980,7 +980,10 @@ public class NativeViewExpansionTest {
         // the second branch names db1.base, which only the first branch reads
         { "SELECT db1.base.x FROM db1.base UNION ALL SELECT db1.base.x FROM db2.base", null },
 
-        { "SELECT b.x FROM (SELECT db1.base.x FROM db1.base) a JOIN (SELECT db1.base.x FROM db2.base) b ON TRUE", null } };
+        { "SELECT b.x FROM (SELECT db1.base.x FROM db1.base) a JOIN (SELECT db1.base.x FROM db2.base) b ON TRUE", null },
+
+        // the same with a qualified star
+        { "SELECT b.x FROM (SELECT db1.base.x FROM db1.base) a JOIN (SELECT db1.base.* FROM db2.base) b ON TRUE", null } };
   }
 
   /**
@@ -1042,6 +1045,84 @@ public class NativeViewExpansionTest {
       assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
     }
     assertEquals(missingListings, Collections.emptyList(), sql);
+  }
+
+  @DataProvider(name = "derivedAliasNamedLikeAPhysicalRelation")
+  public Object[][] derivedAliasNamedLikeAPhysicalRelation() {
+    String cte = "WITH c AS (SELECT x FROM oh.db1.base) ";
+    return new Object[][] { { cte + "SELECT oh.db1.base.x FROM c AS base", false },
+
+        // control: the derived alias itself
+        { cte + "SELECT base.x FROM c AS base", true } };
+  }
+
+  /**
+   * A derived input aliased base is not the physical relation oh.db1.base declared inside the CTE, so a physical
+   * qualifier does not bind to it; the derived alias itself does.
+   */
+  @Test(dataProvider = "derivedAliasNamedLikeAPhysicalRelation")
+  public void testDerivedAliasIsNotAPhysicalBinder(String sql, boolean binds) throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      if (binds) {
+        RelNode rel = request.expand();
+        assertEquals(scanIds(request, rel), Collections.singletonList(base), sql);
+        assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+      } else {
+        assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+      }
+    }
+  }
+
+  /**
+   * Array-index type derivation revalidates each sibling branch in its own scope: each branch's qualified array binds
+   * to its own relation, shown by the element types.
+   */
+  @Test
+  public void testArrayIndexTypeDerivationInSiblingBranches() throws Exception {
+    CoralObjectId first = id("oh", "db1", "base");
+    CoralObjectId second = id("oh", "db2", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(first, table(first, "arr:array<int>")).put(second,
+        table(second, "arr:array<string>"));
+    CoralObjectId root = id("oh", "db1", "root");
+    String sql = "SELECT a.v, b.w FROM (SELECT db1.base.arr[0] AS v FROM db1.base) a "
+        + "JOIN (SELECT db2.base.arr[0] AS w FROM db2.base) b ON TRUE";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:int", "w:string")))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Arrays.asList(first, second), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+      assertEquals(rel.getRowType().getFieldList().get(1).getType().getSqlTypeName(), SqlTypeName.VARCHAR, sql);
+    }
+  }
+
+  /** A FROM relation in a missing namespace is not found, and the missing namespace's tables are not listed. */
+  @Test
+  public void testMissingFromNamespaceIsNotListed() throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    List<List<String>> missingListings = new ArrayList<>();
+    NativeViewTestCatalog provider = new NativeViewTestCatalog() {
+      @Override
+      public List<String> getTableNames(String catalog, List<String> namespace) {
+        if (!getNamespaces(catalog).contains(namespace)) {
+          missingListings.add(namespace);
+          throw new IllegalStateException("no such namespace: " + catalog + "." + namespace);
+        }
+        return super.getTableNames(catalog, namespace);
+      }
+    }.put(base, table(base, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, "SELECT x FROM oh.nope.t", struct("x:int")))) {
+      assertFailure(expectNativeFailure(request::expand), NOT_FOUND, LOOKUP, root, id("oh", "nope", "t"));
+    }
+    assertEquals(missingListings, Collections.emptyList());
   }
 
   /** A quoted name containing a dot is one component, not a namespace separator. */

@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 
@@ -70,6 +71,9 @@ public class NativeViewSparkExecutionTest {
     // Nonempty, empty and null arrays for OUTER explode.
     spark.sql("CREATE TABLE db1.lists (id INT, arr ARRAY<INT>) USING parquet");
     spark.sql("INSERT INTO db1.lists VALUES (1, array(10, 20)), (2, CAST(array() AS ARRAY<INT>)), (3, NULL)");
+    // The target of a canonicalized relation, under yet another name.
+    spark.sql("CREATE TABLE db1.renamed (x INT) USING parquet");
+    spark.sql("INSERT INTO db1.renamed VALUES (7), (8)");
   }
 
   @AfterClass(alwaysRun = true)
@@ -229,5 +233,45 @@ public class NativeViewSparkExecutionTest {
     }
     Collections.sort(actual);
     assertEquals(actual, Arrays.asList("1,10", "1,20", "2,null", "3,null"), sql);
+  }
+
+  @DataProvider(name = "canonicalAliasRenderings")
+  public Object[][] canonicalAliasRenderings() {
+    return new Object[][] { { "SELECT base_alias.x FROM base_alias" }, { "SELECT base_alias.* FROM base_alias" },
+
+        { "SELECT db1.base.x FROM base_alias" },
+
+        // control: an explicit alias
+        { "SELECT b.x FROM base_alias b" } };
+  }
+
+  /**
+   * The provider canonicalizes base_alias to base, which maps to db1.renamed. The emitted Spark SQL reads the target
+   * through a valid qualifier and returns its rows; the mapper sees only the canonical identity.
+   */
+  @Test(dataProvider = "canonicalAliasRenderings")
+  public void testCanonicalAliasRendersAgainstARenamedTarget(String rootSql) {
+    CoralObjectId root = id("oh", "db1", "root");
+    CoralObjectId base = id("oh", "db1", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog()
+        .canonicalizeWith(id -> "base_alias".equals(id.getName()) ? base : id).put(base, table(base, "x:int"));
+    List<CoralObjectId> mapped = new ArrayList<>();
+    String sql;
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, rootSql, struct("x:int")))) {
+      sql = CoralSpark.expandNativeView(request, source -> {
+        mapped.add(source);
+        return Optional.of(id("spark_catalog", "db1", "renamed"));
+      }, Optional.empty()).getSql();
+    }
+
+    assertEquals(new HashSet<>(mapped), Collections.singleton(base), sql);
+    assertEquals(provider.totalReads(), 1, sql);
+    List<Integer> actual = new ArrayList<>();
+    for (Row row : spark.sql(sql).collectAsList()) {
+      actual.add(row.getInt(0));
+    }
+    Collections.sort(actual);
+    assertEquals(actual, Arrays.asList(7, 8), sql);
   }
 }

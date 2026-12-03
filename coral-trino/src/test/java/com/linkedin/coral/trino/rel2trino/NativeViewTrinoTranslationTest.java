@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -725,6 +726,70 @@ public class NativeViewTrinoTranslationTest {
     String trino = translate(provider, localView(ROOT, sql, struct("v:string")),
         mapping(BASE, id("trino", "db1", "base"), other, id("trino", "db1", "other"))).getSql();
 
+    assertEquals(provider.reads(BASE), 1, trino);
+    assertEquals(provider.totalReads(), sql.contains("db1.other") ? 2 : 1, trino);
     assertTrue(trino.matches("(?s).*CAST\\([^()]*\"s\"\\.\"x\" AS VARCHAR.*"), trino);
+  }
+
+  /**
+   * Sibling subqueries each name their own same-named relation. Executed over db1.base {1, 2} and db2.base {3, 4}, the
+   * cross product pairs each a from db1 with each b from db2.
+   */
+  @Test
+  public void testSiblingsNamingTheirOwnRelationsStayDistinct() throws Exception {
+    CoralObjectId second = id("oh", "db2", "base");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, table(BASE, "x:int")).put(second, table(second, "x:int"));
+    String sql = "SELECT a.x AS a, b.x AS b FROM (SELECT db1.base.x FROM db1.base) a "
+        + "JOIN (SELECT db2.base.x FROM db2.base) b ON TRUE";
+    String trino = translate(provider, localView(ROOT, sql, struct("a:int", "b:int")),
+        mapping(BASE, id("trino", "db1", "base"), second, id("trino", "db2", "base"))).getSql();
+
+    Map<List<String>, List<Integer>> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "base"), Arrays.asList(1, 2));
+    tables.put(Arrays.asList("trino", "db2", "base"), Arrays.asList(3, 4));
+    List<String> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.run(trino, tables)) {
+      actual.add(row.get(0) + "," + row.get(1));
+    }
+    Collections.sort(actual);
+    assertEquals(actual, Arrays.asList("1,3", "1,4", "2,3", "2,4"), trino);
+  }
+
+  @DataProvider(name = "canonicalAliasRenderings")
+  public Object[][] canonicalAliasRenderings() {
+    return new Object[][] { { "SELECT base_alias.x FROM base_alias" }, { "SELECT base_alias.* FROM base_alias" },
+
+        { "SELECT db1.base.x FROM base_alias" },
+
+        // control: an explicit alias
+        { "SELECT b.x FROM base_alias b" } };
+  }
+
+  /**
+   * The provider canonicalizes base_alias to base, which maps to a target with yet another basename. The emitted SQL
+   * reads the target through a valid qualifier: executed, it returns the target's rows, and the mapper sees only the
+   * canonical identity.
+   */
+  @Test(dataProvider = "canonicalAliasRenderings")
+  public void testCanonicalAliasRendersAgainstARenamedTarget(String sql) throws Exception {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog()
+        .canonicalizeWith(id -> "base_alias".equals(id.getName()) ? BASE : id).put(BASE, table(BASE, "x:int"));
+    List<CoralObjectId> mapped = new ArrayList<>();
+    String trino = translate(provider, localView(ROOT, sql, struct("x:int")), source -> {
+      mapped.add(source);
+      return Optional.of(id("trino", "db1", "renamed"));
+    }).getSql();
+
+    assertEquals(new HashSet<>(mapped), Collections.singleton(BASE), trino);
+    assertEquals(provider.totalReads(), 1, trino);
+    Map<List<String>, List<Integer>> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "renamed"), Arrays.asList(7, 8));
+    List<Integer> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.run(trino, tables)) {
+      actual.add((Integer) row.get(0));
+    }
+    Collections.sort(actual);
+    assertEquals(actual, Arrays.asList(7, 8), trino);
   }
 }
