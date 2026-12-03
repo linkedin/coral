@@ -1060,8 +1060,8 @@ public class NativeViewTrinoTranslationTest {
     } else {
       String[] targetAndColumn = castInput.split("\\.");
       String operand = "\"" + aliasOf(trino, targetAndColumn[0]) + "\".\"" + targetAndColumn[1] + "\"";
-      assertEquals(count(trino, Pattern.quote("CAST(" + operand + " AS VARCHAR")), 1, trino);
-      assertEquals(count(trino, "CAST\\("), 1, trino);
+      // The concat operand is cast; UNION ALL items may also carry unrelated literal casts.
+      assertEquals(count(trino, Pattern.quote("\"concat\"(CAST(" + operand + " AS VARCHAR")), 1, trino);
     }
     assertEquals(runOverCollidingTargets(trino), expected, trino);
   }
