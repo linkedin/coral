@@ -285,13 +285,22 @@ public class NativeViewExpansionTest {
     }
   }
 
-  /** When every occurrence is aliased, the table name is hidden and cannot pick one of the occurrences. */
-  @Test
-  public void testQualifiedStarDoesNotBindToAnAliasedOccurrence() throws Exception {
+  @DataProvider(name = "aliasHiddenQualifiers")
+  public Object[][] aliasHiddenQualifiers() {
+    return new Object[][] { { "SELECT oh.db1.base.* FROM oh.db1.base a JOIN oh.db1.base z ON a.x = z.x" },
+
+        // an explicit alias hides the physical path even when it repeats the table name
+        { "SELECT oh.db1.base.* FROM oh.db1.base AS base" },
+
+        { "SELECT db1.base.x, db1.base.y FROM db1.base AS base" } };
+  }
+
+  /** An aliased occurrence is visible only through its alias; a physical qualifier cannot pick it. */
+  @Test(dataProvider = "aliasHiddenQualifiers")
+  public void testQualifierDoesNotBindToAnAliasedOccurrence(String sql) throws Exception {
     CoralObjectId base = id("oh", "db1", "base");
     NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int", "y:string"));
     CoralObjectId root = id("oh", "db1", "root");
-    String sql = "SELECT oh.db1.base.* FROM oh.db1.base a JOIN oh.db1.base z ON a.x = z.x";
 
     try (NativeViewResolution request =
         NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int", "y:string")))) {
@@ -354,6 +363,116 @@ public class NativeViewExpansionTest {
       RelNode rel = request.expand();
       assertEquals(scanIds(request, rel), Collections.singletonList(expected), sql);
       assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), type, sql);
+    }
+  }
+
+  @DataProvider(name = "exactCatalogQualifiers")
+  public Object[][] exactCatalogQualifiers() {
+    return new Object[][] { { "SELECT OH.db1.base.x FROM OH.db1.base", id("OH", "db1", "base"), "x:int" },
+
+        { "SELECT OH.db1.base.* FROM OH.db1.base", id("OH", "db1", "base"), "x:int" },
+
+        { "SELECT oh.db1.base.x FROM oh.db1.base", id("oh", "db1", "base"), "x:string" },
+
+        { "SELECT oh.db1.base.* FROM oh.db1.base", id("oh", "db1", "base"), "x:string" } };
+  }
+
+  /** With distinct catalogs oh and OH, a catalog-qualified expression binds to the relation of its exact catalog. */
+  @Test(dataProvider = "exactCatalogQualifiers")
+  public void testCatalogQualifiedExpressionBindsTheExactCatalog(String sql, CoralObjectId expected, String column)
+      throws Exception {
+    NativeViewTestCatalog provider = providerWithDistinctCaseCatalogs();
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct(column)))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Collections.singletonList(expected), sql);
+    }
+  }
+
+  @DataProvider(name = "crossCatalogQualifiers")
+  public Object[][] crossCatalogQualifiers() {
+    return new Object[][] { { "SELECT OH.db1.base.x FROM oh.db1.base", id("OH", "db1", "base") },
+
+        { "SELECT OH.db1.base.* FROM oh.db1.base", id("OH", "db1", "base") },
+
+        { "SELECT oh.db1.base.x FROM OH.db1.base", id("oh", "db1", "base") } };
+  }
+
+  /**
+   * A qualifier naming the other exact catalog has no relation in scope. It must not bind to the case-folded one, and
+   * must not load the relation it names.
+   */
+  @Test(dataProvider = "crossCatalogQualifiers")
+  public void testCatalogQualifierDoesNotBindAcrossDistinctCatalogs(String sql, CoralObjectId named) throws Exception {
+    NativeViewTestCatalog provider = providerWithDistinctCaseCatalogs();
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:string")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+    assertEquals(provider.reads(named), 0, sql);
+  }
+
+  @DataProvider(name = "uniqueCaseInsensitiveQualifiers")
+  public Object[][] uniqueCaseInsensitiveQualifiers() {
+    return new Object[][] { { "SELECT OH.db1.base.x FROM oh.db1.base" }, { "SELECT oH.db1.base.* FROM oh.db1.base" } };
+  }
+
+  /** Control: with only catalog oh, a differently cased catalog qualifier falls back to the in-scope relation. */
+  @Test(dataProvider = "uniqueCaseInsensitiveQualifiers")
+  public void testUniqueCaseInsensitiveQualifierBindsTheInScopeRelation(String sql) throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(base), sql);
+    }
+  }
+
+  /** Distinct catalogs oh and OH, each with a base table whose x has a different type. */
+  private static NativeViewTestCatalog providerWithDistinctCaseCatalogs() {
+    CoralObjectId lower = id("oh", "db1", "base");
+    CoralObjectId upper = id("OH", "db1", "base");
+    return new NativeViewTestCatalog().put(lower, table(lower, "x:string")).put(upper, table(upper, "x:int"));
+  }
+
+  @DataProvider(name = "catalogLikeLocalNames")
+  public Object[][] catalogLikeLocalNames() {
+    return new Object[][] {
+        // a table alias matching both distinct catalogs case-insensitively
+        { "SELECT oH.info.x FROM structbase oH" },
+
+        // a table alias matching a catalog exactly
+        { "SELECT OH.info.x FROM structbase OH" },
+
+        // a CTE named like the ambiguous catalog
+        { "WITH oH AS (SELECT info FROM structbase) SELECT oH.info.x FROM oH" },
+
+        // a lateral view alias named like the ambiguous catalog
+        { "SELECT oH.x FROM structbase LATERAL VIEW explode(arr) oH AS x" },
+
+        // controls: an ordinary alias and an unqualified reference
+        { "SELECT z.info.x FROM structbase z" }, { "SELECT info.x FROM structbase" } };
+  }
+
+  /** A visible local name is resolved before any catalog prefix, even when it is spelled like a catalog. */
+  @Test(dataProvider = "catalogLikeLocalNames")
+  public void testLocalNamesBindBeforeCatalogNames(String sql) throws Exception {
+    NativeViewTestCatalog provider = providerWithDistinctCaseCatalogs();
+    CoralObjectId structBase = id("oh", "db1", "structbase");
+    provider.put(structBase, table(structBase, "info:struct<x:int>", "arr:array<int>"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Collections.singletonList(structBase), sql);
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
     }
   }
 

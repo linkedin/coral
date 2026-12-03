@@ -18,6 +18,7 @@ import java.util.function.Function;
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlTypeFamily;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralObjectId;
@@ -492,5 +493,38 @@ public class NativeViewTrinoTranslationTest {
           : ((DereferenceExpression) column.getExpression()).getField().getValue());
     }
     return names;
+  }
+
+  @DataProvider(name = "sameNameCorrelations")
+  public Object[][] sameNameCorrelations() {
+    return new Object[][] {
+        // outer and inner relations are both named base and are told apart only by their namespaces
+        { "SELECT db1.base.x FROM db1.base WHERE EXISTS (SELECT 1 FROM db2.base WHERE db2.base.x = db1.base.x)" },
+
+        { "SELECT oh.db1.base.x FROM oh.db1.base WHERE EXISTS "
+            + "(SELECT 1 FROM oh.db2.base WHERE oh.db2.base.x = oh.db1.base.x)" },
+
+        // control: the same correlation through aliases
+        { "SELECT o.x FROM db1.base o WHERE EXISTS (SELECT 1 FROM db2.base i WHERE i.x = o.x)" } };
+  }
+
+  /**
+   * The inner predicate must stay correlated with the outer relation. The emitted Trino SQL is executed over outer
+   * rows {1, 2} and inner rows {2, 3} and must return only 2; if both qualifiers bound to the inner base, the
+   * predicate would always be true and every outer row would be returned.
+   */
+  @Test(dataProvider = "sameNameCorrelations")
+  public void testSameNameCorrelationStaysBoundToTheOuterRelation(String sql) throws Exception {
+    CoralObjectId inner = id("oh", "db2", "base");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, table(BASE, "x:int")).put(inner, table(inner, "x:int"));
+    String trino = translate(provider, localView(ROOT, sql, struct("x:int")),
+        mapping(BASE, id("trino", "db1", "base"), inner, id("trino", "db2", "base"))).getSql();
+
+    Map<List<String>, List<Integer>> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "base"), Arrays.asList(1, 2));
+    tables.put(Arrays.asList("trino", "db2", "base"), Arrays.asList(2, 3));
+    assertEquals(EmittedTrinoSqlRunner.run(trino, tables), Collections.singletonList(Collections.singletonList(2)),
+        trino);
   }
 }
