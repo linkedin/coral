@@ -113,7 +113,9 @@ final class NativeRequestCatalog implements CoralCatalog {
   static NativeViewResolutionException replay(NativeViewResolutionException outcome) {
     Throwable t = outcome;
     for (int depth = 0; t != null && depth < 32; depth++, t = t.getCause()) {
-      if (NativeFailures.isInterruption(t)) {
+      // A timeout is an interrupted-I/O subclass but says nothing about the caller; a real interruption deeper in the
+      // chain still counts.
+      if (!(t instanceof java.net.SocketTimeoutException) && NativeFailures.isInterruption(t)) {
         Thread.currentThread().interrupt();
         break;
       }
