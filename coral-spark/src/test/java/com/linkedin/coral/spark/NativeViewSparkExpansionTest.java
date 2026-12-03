@@ -512,7 +512,10 @@ public class NativeViewSparkExpansionTest {
     assertEquals(returned.getClassName(), "org.example.synthetic.SyntheticUdf");
     assertEquals(returned.getFunctionName(), "synthetic_fn");
     assertEquals(returned.getUdfType(), SparkUDFInfo.UDFTYPE.HIVE_CUSTOM_UDF);
-    expectThrowable(() -> returned.getArtifactoryUrls().add(SECOND_URI));
+    assertTrue(
+        expectThrowable(() -> returned.getArtifactoryUrls().add(SECOND_URI)) instanceof UnsupportedOperationException);
+    assertTrue(expectThrowable(
+        () -> returned.getArtifactoryUrls().set(0, SECOND_URI)) instanceof UnsupportedOperationException);
     assertEquals(returned.getArtifactoryUrls(), Arrays.asList(FIRST_URI, SECOND_URI));
   }
 
