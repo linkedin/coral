@@ -8,6 +8,7 @@ package com.linkedin.coral.hive.hive2rel;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +37,7 @@ import org.testng.annotations.Test;
 import com.linkedin.coral.common.catalog.CoralObjectId;
 import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.CoralViewDefinition;
+import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.IcebergTable;
 import com.linkedin.coral.common.catalog.NativeCoralView;
 import com.linkedin.coral.common.catalog.NativeViewResolutionException;
@@ -1780,6 +1782,187 @@ public class NativeViewExpansionTest {
       assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
     }
     assertEquals(provider.totalReads(), provider.reads(MEMBER) + provider.reads(CONNECTIONS));
+  }
+
+  private static final CoralObjectId ADAPTER_ROOT = id("oh", "db1", "root");
+  private static final CoralObjectId ADAPTER_CHILD = id("oh", "db1", "child");
+  private static final CoralObjectId ADAPTER_BASE = id("oh", "db2", "base");
+  private static final CoralObjectId ADAPTER_DECOY_BASE = id("oh", "db1", "base");
+
+  /** A legacy Hive view decoy.decoy (decoy string) whose text reads decoy.decoy_tbl. */
+  private static org.apache.hadoop.hive.metastore.api.Table decoyHiveView() {
+    org.apache.hadoop.hive.metastore.api.StorageDescriptor sd =
+        new org.apache.hadoop.hive.metastore.api.StorageDescriptor();
+    sd.setCols(new ArrayList<>(
+        Collections.singletonList(new org.apache.hadoop.hive.metastore.api.FieldSchema("decoy", "string", null))));
+    org.apache.hadoop.hive.metastore.api.Table table = new org.apache.hadoop.hive.metastore.api.Table();
+    table.setDbName("decoy");
+    table.setTableName("decoy");
+    table.setTableType("VIRTUAL_VIEW");
+    table.setViewOriginalText("SELECT decoy FROM decoy.decoy_tbl");
+    table.setViewExpandedText("SELECT decoy FROM decoy.decoy_tbl");
+    table.setSd(sd);
+    table.setPartitionKeys(new ArrayList<>());
+    table.setParameters(new HashMap<>());
+    return table;
+  }
+
+  /**
+   * A Hive adapter that supplies a native view definition, reading base in its own default namespace db2, with a
+   * stored schema and properties of its own; its raw metastore object is an unrelated legacy view. Counts accessor
+   * calls and can fail its definition accessor.
+   */
+  private static final class NativeHiveAdapter extends HiveTable {
+    private final Map<String, Integer> calls = new HashMap<>();
+    private final Map<String, String> properties = new HashMap<>(Collections.singletonMap("owner", "adapter"));
+    private final RuntimeException definitionFailure;
+
+    private NativeHiveAdapter(RuntimeException definitionFailure) {
+      super(decoyHiveView());
+      this.definitionFailure = definitionFailure;
+    }
+
+    private int calls(String accessor) {
+      return calls.getOrDefault(accessor, 0);
+    }
+
+    private void count(String accessor) {
+      calls.merge(accessor, 1, Integer::sum);
+    }
+
+    @Override
+    public String name() {
+      count("name");
+      return "adapter";
+    }
+
+    @Override
+    public CoralDataType getSchema() {
+      count("schema");
+      return struct("v:int");
+    }
+
+    @Override
+    public TableType tableType() {
+      count("tableType");
+      return TableType.VIEW;
+    }
+
+    @Override
+    public Map<String, String> properties() {
+      count("properties");
+      return properties;
+    }
+
+    @Override
+    public Optional<CoralViewDefinition> getNativeViewDefinition() {
+      count("definition");
+      if (definitionFailure != null) {
+        throw definitionFailure;
+      }
+      return Optional.of(CoralViewDefinition.of("SELECT x AS v FROM base", SPARK, "oh",
+          Collections.singletonList("db2"), Collections.emptyList()));
+    }
+
+    @Override
+    public org.apache.hadoop.hive.metastore.api.Table getHiveTable() {
+      count("hiveTable");
+      return super.getHiveTable();
+    }
+  }
+
+  /** db2.base (x int), and a decoy db1.base whose x has another type. */
+  private static NativeViewTestCatalog adapterBases() {
+    return new NativeViewTestCatalog().put(ADAPTER_BASE, table(ADAPTER_BASE, "x:int")).put(ADAPTER_DECOY_BASE,
+        table(ADAPTER_DECOY_BASE, "x:string"));
+  }
+
+  private static void assertAdapterCapture(NativeViewResolution request, CoralObjectId id, NativeHiveAdapter adapter)
+      throws Exception {
+    adapter.properties.put("owner", "mutated");
+    CoralTable captured = request.getCatalog().getTable(id);
+    assertTrue(captured instanceof NativeCoralView, String.valueOf(captured));
+    assertEquals(captured.getNativeViewDefinition().get().getSql(), "SELECT x AS v FROM base");
+    assertEquals(captured.properties(), Collections.singletonMap("owner", "adapter"));
+    assertEquals(adapter.calls("definition"), 1);
+    assertEquals(adapter.calls("schema"), 1);
+    assertEquals(adapter.calls("properties"), 1);
+    assertEquals(adapter.calls("hiveTable"), 0);
+  }
+
+  /**
+   * A Hive adapter supplied as the root keeps its native definition: it expands in its own default namespace to its
+   * stored row type, the root is not fetched, its raw metastore object is not read, and the capture is detached.
+   */
+  @Test
+  public void testHiveAdapterWithNativeDefinitionAsRoot() throws Exception {
+    NativeViewTestCatalog provider = adapterBases();
+    NativeHiveAdapter adapter = new NativeHiveAdapter(null);
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ADAPTER_ROOT, adapter)) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Collections.singletonList(ADAPTER_BASE));
+      assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("v"));
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
+      assertAdapterCapture(request, ADAPTER_ROOT, adapter);
+    }
+    assertEquals(provider.reads(ADAPTER_ROOT), 0);
+    assertEquals(provider.reads(ADAPTER_DECOY_BASE), 0);
+  }
+
+  /** The same adapter as a child referenced twice is fetched once and expands from its native definition. */
+  @Test
+  public void testHiveAdapterWithNativeDefinitionAsChild() throws Exception {
+    NativeViewTestCatalog provider = adapterBases();
+    NativeHiveAdapter adapter = new NativeHiveAdapter(null);
+    provider.put(ADAPTER_CHILD, adapter);
+    NativeCoralView root =
+        localView(ADAPTER_ROOT, "SELECT a.v FROM child a JOIN child b ON a.v = b.v", struct("v:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ADAPTER_ROOT, root)) {
+      RelNode rel = request.expand();
+      assertEquals(scanIds(request, rel), Arrays.asList(ADAPTER_BASE, ADAPTER_BASE));
+      assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER);
+      assertAdapterCapture(request, ADAPTER_CHILD, adapter);
+    }
+    assertEquals(provider.reads(ADAPTER_CHILD), 1);
+    assertEquals(provider.reads(ADAPTER_DECOY_BASE), 0);
+  }
+
+  /** The adapter's definition accessor failing is a provider failure with the exact cause, at the root or nested. */
+  @Test
+  public void testHiveAdapterDefinitionFailureKeepsItsCause() throws Exception {
+    IllegalStateException failure = new IllegalStateException("definition unavailable");
+
+    NativeViewResolutionException atRoot = expectNativeFailure(
+        () -> NativeViewResolution.open(adapterBases(), ADAPTER_ROOT, new NativeHiveAdapter(failure)).close());
+    assertFailure(atRoot, PROVIDER_FAILURE, OPEN, ADAPTER_ROOT);
+    assertSame(atRoot.getCause(), failure);
+
+    NativeViewTestCatalog provider = adapterBases();
+    provider.put(ADAPTER_CHILD, new NativeHiveAdapter(failure));
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ADAPTER_ROOT,
+        localView(ADAPTER_ROOT, "SELECT v FROM child", struct("v:int")))) {
+      NativeViewResolutionException nested = expectNativeFailure(request::expand);
+      assertFailure(nested, PROVIDER_FAILURE, LOOKUP, ADAPTER_ROOT, ADAPTER_CHILD);
+      assertSame(nested.getCause(), failure);
+    }
+  }
+
+  /** Control: a plain Hive legacy view has no native definition and is rejected as before, at the root or nested. */
+  @Test
+  public void testPlainHiveLegacyViewIsStillRejected() throws Exception {
+    assertFailure(
+        expectNativeFailure(
+            () -> NativeViewResolution.open(adapterBases(), ADAPTER_ROOT, new HiveTable(decoyHiveView())).close()),
+        INVALID_METADATA, OPEN, ADAPTER_ROOT);
+
+    NativeViewTestCatalog provider = adapterBases();
+    provider.put(ADAPTER_CHILD, new HiveTable(decoyHiveView()));
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ADAPTER_ROOT,
+        localView(ADAPTER_ROOT, "SELECT decoy FROM child", struct("decoy:string")))) {
+      assertFailure(expectNativeFailure(request::expand), UNSUPPORTED, EXPAND, ADAPTER_ROOT, ADAPTER_CHILD);
+    }
   }
 
   private static Join firstJoin(RelNode rel) {
