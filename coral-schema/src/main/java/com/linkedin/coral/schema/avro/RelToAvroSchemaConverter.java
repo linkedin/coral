@@ -606,11 +606,14 @@ public class RelToAvroSchemaConverter {
     @Override
     public RelNode visit(LogicalSort logicalSort) {
       RelNode relNode = super.visit(logicalSort);
-      if (unavailable != null) {
-        unavailable.sort(logicalSort, logicalSort.getInput(), logicalSort.getCollation());
+      // Only a native view publishes a schema for a sort: legacy inference publishes none, as before.
+      if (nativeRequest != null) {
+        if (unavailable != null) {
+          unavailable.sort(logicalSort, logicalSort.getInput(), logicalSort.getCollation());
+        }
+        // Ordering and limiting do not change the columns, so the input schema is the schema of the sort.
+        schemaMap.put(logicalSort, schemaMap.get(logicalSort.getInput()));
       }
-      // Ordering and limiting do not change the columns, so the input schema is the schema of the sort.
-      schemaMap.put(logicalSort, schemaMap.get(logicalSort.getInput()));
 
       return relNode;
     }
