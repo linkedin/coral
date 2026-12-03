@@ -6,16 +6,20 @@
 package com.linkedin.coral.hive.hive2rel;
 
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.runtime.CalciteContextException;
+import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlSelect;
+import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
@@ -158,9 +162,26 @@ public class NativeTypeDerivationFallbackTest {
   private static final String TOP_MARKER = "TOP_SELECT_MARKER_7c1";
   private static final String EXPRESSION_MARKER = "EXPRESSION_MARKER_7c1";
 
+  /** An identifier that counts how often it is rendered as SQL. */
+  private static final class CountingIdentifier extends SqlIdentifier {
+    private final AtomicInteger unparses;
+
+    private CountingIdentifier(String name, AtomicInteger unparses) {
+      super(name, SqlParserPos.ZERO);
+      this.unparses = unparses;
+    }
+
+    @Override
+    public void unparse(SqlWriter writer, int leftPrec, int rightPrec) {
+      unparses.incrementAndGet();
+      super.unparse(writer, leftPrec, rightPrec);
+    }
+  }
+
   /**
-   * When every candidate misses, the generic derivation failure tries every candidate and the alias fallback, keeps the
-   * fallback's own miss as its direct cause, unchanged, and names neither the expression nor a candidate's SQL.
+   * When every candidate misses, the generic derivation failure tries both candidates and then the alias fallback over
+   * the first SELECT, keeps the fallback's own miss as its direct cause, unchanged, and neither names nor renders the
+   * expression or a candidate's SQL.
    */
   @Test
   public void testExhaustedOrdinaryMissesRetainTheChainedFailure() throws Exception {
@@ -168,28 +189,38 @@ public class NativeTypeDerivationFallbackTest {
     CalciteContextException second = candidateMiss();
     CalciteContextException fallback =
         new CalciteContextException("alias fallback miss", new SqlValidatorException("alias fallback miss", null));
-    AtomicInteger validations = new AtomicInteger();
-    String top = "SELECT a FROM foo WHERE b = '" + TOP_MARKER + "' UNION ALL SELECT a FROM bar";
-    TypeDerivationUtil util = TypeDerivationUtil.forNativeView(validator(validations, first, second, fallback),
-        SqlParser.create(top).parseQuery(), TRANSLATE, ROOT);
-
-    SqlNode expression =
-        ((SqlSelect) SqlParser.create("SELECT concat(a, '" + EXPRESSION_MARKER + "') FROM t").parseQuery())
+    AtomicInteger unparses = new AtomicInteger();
+    SqlCall top = (SqlCall) SqlParser
+        .create("SELECT a FROM foo WHERE b = '" + TOP_MARKER + "' UNION ALL SELECT a FROM bar").parseQuery();
+    SqlSelect firstSelect = top.operand(0);
+    SqlSelect secondSelect = top.operand(1);
+    ((SqlCall) firstSelect.getWhere()).setOperand(0, new CountingIdentifier("b", unparses));
+    SqlCall expression =
+        (SqlCall) ((SqlSelect) SqlParser.create("SELECT concat(a, '" + EXPRESSION_MARKER + "') FROM t").parseQuery())
             .getSelectList().get(0);
+    expression.setOperand(0, new CountingIdentifier("a", unparses));
+    List<SqlNode> froms = new ArrayList<>();
+    TypeDerivationUtil util =
+        TypeDerivationUtil.forNativeView(validator(froms, first, second, fallback), top, TRANSLATE, ROOT);
+    assertEquals(unparses.get(), 0);
 
     Throwable failure = expectThrowable(() -> util.getRelDataType(expression));
 
     assertTrue(failure instanceof RuntimeException, "got " + failure);
     assertFalse(failure instanceof NativeViewResolutionException, "an ordinary miss is not a typed native failure");
-    assertEquals(validations.get(), 3, "both candidates and the alias fallback must be tried");
+    assertEquals(froms.size(), 3, "both candidates and the alias fallback must be tried");
+    assertSame(froms.get(0), firstSelect.getFrom());
+    assertSame(froms.get(1), secondSelect.getFrom());
+    assertSame(froms.get(2), firstSelect, "the alias fallback reads the first SELECT as a subquery");
     assertSame(failure.getCause(), fallback);
     assertSame(failure.getCause().getCause(), fallback.getCause());
     assertFalse(failure.getMessage().contains(TOP_MARKER), failure.getMessage());
     assertFalse(failure.getMessage().contains(EXPRESSION_MARKER), failure.getMessage());
+    assertEquals(unparses.get(), 0, "the expression or a candidate SELECT was rendered as SQL");
   }
 
-  /** A validator whose successive validations throw {@code failures} in order. */
-  private static SqlValidator validator(AtomicInteger validations, Throwable... failures) {
+  /** A validator whose successive validations throw {@code failures} in order, recording each candidate's FROM. */
+  private static SqlValidator validator(List<SqlNode> froms, Throwable... failures) {
     RelDataTypeFactory typeFactory = new JavaTypeFactoryImpl();
     return (SqlValidator) Proxy.newProxyInstance(SqlValidator.class.getClassLoader(),
         new Class<?>[] { SqlValidator.class }, (proxy, method, args) -> {
@@ -197,7 +228,8 @@ public class NativeTypeDerivationFallbackTest {
             case "getValidatedNodeTypeIfKnown":
               return null;
             case "validate":
-              throw failures[Math.min(validations.getAndIncrement(), failures.length - 1)];
+              froms.add(((SqlSelect) args[0]).getFrom());
+              throw failures[Math.min(froms.size() - 1, failures.length - 1)];
             case "getTypeFactory":
               return typeFactory;
             default:
