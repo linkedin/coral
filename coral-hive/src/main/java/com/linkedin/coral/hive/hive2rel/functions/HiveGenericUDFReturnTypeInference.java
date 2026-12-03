@@ -14,6 +14,7 @@ import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.apache.calcite.rel.type.RelDataType;
@@ -43,7 +44,8 @@ public class HiveGenericUDFReturnTypeInference implements SqlReturnTypeInference
   public HiveGenericUDFReturnTypeInference(String udfClassName, List<String> udfDependencies,
       boolean logArtifactDetails) {
     _udfClassName = udfClassName;
-    _udfDependencies = udfDependencies;
+    // Retrying a load may append a dependency, which must stay with this loader and never reach the caller's list.
+    _udfDependencies = new ArrayList<>(udfDependencies);
     _artifactsResolver = new ArtifactsResolver(logArtifactDetails);
   }
 

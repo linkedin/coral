@@ -299,9 +299,8 @@ public class HiveFunctionResolver {
     if (dynamicFunctionRegistry.contains(functionClassName)) {
       return ImmutableList.of(dynamicFunctionRegistry.get(originalViewTextFunctionName));
     }
-    // Type inference may append a missing Hive artifact to its list. Native definitions keep their declared list intact.
-    HiveGenericUDFReturnTypeInference inference = new HiveGenericUDFReturnTypeInference(functionClassName,
-        isolateInferenceDependencies ? new ArrayList<>(dependencies) : dependencies, !isolateInferenceDependencies);
+    HiveGenericUDFReturnTypeInference inference =
+        new HiveGenericUDFReturnTypeInference(functionClassName, dependencies, !isolateInferenceDependencies);
     if (ownedInferences != null) {
       ownedInferences.add(inference);
     }

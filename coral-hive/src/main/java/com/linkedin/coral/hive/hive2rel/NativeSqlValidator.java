@@ -95,6 +95,21 @@ final class NativeSqlValidator extends HiveSqlValidator {
   }
 
   @Override
+  public void validateCall(SqlCall call, SqlValidatorScope scope) {
+    // The operand of an UNNEST, as of a LATERAL VIEW, is validated without being expanded first.
+    if (call.getKind() == SqlKind.UNNEST) {
+      for (int i = 0; i < call.operandCount(); i++) {
+        SqlNode operand = call.operand(i);
+        SqlNode bound = bound(operand, scope);
+        if (bound != operand) {
+          call.setOperand(i, bound);
+        }
+      }
+    }
+    super.validateCall(call, scope);
+  }
+
+  @Override
   public RelDataType deriveType(SqlValidatorScope scope, SqlNode expr) {
     if (expr instanceof SqlIdentifier) {
       SqlNode bound = bound(expr, scope);
@@ -174,7 +189,7 @@ final class NativeSqlValidator extends HiveSqlValidator {
         NativeViewScope.VisibleRelation match = null;
         for (NativeViewScope.VisibleRelation relation : scope.relations()) {
           if (!relation.explicitAlias && relation.id.equals(targets[length])
-              && isAliasOf(relation.alias, frame, matcher)) {
+              && isAliasOf(relation.alias, inputs, matcher)) {
             if (match != null) {
               throw notFound(identifier);
             }
@@ -222,9 +237,10 @@ final class NativeSqlValidator extends HiveSqlValidator {
     return owners;
   }
 
-  private static boolean isAliasOf(String alias, SqlValidatorScope frame, SqlNameMatcher matcher) {
+  private static boolean isAliasOf(String alias, ListScope frame, SqlNameMatcher matcher) {
     SqlValidatorScope.ResolvedImpl resolved = new SqlValidatorScope.ResolvedImpl();
     frame.resolve(ImmutableList.of(alias), matcher, false, resolved);
-    return resolved.count() == 1 && resolved.only().scope == frame;
+    // The input is judged by identity: a scope may answer for an input of the scope it was registered beside.
+    return resolved.count() == 1 && frame.getChildren().contains(resolved.only().namespace);
   }
 }
