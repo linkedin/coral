@@ -2235,6 +2235,11 @@ public class NativeViewExpansionTest {
         String plan = RelOptUtil.toString(rel);
         assertEquals(scanIds(request, rel), Arrays.asList(DEEP_BASE, SHALLOW_INNER), plan);
         assertFalse(plan.contains("$cor"), plan);
+        // the inner filter compares the inner k with the inner id, directly over the inner scan
+        assertTrue(
+            plan.matches(
+                "(?s).*LogicalFilter\\(condition=\\[=\\((\\$0, \\$1|\\$1, \\$0)\\)\\]\\)\\s*\\n\\s*LogicalTableScan.*"),
+            plan);
       }
     }
   }
