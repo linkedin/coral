@@ -42,6 +42,8 @@ final class NativeRequestCatalog implements CoralCatalog {
   private final CoralCatalog provider;
   private final Supplier<List<CoralObjectId>> activePath;
   private final Map<CoralObjectId, CoralTable> captured = new HashMap<>();
+  // The first typed outcome of an identity whose capture failed: neither a snapshot nor an absence, and never retried.
+  private final Map<CoralObjectId, NativeViewResolutionException> failed = new HashMap<>();
   private final Map<NamespaceKey, Boolean> namespaces = new HashMap<>();
   private final Map<NamespaceKey, List<String>> tableNames = new HashMap<>();
   private final Map<String, List<List<String>>> namespaceLists = new HashMap<>();
@@ -95,6 +97,31 @@ final class NativeRequestCatalog implements CoralCatalog {
     if (captured.containsKey(canonicalId)) {
       return captured.get(canonicalId);
     }
+    NativeViewResolutionException earlier = failed.get(canonicalId);
+    if (earlier != null) {
+      throw replay(earlier);
+    }
+    try {
+      return capture(canonicalId);
+    } catch (NativeViewResolutionException e) {
+      failed.put(canonicalId, e);
+      throw e;
+    }
+  }
+
+  /** The failure to throw again for an outcome that was already reached, restoring an interrupt it carried. */
+  static NativeViewResolutionException replay(NativeViewResolutionException outcome) {
+    Throwable t = outcome;
+    for (int depth = 0; t != null && depth < 32; depth++, t = t.getCause()) {
+      if (NativeFailures.isInterruption(t)) {
+        Thread.currentThread().interrupt();
+        break;
+      }
+    }
+    return outcome;
+  }
+
+  private CoralTable capture(CoralObjectId canonicalId) {
     CoralTable table;
     try {
       table = provider.getTable(canonicalId);
@@ -210,6 +237,7 @@ final class NativeRequestCatalog implements CoralCatalog {
   void close() {
     closed = true;
     captured.clear();
+    failed.clear();
     namespaces.clear();
     namespaceLists.clear();
     tableNames.clear();
@@ -345,6 +373,9 @@ final class NativeRequestCatalog implements CoralCatalog {
     checkOpen();
     if (captured.containsKey(id)) {
       return captured.get(id) == null;
+    }
+    if (failed.containsKey(id)) {
+      return false;
     }
     return !id.getNamespace().isEmpty() && !isAddressable(id.getCatalog(), id.getNamespace());
   }

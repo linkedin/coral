@@ -95,6 +95,7 @@ public final class NativeViewResolution implements AutoCloseable {
   private final Set<CoralObjectId> activeSet = new HashSet<>();
   private final Set<String> implicitCatalogs = new LinkedHashSet<>();
   private final Map<CoralObjectId, ResolvedView> resolved = new HashMap<>();
+  private NativeViewResolutionException terminalFailure;
   private final List<NativeViewScope> scopes = new ArrayList<>();
   private final List<HiveFunctionResolver> sourceResolvers = new ArrayList<>();
   private final NativeGeneratedCandidateRunner generatedCandidates;
@@ -169,7 +170,16 @@ public final class NativeViewResolution implements AutoCloseable {
    */
   public RelNode expand() {
     checkOpen();
-    return resolve(rootId).plan;
+    if (terminalFailure != null) {
+      // The first failed expansion is the outcome of this request: it is not retried against what it captured.
+      throw NativeRequestCatalog.replay(terminalFailure);
+    }
+    try {
+      return resolve(rootId).plan;
+    } catch (NativeViewResolutionException e) {
+      terminalFailure = e;
+      throw e;
+    }
   }
 
   /** The catalog this request resolves against: the captured source objects, never the borrowed provider. */
@@ -269,6 +279,7 @@ public final class NativeViewResolution implements AutoCloseable {
     sourceResolvers.clear();
     scopes.clear();
     resolved.clear();
+    terminalFailure = null;
     handles.clear();
     generatedHandles.clear();
     generatedHandleByTarget.clear();
