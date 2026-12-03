@@ -110,7 +110,7 @@ public class SparkUDFInfo {
   @Override
   public String toString() {
     String artifacts =
-        redactArtifactsInDiagnostics ? "<omitted:" + artifactoryUrls.size() + ">" : artifactoryUrls.toString();
+        redactArtifactsInDiagnostics ? "<omitted:" + artifactoryUrls.size() + ">" : String.valueOf(artifactoryUrls);
     return "SparkUDFInfo{" + "className='" + className + '\'' + ", functionName='" + functionName + '\''
         + ", artifactoryUrls='" + artifacts + '\'' + ", udfType='" + udfType + '\'' + '}';
   }
