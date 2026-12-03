@@ -38,6 +38,7 @@ import com.linkedin.coral.common.types.CharType;
 import com.linkedin.coral.common.types.CoralDataType;
 import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.common.types.StructType;
+import com.linkedin.coral.common.types.TimestampType;
 import com.linkedin.coral.common.types.VarcharType;
 import com.linkedin.coral.hive.hive2rel.NativeViewResolution;
 import com.linkedin.coral.hive.hive2rel.NativeViewTestCatalog;
@@ -1279,6 +1280,63 @@ public class NativeViewAvroSchemaTest {
 
   private static StructType leaf(int length) {
     return row("leaf", binary(length));
+  }
+
+  private static StructType timestampRow(String name, int precision) {
+    return row(name, TimestampType.of(precision, true));
+  }
+
+  @DataProvider(name = "timestampLogicalTypes")
+  public Object[][] timestampLogicalTypes() {
+    String select = "SELECT x AS v FROM base";
+    int unspecified = TimestampType.PRECISION_NOT_SPECIFIED;
+    return new Object[][] {
+        // equal explicit precisions, and a lower computed precision kept as computed
+        { select, timestampRow("x", 3), timestampRow("v", 3), false, "timestamp-millis" },
+
+        { select, timestampRow("x", 6), timestampRow("v", 6), false, "timestamp-micros" },
+
+        { select, timestampRow("x", 3), timestampRow("v", 6), false, "timestamp-millis" },
+
+        // current_timestamp under a stored Iceberg precision, at top level and as a struct leaf
+        { "SELECT current_timestamp AS v FROM base", timestampRow("x", 6), timestampRow("v",
+            6), false, "timestamp-millis" },
+
+        { "SELECT named_struct('s', current_timestamp) AS v FROM base", timestampRow("x", 6), row("v",
+            timestampRow("s", 6)), true, "timestamp-millis" },
+
+        // a union's common type follows its first input
+        { "SELECT current_timestamp AS v FROM base UNION ALL SELECT x AS v FROM base", timestampRow("x",
+            6), timestampRow("v", 6), false, "timestamp-millis" },
+
+        { "SELECT x AS v FROM base UNION ALL SELECT current_timestamp AS v FROM base", timestampRow("x",
+            6), timestampRow("v", 6), false, "timestamp-micros" },
+
+        // an authored cast to unspecified precision, and an unspecified input
+        { "SELECT CAST(x AS TIMESTAMP) AS v FROM base", timestampRow("x", 6), timestampRow("v",
+            6), false, "timestamp-millis" },
+
+        { select, timestampRow("x", unspecified), timestampRow("v", 6), false, "timestamp-micros" } };
+  }
+
+  /**
+   * A timestamp that is not narrowed keeps its Avro logical type: millis for precisions up to 3 or an authored cast,
+   * micros for precision 6 or an unspecified input.
+   */
+  @Test(dataProvider = "timestampLogicalTypes")
+  public void testTimestampAvroLogicalTypeFollowsTheComputedPrecision(String sql, StructType base, StructType stored,
+      boolean leaf, String logicalType) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, base));
+
+    Schema schema = infer(provider, localView(ROOT, sql, stored));
+    assertEquals(fieldNames(schema), Collections.singletonList("v"), schema.toString());
+    Schema timestamp = fieldType(schema, "v");
+    if (leaf) {
+      timestamp = fieldType(timestamp, "s");
+    }
+    assertEquals(timestamp.getType(), Schema.Type.LONG, schema.toString());
+    assertEquals(timestamp.getProp("logicalType"), logicalType, schema.toString());
+    assertEquals(provider.reads(BASE), 1);
   }
 
   @DataProvider(name = "binaryWidthMismatches")

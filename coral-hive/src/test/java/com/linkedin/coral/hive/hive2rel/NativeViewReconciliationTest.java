@@ -11,6 +11,7 @@ import java.util.List;
 
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.sql.type.SqlTypeName;
@@ -26,6 +27,7 @@ import com.linkedin.coral.common.types.CoralTypeKind;
 import com.linkedin.coral.common.types.MapType;
 import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.common.types.StructType;
+import com.linkedin.coral.common.types.TimestampType;
 
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Category.*;
 import static com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage.*;
@@ -480,5 +482,131 @@ public class NativeViewReconciliationTest {
     NativeCoralView root = localView(ROOT, "SELECT info.b AS b FROM child", struct("b:string"));
 
     assertFailure(expandFailure(provider, root), UNSUPPORTED, RECONCILE, ROOT, CHILD);
+  }
+
+  private static TimestampType timestamp(int precision) {
+    return TimestampType.of(precision, true);
+  }
+
+  private static final int UNSPECIFIED = TimestampType.PRECISION_NOT_SPECIFIED;
+
+  private static StructType timestampLeaf(int precision) {
+    return fields("s", timestamp(precision));
+  }
+
+  private static MapType timestampKeys(int precision) {
+    return MapType.of(timestamp(precision), type("int"), true);
+  }
+
+  private static final String SELECT_X = "SELECT x AS v FROM base";
+
+  @DataProvider(name = "explicitTimestampNarrowing")
+  public Object[][] explicitTimestampNarrowing() {
+    return new Object[][] {
+        // a computed precision above the stored one, at top level, down to 0
+        { fields("x", timestamp(6)), fields("v", timestamp(3)) }, { fields("x", timestamp(6)), fields("v",
+            timestamp(0)) },
+
+        // in a struct leaf, and in a scalar map key
+        { fields("x", timestampLeaf(6)), fields("v", timestampLeaf(3)) },
+
+        { fields("x", timestampKeys(6)), fields("v", timestampKeys(3)) } };
+  }
+
+  /**
+   * A computed TIMESTAMP whose explicit precision exceeds the stored explicit precision would be narrowed, which is
+   * not a supported reconciliation, at top level, in a struct leaf or in a map key.
+   */
+  @Test(dataProvider = "explicitTimestampNarrowing")
+  public void testExplicitTimestampNarrowingIsUnsupported(StructType base, StructType stored) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, base));
+
+    NativeViewResolutionException e = expandFailure(provider, localView(ROOT, SELECT_X, stored));
+    assertFailure(e, UNSUPPORTED, RECONCILE, ROOT);
+    assertTrue(e.getMessage().contains("stored column 0"), e.getMessage());
+    assertEquals(provider.reads(BASE), 1);
+  }
+
+  /** A child view whose computed timestamp precision exceeds its stored one fails at the child, on the root's path. */
+  @Test
+  public void testExplicitTimestampNarrowingInAChildView() {
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, fields("x", timestamp(6))));
+    provider.add(CHILD, localView(CHILD, SELECT_X, fields("v", timestamp(3))));
+    NativeCoralView root = localView(ROOT, "SELECT v FROM child", fields("v", timestamp(3)));
+
+    assertFailure(expandFailure(provider, root), UNSUPPORTED, RECONCILE, ROOT, CHILD);
+  }
+
+  /** The type of the timestamp in {@code type}: itself, its struct leaf s, or its map key. */
+  private static RelDataType timestampOf(RelDataType type) {
+    if (type.isStruct()) {
+      return type.getField("s", true, false).getType();
+    }
+    return type.getKeyType() != null ? type.getKeyType() : type;
+  }
+
+  private static final String CURRENT_TIMESTAMP_FIRST =
+      "SELECT current_timestamp AS v FROM base UNION ALL SELECT x AS v FROM base";
+  private static final String COLUMN_FIRST =
+      "SELECT x AS v FROM base UNION ALL SELECT current_timestamp AS v FROM base";
+
+  @DataProvider(name = "timestampPassThrough")
+  public Object[][] timestampPassThrough() {
+    StructType iceberg = fields("x", timestamp(6));
+    StructType stored6 = fields("v", timestamp(6));
+    return new Object[][] {
+        // equal explicit precisions
+        { SELECT_X, fields("x", timestamp(3)), fields("v", timestamp(3)), 3, "$0" },
+
+        { SELECT_X, iceberg, stored6, 6, "$0" },
+
+        // a lower computed precision is kept as computed, at top level, in a struct leaf and in a map key
+        { SELECT_X, fields("x", timestamp(3)), stored6, 3, "$0" },
+
+        { SELECT_X, fields("x", timestampLeaf(3)), fields("v", timestampLeaf(6)), 3, "$0" },
+
+        { SELECT_X, fields("x", timestampKeys(3)), fields("v", timestampKeys(6)), 3, "$0" },
+
+        { SELECT_X, fields("x", timestampKeys(6)), fields("v", timestampKeys(6)), 6, "$0" },
+
+        // current_timestamp, TIMESTAMP(0), under a stored Iceberg precision, also as a struct leaf
+        { "SELECT current_timestamp AS v FROM base", iceberg, stored6, 0, "CURRENT_TIMESTAMP" },
+
+        { "SELECT named_struct('s', current_timestamp) AS v FROM base", iceberg, fields("v",
+            timestampLeaf(6)), 0, "named_struct('s', CURRENT_TIMESTAMP)" },
+
+        // a union's common type follows its first input
+        { CURRENT_TIMESTAMP_FIRST, iceberg, stored6, 0, "$0" }, { COLUMN_FIRST, iceberg, stored6, 6, "$0" },
+
+        // unspecified precisions: an authored cast, an unspecified input, and an unspecified stored type
+        { "SELECT CAST(x AS TIMESTAMP) AS v FROM base", iceberg, stored6, UNSPECIFIED, "CAST($0):TIMESTAMP" },
+
+        { SELECT_X, fields("x", timestamp(UNSPECIFIED)), stored6, UNSPECIFIED, "$0" },
+
+        { SELECT_X, fields("x", timestamp(UNSPECIFIED)), fields("v", timestamp(UNSPECIFIED)), UNSPECIFIED, "$0" },
+
+        { SELECT_X, iceberg, fields("v", timestamp(UNSPECIFIED)), 6, "$0" } };
+  }
+
+  /**
+   * A computed TIMESTAMP whose explicit precision is no higher than the stored one, or whose precision either side
+   * leaves unspecified, passes through as computed: reconciliation adds no cast, and the precision, including in a struct
+   * leaf or a map key, stays the computed one. Unspecified is observed as RelDataType.PRECISION_NOT_SPECIFIED because
+   * the native type system's default timestamp precision is unspecified.
+   */
+  @Test(dataProvider = "timestampPassThrough")
+  public void testTimestampNoWiderThanStoredPassesThroughAsComputed(String sql, StructType base, StructType stored,
+      int precision, String projected) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, new MetadataTable(BASE, base));
+
+    RelNode rel = expand(provider, localView(ROOT, sql, stored));
+    String plan = RelOptUtil.toString(rel);
+    assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("v"), plan);
+    int expected = precision == UNSPECIFIED ? RelDataType.PRECISION_NOT_SPECIFIED : precision;
+    assertEquals(timestampOf(rel.getRowType().getFieldList().get(0).getType()).getPrecision(), expected, plan);
+    assertTrue(rel instanceof Project, plan);
+    assertEquals(((Project) rel).getProjects().get(0).toString(), projected, plan);
+    assertEquals(provider.reads(BASE), 1);
   }
 }
