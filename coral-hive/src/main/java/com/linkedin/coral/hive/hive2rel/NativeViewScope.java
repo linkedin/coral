@@ -207,6 +207,30 @@ final class NativeViewScope implements AutoCloseable {
       return true;
     }
 
+    /**
+     * True if some number of leading names between 2 and {@code longest} could spell this relation physically, under
+     * either form of a reference, with or without a catalog, and either reading of the names it was written with. It
+     * needs no recognition of any name: it only bounds what recognition could still decide.
+     */
+    boolean couldBeSpelledWithin(int longest) {
+      for (int catalogQualified = 0; catalogQualified <= 1; catalogQualified++) {
+        List<Integer> lengths = new ArrayList<>();
+        lengths.add(id.getNamespace().size() + 1 + catalogQualified);
+        for (int strippedCatalog = 0; strippedCatalog <= 1; strippedCatalog++) {
+          int authoredNames = authored.size() - strippedCatalog;
+          if (authoredNames > 1) {
+            lengths.add(authoredNames + catalogQualified);
+          }
+        }
+        for (int length : lengths) {
+          if (length >= 2 && length <= longest) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
     Set<Integer> pathLengths(boolean catalogQualified, boolean authoredNamesStartWithCatalog) {
       Set<Integer> lengths = new HashSet<>();
       lengths.add(id.getNamespace().size() + 1 + (catalogQualified ? 1 : 0));
