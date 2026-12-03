@@ -1539,6 +1539,65 @@ public class NativeViewExpansionTest {
     }
   }
 
+  private static final CoralObjectId SYNONYM_BASE = id("oh", "db1", "base");
+  private static final CoralObjectId SYNONYM_OTHER = id("oh", "db1", "other");
+
+  /**
+   * Canonicalizes base_alias to oh.db1.base and other_alias to the out-of-scope oh.db1.other, a read sentinel. Only the
+   * canonical names are listed as tables.
+   */
+  private static NativeViewTestCatalog providerWithSynonyms() {
+    return new NativeViewTestCatalog().canonicalizeWith(id -> {
+      if ("base_alias".equals(id.getName())) {
+        return SYNONYM_BASE;
+      }
+      return "other_alias".equals(id.getName()) ? SYNONYM_OTHER : id;
+    }).put(SYNONYM_BASE, table(SYNONYM_BASE, "x:int")).put(SYNONYM_OTHER, table(SYNONYM_OTHER, "x:int"))
+        .failOn(SYNONYM_OTHER, new IllegalStateException("sentinel: the out-of-scope relation must not be read"));
+  }
+
+  @DataProvider(name = "synonymQualifiers")
+  public Object[][] synonymQualifiers() {
+    return new Object[][] {
+        // a physical qualifier the provider canonicalizes to the relation in FROM
+        { "SELECT db1.base_alias.x FROM db1.base", true }, { "SELECT oh.db1.base_alias.* FROM db1.base", true },
+
+        // controls: the canonical qualifier and an explicit alias
+        { "SELECT db1.base.x FROM db1.base", true }, { "SELECT b.x FROM db1.base AS b", true },
+
+        // a qualifier canonicalized to an out-of-scope relation, or not canonicalized
+        { "SELECT db1.other_alias.x FROM db1.base", false }, { "SELECT db1.unknown_alias.x FROM db1.base", false },
+
+        // a bare synonym is not a physical qualifier, and an explicit alias hides the physical path
+        { "SELECT base_alias.x FROM db1.base", false }, { "SELECT db1.base_alias.x FROM db1.base AS b", false } };
+  }
+
+  /**
+   * A namespace- or catalog-qualified synonym binds to the in-scope relation the provider canonicalizes it to, through
+   * naming only: the relation is captured once and the synonym is never read. Other qualifiers do not bind, and the
+   * out-of-scope target of a synonym is never read.
+   */
+  @Test(dataProvider = "synonymQualifiers")
+  public void testQualifiedSynonymBindsThroughCanonicalization(String sql, boolean binds) throws Exception {
+    NativeViewTestCatalog provider = providerWithSynonyms();
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      if (binds) {
+        RelNode rel = request.expand();
+        assertEquals(scanIds(request, rel), Collections.singletonList(SYNONYM_BASE), sql);
+        assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+      } else {
+        assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+      }
+    }
+    assertEquals(provider.reads(SYNONYM_BASE), 1, sql);
+    assertEquals(provider.reads(id("oh", "db1", "base_alias")), 0, sql);
+    assertEquals(provider.reads(SYNONYM_OTHER), 0, sql);
+    assertEquals(provider.totalReads(), 1, sql);
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
