@@ -199,7 +199,9 @@ final class NativeSqlValidator extends HiveSqlValidator {
         NativeViewScope.VisibleRelation relation = scope.relationOf(declarationOf(input));
         if (relation != null) {
           physical.add(relation);
-          if (matcher.matches(relation.visibleName, first)) {
+          // A name this definition allocated is recognized only in the frame whose occurrence it labels: authored
+          // names never equal an allocated alias, so a normalized reference that reaches the binder again is its own.
+          if (matcher.matches(relation.visibleName, first) || matcher.matches(relation.alias, first)) {
             claimed.add(relation.alias);
           }
         }
@@ -213,7 +215,7 @@ final class NativeSqlValidator extends HiveSqlValidator {
       if (claimed.size() == 1) {
         return withFirst(identifier, claimed.get(0));
       }
-      if (!physicalPath) {
+      if (star && !physicalPath) {
         continue;
       }
       List<String> owners = inputsWithColumn(identifier, first, inputs, matcher);
@@ -226,6 +228,9 @@ final class NativeSqlValidator extends HiveSqlValidator {
         lexical.add(owners.get(0));
         lexical.addAll(names);
         return new SqlIdentifier(ImmutableList.copyOf(lexical), null, identifier.getParserPosition(), null);
+      }
+      if (!physicalPath) {
+        continue;
       }
       physical.removeIf(relation -> relation.explicitAlias);
       if (physical.isEmpty()) {
@@ -241,6 +246,15 @@ final class NativeSqlValidator extends HiveSqlValidator {
         }
       }
       for (int length : lengths) {
+        // Only a prefix that ends in the name of an input can denote it; no other spelling is looked up.
+        String last = names.get(length - 1);
+        boolean named = false;
+        for (NativeViewScope.VisibleRelation relation : physical) {
+          named |= last.equalsIgnoreCase(relation.id.getName()) || last.equalsIgnoreCase(relation.visibleName);
+        }
+        if (!named) {
+          continue;
+        }
         if (targets[length] == null) {
           targets[length] = scope.qualifyReference(names.subList(0, length));
         }

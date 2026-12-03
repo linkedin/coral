@@ -181,6 +181,9 @@ final class NativeRelationQualifier {
           visit(operand, commonTableExpressions, own);
         }
       }
+    } else if (node instanceof SqlIdentifier) {
+      // No internal alias may equal a name an expression is authored with.
+      allNames.add(lower(((SqlIdentifier) node).names.get(0)));
     } else if (node instanceof SqlCall) {
       for (SqlNode operand : ((SqlCall) node).getOperandList()) {
         visit(operand, commonTableExpressions, frame);

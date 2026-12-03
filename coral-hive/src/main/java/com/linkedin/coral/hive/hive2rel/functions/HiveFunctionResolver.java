@@ -155,12 +155,22 @@ public class HiveFunctionResolver {
     checkNotNull(functionName);
     Collection<Function> functions = registry.lookup(functionName);
     if (functions.isEmpty()) {
+      CoralViewUdf declared = null;
       for (CoralViewUdf udf : udfs) {
-        if (udf.getAuthoredName().equalsIgnoreCase(functionName)) {
-          functions = resolveDeclaredFunction(functionName, udf.getImplementationClass(), udf.getArtifactCoordinates(),
-              numOfOperands, true);
-          break;
+        if (!udf.getAuthoredName().equalsIgnoreCase(functionName)) {
+          continue;
         }
+        if (declared == null) {
+          declared = udf;
+        } else if (!declared.getImplementationClass().equals(udf.getImplementationClass())
+            || !declared.getArtifactCoordinates().equals(udf.getArtifactCoordinates())) {
+          // Every declaration of the name is examined before any implementation is chosen or loaded.
+          throw new ConflictingUdfDeclarationException(functionName);
+        }
+      }
+      if (declared != null) {
+        functions = resolveDeclaredFunction(functionName, declared.getImplementationClass(),
+            declared.getArtifactCoordinates(), numOfOperands, true);
       }
     }
     return pickResolved(functionName, functions);

@@ -52,6 +52,7 @@ import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
 import com.linkedin.coral.common.functions.UnknownSqlFunctionException;
 import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.common.utils.NativeFailures;
+import com.linkedin.coral.hive.hive2rel.functions.ConflictingUdfDeclarationException;
 import com.linkedin.coral.hive.hive2rel.parsetree.UnexpectedASTChildCountException;
 import com.linkedin.coral.hive.hive2rel.parsetree.UnhandledASTTokenException;
 import com.linkedin.coral.hive.hive2rel.parsetree.UnsupportedASTException;
@@ -536,6 +537,10 @@ public final class NativeViewResolution implements AutoCloseable {
     if (parseFailure != null) {
       return catalog.failure(Category.INVALID_SQL, Stage.PARSE, null, "the view definition could not be parsed",
           parseFailure);
+    }
+    if (find(t, ConflictingUdfDeclarationException.class) != null) {
+      return catalog.failure(Category.INVALID_METADATA, Stage.EXPAND, null,
+          "the view declares a function more than once with different implementations", t);
     }
     if (find(t, UnknownSqlFunctionException.class) != null) {
       return catalog.failure(Category.UNSUPPORTED, Stage.EXPAND, null,
