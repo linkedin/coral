@@ -1748,8 +1748,7 @@ public class NativeViewTrinoTranslationTest {
 
       NativeViewResolutionException e =
           expectNativeFailure(() -> RelToTrinoConverter.convert(request, source -> Optional.empty()));
-      assertNotEquals(e.getStage(), EXPAND, String.valueOf(e));
-      assertNotEquals(e.getStage(), LOOKUP, String.valueOf(e));
+      assertFailure(e, TRANSLATION, TRANSLATE, ROOT, BASE);
 
       assertSame(request.expand(), plan);
       String trino = RelToTrinoConverter.convert(request, mapping(BASE, id("trino", "db1", "base"))).getSql();

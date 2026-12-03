@@ -411,11 +411,19 @@ public class NativeViewFailureTest {
       assertEquals(provider.reads(RIGHT), 1);
 
       provider.clearFailures().put(LEFT, table(LEFT, "k:int", "different:int"));
+      int reads = provider.totalReads();
+      // the replay must not parse or bind the view again: any naming or discovery fails
+      IllegalStateException sentinel2 = new IllegalStateException("sentinel: no naming or discovery on replay");
+      provider.failDiscoveryWith(sentinel2).canonicalizeWith(id -> {
+        throw sentinel2;
+      });
 
       assertSameFailure(expectNativeFailure(request::expand), first);
       assertEquals(provider.reads(LEFT), 1);
       assertEquals(provider.reads(RIGHT), 1);
+      assertEquals(provider.totalReads(), reads);
     }
+    provider.failDiscoveryWith(null).canonicalizeWith(id -> id);
 
     try (NativeViewResolution fresh = NativeViewResolution.open(provider, ROOT, root)) {
       assertFailure(expectNativeFailure(fresh::expand), INVALID_SQL, EXPAND, ROOT);
