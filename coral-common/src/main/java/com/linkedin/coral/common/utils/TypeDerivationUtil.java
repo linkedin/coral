@@ -168,6 +168,10 @@ public class TypeDerivationUtil {
 
     // Chain the cause: without it this message masks the real failure (e.g. an authorization denial
     // while loading a base table's schema).
+    if (nativeStage != null) {
+      // A native view's SQL is never rendered into a diagnostic: the cause is the last validation failure itself.
+      throw new RuntimeException("Failed to derive the RelDataType for a native view expression", lastFailure);
+    }
     throw new RuntimeException(String.format("Failed to derive the RelDataType for SqlNode: %s with topSqlNode: %s",
         sqlNode, topSelectNodes.get(0)), lastFailure);
   }
