@@ -7,7 +7,6 @@ package com.linkedin.coral.hive.hive2rel;
 
 import java.net.URI;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -17,6 +16,7 @@ import java.util.regex.Pattern;
 
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
@@ -110,12 +110,12 @@ public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
   }
 
   /**
-   * Expands {@code sql} over base (x int), then produces one output with every provider call failing, checking, also
+   * Expands {@code sql} over base (x int, arr array of int), then produces one output with every provider call failing, checking, also
    * when the output fails, that nothing was read after expansion.
    */
   private static <T> Emitted<T> emit(String sql, String stored, Function<NativeViewResolution, T> output,
       CoralViewUdf... udfs) {
-    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"));
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int", "arr:array<int>"));
     try (NativeViewResolution request =
         NativeViewResolution.open(provider, ROOT, localView(ROOT, sql, struct(stored.split(";")), udfs))) {
       request.expand();
@@ -158,16 +158,22 @@ public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
     return count;
   }
 
-  /** The call computing output {@code ordinal}, through projections that only pass it on. */
+  /** The call computing output {@code ordinal}, through projections and grouping that only pass it on. */
   private static RexCall callOf(RelNode rel, int ordinal) {
     RelNode node = rel;
     int index = ordinal;
-    while (node instanceof Project) {
-      RexNode expression = ((Project) node).getProjects().get(index);
-      if (expression instanceof RexCall) {
-        return (RexCall) expression;
+    while (node instanceof Project || node instanceof Aggregate) {
+      if (node instanceof Aggregate) {
+        Aggregate aggregate = (Aggregate) node;
+        assertTrue(index < aggregate.getGroupCount(), RelOptUtil.toString(rel));
+        index = aggregate.getGroupSet().nth(index);
+      } else {
+        RexNode expression = ((Project) node).getProjects().get(index);
+        if (expression instanceof RexCall) {
+          return (RexCall) expression;
+        }
+        index = ((RexInputRef) expression).getIndex();
       }
-      index = ((RexInputRef) expression).getIndex();
       node = node.getInput(0);
     }
     throw new AssertionError("no call for output " + ordinal + " in " + RelOptUtil.toString(rel));
@@ -270,12 +276,35 @@ public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
     NativeViewResolutionException e =
         expectNativeFailure(() -> expand("SELECT test_alias(x, x, x) AS v FROM base", "v:bigint", OVERLOADED_ALIAS));
 
+    assertCalciteValidationFailure(e);
+  }
+
+  private static void assertCalciteValidationFailure(NativeViewResolutionException e) {
     assertFailure(e, INVALID_SQL, EXPAND, ROOT);
     Throwable cause = e;
     while (cause != null && !(cause instanceof CalciteContextException)) {
       cause = cause.getCause();
     }
     assertNotNull(cause, "the failure is not Calcite's validation failure");
+  }
+
+  @DataProvider(name = "wrongOperandFamilies")
+  public Object[][] wrongOperandFamilies() {
+    return new Object[][] {
+        // the declared registered overloads
+        { "SELECT test_alias(arr) AS v FROM base", OVERLOADED_ALIAS },
+
+        // control: the same registered overloads called directly by their registered name
+        { "SELECT " + STATIC_NAME + "(arr) AS v FROM base", CoralViewUdf.of(STATIC_NAME, OVERLOADED, COORDINATES) } };
+  }
+
+  /**
+   * A call with the arity of a registered overload but an operand outside its INTEGER family fails Calcite's validation
+   * like a call of the registered name does, and no artifact is fetched instead.
+   */
+  @Test(dataProvider = "wrongOperandFamilies")
+  public void testCallOutsideTheRegisteredOperandFamilyFailsExpansion(String sql, CoralViewUdf udf) {
+    assertCalciteValidationFailure(expectNativeFailure(() -> expand(sql, "v:int", udf)));
   }
 
   @DataProvider(name = "mixedArities")
@@ -396,29 +425,39 @@ public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
     assertEquals(trino.getUdfs(), Collections.emptyList());
   }
 
+  private static final String PAIR = "SELECT alias_a(x) AS a, alias_b(x) AS b FROM base";
+
   @DataProvider(name = "registeredDeclarationPairs")
   public Object[][] registeredDeclarationPairs() {
     return new Object[][] {
         // one registered candidate: the behavior this change keeps
-        { SINGLE, SINGLE_CHECKER, SINGLE_RETURN, "single_overload_udf" },
+        { PAIR, SINGLE, SINGLE_CHECKER, SINGLE_RETURN, "single_overload_udf" },
 
-        // two registered candidates
-        { OVERLOADED, ONE_CHECKER, ONE_RETURN, "overloaded_udf" } };
+        // two registered candidates, also as group keys
+        { PAIR, OVERLOADED, ONE_CHECKER, ONE_RETURN, "overloaded_udf" },
+
+        { PAIR + " GROUP BY alias_a(x), alias_b(x)", OVERLOADED, ONE_CHECKER, ONE_RETURN, "overloaded_udf" } };
   }
 
   /**
    * Two declarations of one registered class with different coordinates, called with the same operand in one
-   * projection, each keep their own declaration: Spark requires each once, and Trino, which emits both under one
-   * function name, fails on their incompatible requirements.
+   * projection, each keep their own declaration, also as group keys selecting the same overload: Spark requires each
+   * once, and Trino, which emits both under one function name, fails on their incompatible requirements.
    */
   @Test(dataProvider = "registeredDeclarationPairs")
-  public void testTwoDeclarationsOfOneRegisteredClassKeepTheirOwnCoordinates(String implementation,
+  public void testTwoDeclarationsOfOneRegisteredClassKeepTheirOwnCoordinates(String sql, String implementation,
       SqlOperandTypeChecker checker, SqlReturnTypeInference inference, String trinoName) {
-    String sql = "SELECT alias_a(x) AS a, alias_b(x) AS b FROM base";
     CoralViewUdf[] udfs = { CoralViewUdf.of("alias_a", implementation, COORDINATES), CoralViewUdf.of("alias_b",
         implementation, OTHER_COORDINATES) };
 
     RelNode rel = expand(sql, "a:int;b:int", udfs);
+    if (sql.contains("GROUP BY")) {
+      RelNode node = rel;
+      while (!(node instanceof Aggregate)) {
+        node = node.getInput(0);
+      }
+      assertEquals(((Aggregate) node).getGroupCount(), 2, RelOptUtil.toString(rel));
+    }
     VersionedSqlUserDefinedFunction a =
         assertDeclaredCall(rel, 0, "alias_a", implementation, COORDINATES, checker, inference, 1, SqlTypeName.INTEGER);
     VersionedSqlUserDefinedFunction b = assertDeclaredCall(rel, 1, "alias_b", implementation, OTHER_COORDINATES,
@@ -427,10 +466,14 @@ public class NativeRegisteredOverloadUdfLoaderIsolatedTest {
 
     SparkViewExpansion spark =
         emit(sql, "a:int;b:int", NativeRegisteredOverloadUdfLoaderIsolatedTest::spark, udfs).output;
-    assertEquals(count(spark.getSql(), "alias_a(base.x)"), 1, spark.getSql());
-    assertEquals(count(spark.getSql(), "alias_b(base.x)"), 1, spark.getSql());
-    assertEquals(fixtureRequirements(spark), Arrays.asList(sparkRequirement(implementation, "alias_a", COORDINATES),
-        sparkRequirement(implementation, "alias_b", OTHER_COORDINATES)));
+    assertEquals(count(spark.getSql(), "alias_a(base.x) a"), 1, spark.getSql());
+    assertEquals(count(spark.getSql(), "alias_b(base.x) b"), 1, spark.getSql());
+    List<SparkUDFInfo> requirements = fixtureRequirements(spark);
+    assertEquals(requirements.size(), 2, String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement(implementation, "alias_a", COORDINATES)),
+        String.valueOf(requirements));
+    assertTrue(requirements.contains(sparkRequirement(implementation, "alias_b", OTHER_COORDINATES)),
+        String.valueOf(requirements));
 
     NativeViewResolutionException e =
         expectNativeFailure(() -> emit(sql, "a:int;b:int", NativeRegisteredOverloadUdfLoaderIsolatedTest::trino, udfs));
