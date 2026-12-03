@@ -1221,13 +1221,22 @@ public class NativeViewTrinoTranslationTest {
   @Test(dataProvider = "sameBasenameStructFields")
   public void testStructFieldOfASameBasenameInputDoesNotExposeGeneratedAliases(String sql, String stored,
       List<String> expected) throws Exception {
-    LabelRejectingCatalog provider = new LabelRejectingCatalog();
+    // the all-dollar trap measures generated names only where the SQL authors none; an authored alias is logged
+    NativeViewTestCatalog provider = sql.contains("$") ? new NamingLogCatalog() : new LabelRejectingCatalog();
     provider.put(EVENTS_1, table(EVENTS_1, "k:int", "payload:struct<id:int>")).put(EVENTS_2,
         table(EVENTS_2, "k:int", "payload:struct<id:int>"));
     String trino = translate(provider, localView(ROOT, sql, struct(stored.split(";"))),
         mapping(EVENTS_1, id("trino", "db1", "events"), EVENTS_2, id("trino", "db2", "events"))).getSql();
 
-    assertEquals(provider.generatedNames, Collections.emptyList(), trino);
+    if (provider instanceof LabelRejectingCatalog) {
+      assertEquals(((LabelRejectingCatalog) provider).generatedNames, Collections.emptyList(), trino);
+    } else {
+      NamingLogCatalog log = (NamingLogCatalog) provider;
+      log.assertNoDiscoveryOf("$");
+      for (CoralObjectId named : log.named) {
+        assertFalse(named.toString().contains("$"), "an explicit alias was named: " + log.named);
+      }
+    }
     assertEquals(provider.reads(EVENTS_1), 1, trino);
     assertEquals(provider.reads(EVENTS_2), 1, trino);
     Function<RelDataTypeFactory, RelDataType> events = factory -> factory.builder().add("k", SqlTypeName.INTEGER)
@@ -1248,22 +1257,156 @@ public class NativeViewTrinoTranslationTest {
     assertEquals(actual, expected, trino);
   }
 
+  /** Records the names it canonicalizes and every discovery call, as "method catalog namespace". */
+  private static final class NamingLogCatalog extends NativeViewTestCatalog {
+    private final List<CoralObjectId> named = new ArrayList<>();
+    private final List<String> discovered = new ArrayList<>();
+
+    @Override
+    public CoralObjectId canonicalize(CoralObjectId id) {
+      named.add(id);
+      return super.canonicalize(id);
+    }
+
+    @Override
+    public List<String> getCatalogNames() {
+      discovered.add("getCatalogNames");
+      return super.getCatalogNames();
+    }
+
+    @Override
+    public List<List<String>> getNamespaces(String catalog) {
+      discovered.add("getNamespaces " + catalog);
+      return super.getNamespaces(catalog);
+    }
+
+    @Override
+    public boolean namespaceExists(String catalog, List<String> namespace) {
+      discovered.add("namespaceExists " + catalog + " " + namespace);
+      return super.namespaceExists(catalog, namespace);
+    }
+
+    @Override
+    public List<String> getTableNames(String catalog, List<String> namespace) {
+      discovered.add("getTableNames " + catalog + " " + namespace);
+      return super.getTableNames(catalog, namespace);
+    }
+
+    private void assertNoDiscoveryOf(String name) {
+      for (String call : discovered) {
+        assertFalse(call.contains(name), "discovered " + discovered);
+      }
+    }
+  }
+
+  private static final String SAME_BASENAME_JOIN = " FROM db1.events JOIN db2.events ON db1.events.k = db2.events.k";
+
   /**
-   * A raw qualifier spelled like a generated alias does not bind to the occurrence it would label: it fails as invalid
-   * SQL, and no generated name reaches the provider.
+   * An authored qualifier spelled like a generated alias, `events$1`, that the provider does not remap names no
+   * input: it fails as invalid SQL, and nothing is discovered or read because of it. The provider may be asked to name
+   * it, as it would any eligible authored qualifier.
    */
   @Test
   public void testGuessedGeneratedQualifierDoesNotBind() {
-    LabelRejectingCatalog provider = new LabelRejectingCatalog();
+    NamingLogCatalog provider = new NamingLogCatalog();
     provider.put(EVENTS_1, table(EVENTS_1, "k:int", "payload:struct<id:int>")).put(EVENTS_2,
         table(EVENTS_2, "k:int", "payload:struct<id:int>"));
-    String sql = "SELECT `events$1`.payload.id AS v FROM db1.events JOIN db2.events ON db1.events.k = db2.events.k";
+    String sql = "SELECT `events$1`.payload.id AS v" + SAME_BASENAME_JOIN;
 
     NativeViewResolutionException e =
         expectNativeFailure(() -> translate(provider, localView(ROOT, sql, struct("v:int")),
             mapping(EVENTS_1, id("trino", "db1", "events"), EVENTS_2, id("trino", "db2", "events"))));
     assertFailure(e, INVALID_SQL, EXPAND, ROOT);
-    assertEquals(provider.generatedNames, Collections.emptyList());
+    provider.assertNoDiscoveryOf("events$1");
+    assertEquals(provider.totalReads(), provider.reads(EVENTS_1) + provider.reads(EVENTS_2));
+  }
+
+  @DataProvider(name = "dollarShapedRemaps")
+  public Object[][] dollarShapedRemaps() {
+    CoralObjectId namespaceName = id("oh", "events$1", "payload");
+    CoralObjectId catalogName = id("events$1", "db1", "payload");
+    return new Object[][] {
+        // a namespace events$1 that the provider remaps to db1.events, written leading and after the catalog
+        { "SELECT `events$1`.payload.id AS v" + SAME_BASENAME_JOIN, "v:int", namespaceName, false, Collections
+            .singletonList("20") },
+
+        { "SELECT oh.`events$1`.payload.id AS v" + SAME_BASENAME_JOIN, "v:int", namespaceName, false, Collections
+            .singletonList("20") },
+
+        { "SELECT oh.`events$1`.payload.*" + SAME_BASENAME_JOIN, "k:int;id:int", namespaceName, false, Collections
+            .singletonList("2|20") },
+
+        // a recognized catalog events$1 whose name the provider remaps to db1.events
+        { "SELECT `events$1`.db1.payload.id AS v" + SAME_BASENAME_JOIN, "v:int", catalogName, true, Collections
+            .singletonList("20") },
+
+        { "SELECT `events$1`.db1.payload.*" + SAME_BASENAME_JOIN, "k:int;id:int", catalogName, true, Collections
+            .singletonList("2|20") } };
+  }
+
+  /**
+   * An authored dollar-shaped qualifier is an ordinary eligible name: when the provider remaps it to db1.events, it
+   * binds to that input, with its INT id, not the STRING id of db2.events. Only the exact authored name is named, the
+   * remap path and the catalog decoy are never discovered or read, and after expansion the translation makes no
+   * provider call; the mapper sees only the canonical inputs. Executed over db1.events (k, id) {(1, 10), (2, 20)} and
+   * db2.events {(2, "s")}.
+   */
+  @Test(dataProvider = "dollarShapedRemaps")
+  public void testDollarShapedQualifierBindsThroughProviderRemap(String sql, String stored, CoralObjectId authored,
+      boolean catalog, List<String> expected) throws Exception {
+    CoralObjectId decoy = id("events$1", "dbx", "decoy");
+    NamingLogCatalog provider = new NamingLogCatalog();
+    provider.canonicalizeWith(id -> id.equals(authored) ? EVENTS_1 : id)
+        .put(EVENTS_1, table(EVENTS_1, "k:int", "id:int")).put(EVENTS_2, table(EVENTS_2, "k:int", "id:string"));
+    if (catalog) {
+      provider.put(decoy, table(decoy, "x:int")).failOn(decoy,
+          new IllegalStateException("sentinel: the catalog decoy must not be read"));
+    }
+    List<CoralObjectId> mapped = new ArrayList<>();
+
+    String trino;
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, ROOT, localView(ROOT, sql, struct(stored.split(";"))))) {
+      request.expand();
+      int reads = provider.totalReads();
+      IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call after expansion");
+      provider.onRead(id -> {
+        throw sentinel;
+      }).failDiscoveryWith(sentinel).canonicalizeWith(id -> {
+        throw sentinel;
+      });
+      trino = RelToTrinoConverter.convert(request, source -> {
+        mapped.add(source);
+        return Optional.of(id("trino", source.getNamespace().get(0), source.getName()));
+      }).getSql();
+      assertEquals(provider.totalReads(), reads, trino);
+    }
+    assertTrue(provider.named.contains(authored), "named " + provider.named);
+    provider.assertNoDiscoveryOf("events$1");
+    provider.assertNoDiscoveryOf("payload");
+    assertEquals(new HashSet<>(mapped), new HashSet<>(Arrays.asList(EVENTS_1, EVENTS_2)), trino);
+    assertEquals(provider.reads(EVENTS_1), 1, trino);
+    assertEquals(provider.reads(EVENTS_2), 1, trino);
+    assertEquals(provider.totalReads(), 2, trino);
+
+    Map<List<String>, EmittedTrinoSqlRunner.Table> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "events"),
+        new EmittedTrinoSqlRunner.Table(
+            factory -> factory.builder().add("k", SqlTypeName.INTEGER).add("id", SqlTypeName.INTEGER).build(),
+            Arrays.asList(new Object[] { 1, 10 }, new Object[] { 2, 20 })));
+    tables.put(Arrays.asList("trino", "db2", "events"),
+        new EmittedTrinoSqlRunner.Table(
+            factory -> factory.builder().add("k", SqlTypeName.INTEGER).add("id", SqlTypeName.VARCHAR).build(),
+            Collections.singletonList(new Object[] { 2, "s" })));
+    List<String> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.runTyped(trino, tables)) {
+      List<String> values = new ArrayList<>();
+      for (Object value : row) {
+        values.add(String.valueOf(value));
+      }
+      actual.add(String.join("|", values));
+    }
+    assertEquals(actual, expected, trino);
   }
 
   /** A struct value the in-memory engine can dereference in any plan shape. */
