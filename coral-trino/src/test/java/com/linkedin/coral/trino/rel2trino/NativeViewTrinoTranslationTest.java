@@ -18,6 +18,8 @@ import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlTypeFamily;
@@ -791,5 +793,67 @@ public class NativeViewTrinoTranslationTest {
     }
     Collections.sort(actual);
     assertEquals(actual, Arrays.asList(7, 8), trino);
+  }
+
+  @DataProvider(name = "unrelatedSiblingCorrelations")
+  public Object[][] unrelatedSiblingCorrelations() {
+    String correlated = "SELECT db1.x FROM db1.db1 WHERE EXISTS (SELECT 1 FROM db1.base WHERE db1.base.x = db1.x)";
+    return new Object[][] {
+        // an unrelated sibling subquery scans another relation named db1
+        { correlated + " AND EXISTS (SELECT 1 FROM db2.db1)", Collections.singletonList(2), true },
+
+        // controls: without the sibling, and with a sibling of another basename
+        { correlated, Collections.singletonList(2), true },
+
+        { correlated + " AND EXISTS (SELECT 1 FROM db2.other)", Collections.singletonList(2), true },
+
+        // control: the outer-vs-outer predicate keeps 1, so the result tells the two bindings apart
+        { "SELECT o.x FROM db1.db1 o WHERE o.base.x = o.x AND EXISTS (SELECT 1 FROM db1.base i)", Collections
+            .singletonList(1), false } };
+  }
+
+  /**
+   * The outer relation db1.db1 has x and a struct base with field x; the inner db1.base.x is the nearer binding.
+   * Executed over db1.db1 (x, base.x) rows (1, 1) and (2, 9) and db1.base {2, 3}, the correlated predicate keeps only
+   * 2. An unrelated sibling scanning another relation named db1 must not turn it into the outer-vs-outer predicate.
+   */
+  @Test(dataProvider = "unrelatedSiblingCorrelations")
+  public void testUnrelatedSiblingKeepsTheInnerCorrelation(String sql, List<Integer> expected, boolean correlated)
+      throws Exception {
+    CoralObjectId outer = id("oh", "db1", "db1");
+    CoralObjectId sibling = id("oh", "db2", "db1");
+    CoralObjectId other = id("oh", "db2", "other");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(BASE, table(BASE, "x:int"))
+        .put(outer, table(outer, "x:int", "base:struct<x:int>")).put(sibling, table(sibling, "x:int"))
+        .put(other, table(other, "x:int"));
+    String trino = translate(provider, localView(ROOT, sql, struct("x:int")), mapping(BASE, id("trino", "db1", "base"),
+        outer, id("trino", "db1", "db1"), sibling, id("trino", "db2", "db1"), other, id("trino", "db2", "other")))
+        .getSql();
+    if (correlated) {
+      Matcher inner = Pattern.compile("\"trino\"\\.\"db1\"\\.\"base\" AS \"([^\"]+)\"").matcher(trino);
+      assertTrue(inner.find(), trino);
+      assertTrue(count(trino, "(?<!\\.)" + Pattern.quote("\"" + inner.group(1) + "\".\"x\"")) > 0,
+          "the predicate does not read the inner scan: " + trino);
+    }
+
+    Function<RelDataTypeFactory, RelDataType> xOnly =
+        factory -> factory.builder().add("x", SqlTypeName.INTEGER).build();
+    Map<List<String>, EmittedTrinoSqlRunner.Table> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "db1"),
+        new EmittedTrinoSqlRunner.Table(
+            factory -> factory.builder().add("x", SqlTypeName.INTEGER)
+                .add("base", factory.builder().add("x", SqlTypeName.INTEGER).build()).build(),
+            Arrays.asList(new Object[] { 1, new Object[] { 1 } }, new Object[] { 2, new Object[] { 9 } })));
+    tables.put(Arrays.asList("trino", "db1", "base"),
+        new EmittedTrinoSqlRunner.Table(xOnly, Arrays.asList(new Object[] { 2 }, new Object[] { 3 })));
+    tables.put(Arrays.asList("trino", "db2", "db1"),
+        new EmittedTrinoSqlRunner.Table(xOnly, Collections.singletonList(new Object[] { 5 })));
+    tables.put(Arrays.asList("trino", "db2", "other"),
+        new EmittedTrinoSqlRunner.Table(xOnly, Collections.singletonList(new Object[] { 5 })));
+    List<Integer> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.runTyped(trino, tables)) {
+      actual.add((Integer) row.get(0));
+    }
+    assertEquals(actual, expected, trino);
   }
 }

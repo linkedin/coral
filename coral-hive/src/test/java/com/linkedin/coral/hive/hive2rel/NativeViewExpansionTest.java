@@ -1125,6 +1125,80 @@ public class NativeViewExpansionTest {
     assertEquals(missingListings, Collections.emptyList());
   }
 
+  @DataProvider(name = "expressionOnlyCatalogPaths")
+  public Object[][] expressionOnlyCatalogPaths() {
+    return new Object[][] {
+        // a two-component catalog path to a relation that is not in FROM
+        { "SELECT elsewhere.base.x FROM oh.base", false },
+
+        // the same spelling is a local alias, its struct column and a field
+        { "SELECT elsewhere.base.x FROM derivedval elsewhere JOIN oh.base ON TRUE", true },
+
+        // controls: the in-scope catalog path, and an alias not spelled like a catalog
+        { "SELECT oh.base.x FROM oh.base", true }, { "SELECT z.base.x FROM derivedval z JOIN oh.base ON TRUE", true } };
+  }
+
+  /**
+   * The catalog elsewhere has a table base, which only an expression names. It is never read: the out-of-scope path
+   * fails validation, and the alias elsewhere binds to its own struct column.
+   */
+  @Test(dataProvider = "expressionOnlyCatalogPaths")
+  public void testExpressionOnlyCatalogPathIsNotRead(String sql, boolean binds) throws Exception {
+    CoralObjectId inScope = id("oh", "base");
+    CoralObjectId elsewhere = id("elsewhere", "base");
+    CoralObjectId derived = id("oh", "db1", "derivedval");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(inScope, table(inScope, "x:int"))
+        .put(elsewhere, table(elsewhere, "x:string")).put(derived, table(derived, "base:struct<x:int>"))
+        .failOn(elsewhere, new IllegalStateException("sentinel: an expression-only relation must not be read"));
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("x:int")))) {
+      if (binds) {
+        RelNode rel = request.expand();
+        assertEquals(rel.getRowType().getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.INTEGER, sql);
+      } else {
+        assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+      }
+    }
+    assertEquals(provider.reads(elsewhere), 0, sql);
+  }
+
+  @DataProvider(name = "tableBesideSamePathNamespace")
+  public Object[][] tableBesideSamePathNamespace() {
+    return new Object[][] { { "SELECT x FROM oh.db1.base", true, id("oh", "db1", "base") },
+
+        { "SELECT x FROM base", true, id("oh", "db1", "base") },
+
+        // the deeper table in the namespace that shares the table's path
+        { "SELECT y FROM oh.db1.base.other", true, id("oh", "db1", "base", "other") },
+
+        // control: the same table without the colliding namespace
+        { "SELECT x FROM oh.db1.base", false, id("oh", "db1", "base") } };
+  }
+
+  /**
+   * The provider has both a table oh.db1.base and a namespace oh.db1.base holding the table other. Each FROM binds the
+   * terminal table it names.
+   */
+  @Test(dataProvider = "tableBesideSamePathNamespace")
+  public void testTableBindsBesideANamespaceWithTheSamePath(String sql, boolean withNamespace, CoralObjectId expected)
+      throws Exception {
+    CoralObjectId base = id("oh", "db1", "base");
+    CoralObjectId deeper = id("oh", "db1", "base", "other");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(base, table(base, "x:int"));
+    if (withNamespace) {
+      provider.put(deeper, table(deeper, "y:string"));
+    }
+    CoralObjectId root = id("oh", "db1", "root");
+    String stored = sql.startsWith("SELECT y") ? "y:string" : "x:int";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct(stored)))) {
+      assertEquals(scanIds(request, request.expand()), Collections.singletonList(expected), sql);
+    }
+  }
+
   /** A quoted name containing a dot is one component, not a namespace separator. */
   @Test
   public void testQuotedDottedIdentifierIsOneComponent() throws Exception {
