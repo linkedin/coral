@@ -239,8 +239,10 @@ public class NativeViewAvroSchemaTest {
     assertEquals(fieldType(schema, "w").getType(), Schema.Type.DOUBLE);
   }
 
+  private static final String PARTNER_DOC = "partner-only doc for x";
   private static final String RIGHT_PARTNER_AVRO = "{\"type\":\"record\",\"name\":\"right_t\",\"namespace\":\"db1\","
-      + "\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"x\",\"type\":[\"int\"]}]}";
+      + "\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"x\",\"type\":[\"int\"],\"doc\":\"" + PARTNER_DOC
+      + "\"}]}";
 
   /** A right table whose required x carries the single-branch partner Avro union ["int"]. */
   private static NativeViewTestCatalog providerWithPartnerUnion() {
@@ -257,7 +259,9 @@ public class NativeViewAvroSchemaTest {
     NativeCoralView root =
         localView(ROOT, "SELECT l.id, r.x FROM base l JOIN right_t r ON l.id = r.id", struct("id:int", "x:int"));
 
-    Schema x = infer(providerWithPartnerUnion(), root).getField("x").schema();
+    Schema.Field field = infer(providerWithPartnerUnion(), root).getField("x");
+    assertEquals(field.doc(), PARTNER_DOC);
+    Schema x = field.schema();
 
     assertFalse(isNullable(x), x.toString());
     assertEquals(nonNull(x).getType(), Schema.Type.INT);
@@ -269,7 +273,9 @@ public class NativeViewAvroSchemaTest {
     NativeCoralView root =
         localView(ROOT, "SELECT l.id, r.x FROM base l LEFT JOIN right_t r ON l.id = r.id", struct("id:int", "x:int"));
 
-    Schema x = infer(providerWithPartnerUnion(), root).getField("x").schema();
+    Schema.Field field = infer(providerWithPartnerUnion(), root).getField("x");
+    assertEquals(field.doc(), PARTNER_DOC);
+    Schema x = field.schema();
 
     assertEquals(x.getType(), Schema.Type.UNION, x.toString());
     for (Schema branch : x.getTypes()) {
