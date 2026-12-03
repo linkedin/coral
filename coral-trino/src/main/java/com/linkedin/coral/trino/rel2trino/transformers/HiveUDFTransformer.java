@@ -40,11 +40,9 @@ public class HiveUDFTransformer extends SqlCallTransformer {
   @Override
   protected boolean condition(SqlCall sqlCall) {
     final SqlOperator operator = sqlCall.getOperator();
-    if (!(operator instanceof VersionedSqlUserDefinedFunction)) {
-      return false;
-    }
-    final String operatorName = ((VersionedSqlUserDefinedFunction) operator).getImplementationName();
-    return operatorName.contains(".") && !operatorName.equals(".");
+    final String operatorName = operator.getName();
+    return operator instanceof VersionedSqlUserDefinedFunction && operatorName.contains(".")
+        && !operatorName.equals(".");
   }
 
   @Override

@@ -12,7 +12,9 @@ import java.util.Objects;
 
 
 /**
- * Immutable descriptor of a user-defined function applicable to a native view definition, as supplied by the caller.
+ * Immutable descriptor of a user-defined function declaration, as supplied by the caller. Native view resolution does
+ * not support external declarations: a definition that carries one is rejected as unsupported, and none is ever
+ * resolved or loaded.
  */
 public final class CoralViewUdf {
   private final String authoredName;

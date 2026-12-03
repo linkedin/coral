@@ -45,7 +45,6 @@ import org.apache.hadoop.hive.metastore.api.Table;
 
 import com.linkedin.coral.com.google.common.collect.ImmutableList;
 import com.linkedin.coral.com.google.common.collect.Iterables;
-import com.linkedin.coral.common.catalog.CoralViewDefinition;
 import com.linkedin.coral.common.functions.CoralSqlUnnestOperator;
 import com.linkedin.coral.common.functions.Function;
 import com.linkedin.coral.common.functions.FunctionFieldReferenceOperator;
@@ -117,13 +116,14 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
 
   /**
    * Creates a parse tree for the SQL of a native view definition. Relation names may carry a catalog and a
-   * multi-level namespace, and function names resolve against the UDFs declared by {@code definition}.
+   * multi-level namespace. Function names resolve as for a Hive view that has no defining table: built-in and
+   * statically registered functions only, so nothing is ever loaded.
    */
-  public SqlNode processNative(String sql, CoralViewDefinition definition) {
+  public SqlNode processNative(String sql) {
     ParseDriver pd = new CoralParseDriver(true);
     try {
       ASTNode root = pd.parse(sql);
-      return processAST(root, new ParseContext(definition));
+      return processAST(root, new ParseContext(true));
     } catch (ParseException e) {
       throw new RuntimeException(e);
     }
@@ -134,9 +134,6 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
   }
 
   private Function resolveFunction(String functionName, ParseContext ctx, int numOfOperands) {
-    if (ctx.nativeView != null) {
-      return functionResolver.tryResolveNative(functionName, ctx.nativeView.getUdfs(), numOfOperands);
-    }
     return functionResolver.tryResolve(functionName, ctx.hiveTable.orElse(null), numOfOperands);
   }
 
@@ -207,8 +204,7 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
   private SqlNode visitLateralViewUDTF(List<SqlNode> sqlNodes, List<SqlNode> aliasOperands, SqlCall tableFunctionCall) {
     SqlNode lateralCall = SqlStdOperatorTable.LATERAL.createCall(ZERO,
         new SqlLateralOperator(SqlKind.COLLECTION_TABLE).createCall(ZERO, tableFunctionCall));
-    final String functionName =
-        ((VersionedSqlUserDefinedFunction) tableFunctionCall.getOperator()).getImplementationName();
+    final String functionName = tableFunctionCall.getOperator().getName();
     ImmutableList<String> fieldNames =
         StaticHiveFunctionRegistry.UDTF_RETURN_FIELD_NAME_MAP.getOrDefault(functionName, null);
     if (fieldNames == null) {
@@ -768,7 +764,7 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
       if (ast.getType() == HiveParser.TOK_CTE) {
         // Child of type TOK_CTE represents the "WITH" list
         /** See {@link #visitCTE(ASTNode, ParseContext) visitCTE} for the return value */
-        cte = visit(ast, ctx.nativeView != null ? ctx.fresh() : new ParseContext((Table) null));
+        cte = visit(ast, ctx.nativeView ? ctx.fresh() : new ParseContext((Table) null));
       } else {
         // The return values are ignored since all other children of SELECT query will be captures via ParseConext qc.
         visit(ast, qc);
@@ -1087,7 +1083,8 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
   static class ParseContext {
     @SuppressWarnings("OptionalUsedAsFieldOrParameterType")
     private final Optional<Table> hiveTable;
-    private final CoralViewDefinition nativeView;
+    // Whether the SQL is that of a native view definition, which has no defining Hive table.
+    private final boolean nativeView;
     SqlNodeList keywords;
     SqlNode from;
     SqlNodeList selects;
@@ -1099,15 +1096,15 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
 
     ParseContext(@Nullable Table hiveTable) {
       this.hiveTable = Optional.ofNullable(hiveTable);
-      this.nativeView = null;
+      this.nativeView = false;
     }
 
     /** A context with the same function resolution scope and none of the query clauses collected so far. */
     ParseContext fresh() {
-      return nativeView != null ? new ParseContext(nativeView) : new ParseContext(hiveTable.orElse(null));
+      return nativeView ? new ParseContext(true) : new ParseContext(hiveTable.orElse(null));
     }
 
-    ParseContext(CoralViewDefinition nativeView) {
+    ParseContext(boolean nativeView) {
       this.hiveTable = Optional.empty();
       this.nativeView = nativeView;
     }

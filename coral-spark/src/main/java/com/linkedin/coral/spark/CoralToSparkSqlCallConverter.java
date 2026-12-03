@@ -156,7 +156,7 @@ public class CoralToSparkSqlCallConverter extends SqlShuttle {
         new OperatorRenameSqlCallTransformer(SqlStdOperatorTable.CARDINALITY, 1, "size"),
 
         // Fall back to the original Hive UDF defined in StaticHiveFunctionRegistry after failing to apply transformers above
-        new HiveUDFTransformer(sparkUDFInfos, suppliedScalaVersion == null),
+        new HiveUDFTransformer(sparkUDFInfos),
 
         // Transform `generic_project` function
         new FuzzyUnionGenericProjectTransformer(sparkUDFInfos));

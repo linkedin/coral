@@ -21,8 +21,6 @@ import org.apache.calcite.util.Util;
 
 import com.linkedin.coral.common.functions.Function;
 import com.linkedin.coral.hive.hive2rel.functions.HiveFunctionResolver;
-import com.linkedin.coral.hive.hive2rel.functions.NativeBoundUdf;
-import com.linkedin.coral.hive.hive2rel.functions.NativeOverloadGroup;
 
 
 /**
@@ -49,16 +47,6 @@ public class DaliOperatorTable implements SqlOperatorTable {
   @Override
   public void lookupOperatorOverloads(SqlIdentifier sqlIdentifier, SqlFunctionCategory sqlFunctionCategory,
       SqlSyntax sqlSyntax, List<SqlOperator> list, SqlNameMatcher sqlNameMatcher) {
-    if (sqlIdentifier instanceof NativeBoundUdf.BoundName) {
-      // A bound native UDF is found by the identity of its own operator, never by its class name.
-      list.add(((NativeBoundUdf.BoundName) sqlIdentifier).operator());
-      return;
-    }
-    if (sqlIdentifier instanceof NativeOverloadGroup.GroupName) {
-      // The registered overloads of a declared native UDF, each carrying the declaration of the call.
-      list.addAll(((NativeOverloadGroup.GroupName) sqlIdentifier).candidates());
-      return;
-    }
     String functionName = Util.last(sqlIdentifier.names);
     Collection<Function> functions = funcResolver.resolve(functionName);
     functions.stream().map(Function::getSqlOperator).collect(Collectors.toCollection(() -> list));

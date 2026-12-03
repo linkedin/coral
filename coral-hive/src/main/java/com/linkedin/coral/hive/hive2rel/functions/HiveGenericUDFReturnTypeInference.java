@@ -5,8 +5,6 @@
  */
 package com.linkedin.coral.hive.hive2rel.functions;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.lang.reflect.Array;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -14,7 +12,6 @@ import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
-import java.util.ArrayList;
 import java.util.List;
 
 import org.apache.calcite.rel.type.RelDataType;
@@ -28,25 +25,16 @@ import org.apache.hadoop.hive.serde2.typeinfo.TypeInfoUtils;
 import com.linkedin.coral.common.TypeConverter;
 
 
-public class HiveGenericUDFReturnTypeInference implements SqlReturnTypeInference, AutoCloseable {
+public class HiveGenericUDFReturnTypeInference implements SqlReturnTypeInference {
   private final String _udfClassName;
   private final List<String> _udfDependencies;
   private final ArtifactsResolver _artifactsResolver;
   private URLClassLoader _udfClassLoader = null;
 
   public HiveGenericUDFReturnTypeInference(String udfClassName, List<String> udfDependencies) {
-    this(udfClassName, udfDependencies, true);
-  }
-
-  /**
-   * @param logArtifactDetails whether artifact resolution may log the coordinates it works on; native views do not
-   */
-  public HiveGenericUDFReturnTypeInference(String udfClassName, List<String> udfDependencies,
-      boolean logArtifactDetails) {
     _udfClassName = udfClassName;
-    // Retrying a load may append a dependency, which must stay with this loader and never reach the caller's list.
-    _udfDependencies = new ArrayList<>(udfDependencies);
-    _artifactsResolver = new ArtifactsResolver(logArtifactDetails);
+    _udfDependencies = udfDependencies;
+    _artifactsResolver = new ArtifactsResolver();
   }
 
   @Override
@@ -120,28 +108,11 @@ public class HiveGenericUDFReturnTypeInference implements SqlReturnTypeInference
     } catch (NoClassDefFoundError error) {
       if (error.getMessage().contains("GenericUDF")) {
         // If GenericUDF class could not be found, add `hive-exec:core` in `_udfDependencies` to download the missing class
-        close(); // release the loader being replaced, then re-download
+        _udfClassLoader = null; // set it to null to re-download
         _udfDependencies.add("org.apache.hive:hive-exec:1.1.0");
         return Class.forName(_udfClassName, true, getUdfClassLoader());
       }
       throw error;
-    }
-  }
-
-  /**
-   * Closes the class loader created to load the UDF, if any. Only the loader this instance created is closed; its
-   * parent, the system class loader, is shared and untouched.
-   */
-  @Override
-  public void close() {
-    URLClassLoader loader = _udfClassLoader;
-    _udfClassLoader = null;
-    if (loader != null) {
-      try {
-        loader.close();
-      } catch (IOException e) {
-        throw new UncheckedIOException("Unable to close the class loader of " + _udfClassName, e);
-      }
     }
   }
 

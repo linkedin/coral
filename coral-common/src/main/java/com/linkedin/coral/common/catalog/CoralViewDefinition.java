@@ -15,8 +15,11 @@ import javax.annotation.Nullable;
 
 /**
  * Immutable, caller-captured definition of a native view: the authored SQL exactly as stored, its source dialect,
- * the authoring defaults (catalog and namespace) used to resolve unqualified references, and the UDFs that apply.
- * A {@code null} default catalog means the catalog that owns the view.
+ * the authoring defaults (catalog and namespace) used to resolve unqualified references. A {@code null} default
+ * catalog means the catalog that owns the view.
+ *
+ * <p>The list of UDFs is a compatibility surface only: native resolution supports no external function declarations,
+ * so OpenHouse supplies an empty list, and a definition that supplies a nonempty one is rejected as unsupported.
  */
 public final class CoralViewDefinition {
   private final String sql;

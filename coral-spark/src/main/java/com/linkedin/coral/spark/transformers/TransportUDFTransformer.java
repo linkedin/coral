@@ -72,8 +72,8 @@ public class TransportUDFTransformer extends SqlCallTransformer {
     if (suppliedScalaVersion == null) {
       scalaVersion = getScalaVersionOfSpark();
     }
-    if (!(sqlCall.getOperator() instanceof VersionedSqlUserDefinedFunction) || !hiveUDFClassName
-        .equalsIgnoreCase(((VersionedSqlUserDefinedFunction) sqlCall.getOperator()).getImplementationName())) {
+    if (!(sqlCall.getOperator() instanceof VersionedSqlUserDefinedFunction)
+        || !hiveUDFClassName.equalsIgnoreCase(sqlCall.getOperator().getName())) {
       return false;
     }
     if (suppliedScalaVersion != null) {

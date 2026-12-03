@@ -52,9 +52,8 @@ import static com.linkedin.coral.hive.hive2rel.HiveSqlConformance.HIVE_SQL;
  * type factory and planner cluster. Unqualified relations resolve against the definition's own default catalog and
  * namespace, so two definitions in one request can resolve the same spelling to different objects.
  *
- * <p>A scope owns its function resolver and so the class loaders created to type dynamically loaded UDFs; they are
- * released by {@link #close()}. A scope created without a definition validates SQL whose relations are already
- * fully qualified canonical identities.
+ * <p>Functions resolve as for a Hive view without a defining table: built-in and statically registered functions
+ * only. Nothing is loaded, so a scope holds nothing to release on {@link #close()}.
  */
 final class NativeViewScope implements AutoCloseable {
   private static final RelOptTable.ViewExpander NO_VIEW_EXPANDER = (rowType, queryString, schemaPath, viewPath) -> {
@@ -92,7 +91,7 @@ final class NativeViewScope implements AutoCloseable {
     // Relations are qualified before validation, so resolution never completes a name from a default path.
     List<List<String>> schemaPaths = ImmutableList.<List<String>> of(ImmutableList.<String> of());
 
-    this.functionResolver = new HiveFunctionResolver(new StaticHiveFunctionRegistry(), new ConcurrentHashMap<>(), true);
+    this.functionResolver = new HiveFunctionResolver(new StaticHiveFunctionRegistry(), new ConcurrentHashMap<>());
     SqlOperatorTable operatorTable =
         ChainedSqlOperatorTable.of(SqlStdOperatorTable.instance(), new DaliOperatorTable(functionResolver));
     CalciteCatalogReader catalogReader =
@@ -114,7 +113,7 @@ final class NativeViewScope implements AutoCloseable {
 
   /** Parses {@code definition}. Conversions that depend on bound types are made when it is converted. */
   SqlNode parse(CoralViewDefinition definition) {
-    SqlNode sqlNode = parseTreeBuilder.processNative(trimParenthesis(definition.getSql()), definition);
+    SqlNode sqlNode = parseTreeBuilder.processNative(trimParenthesis(definition.getSql()));
     NativeRelationQualifier qualifier = new NativeRelationQualifier(this);
     qualifier.qualify(sqlNode);
     relations = qualifier.relations();
@@ -334,7 +333,7 @@ final class NativeViewScope implements AutoCloseable {
 
   @Override
   public void close() {
-    functionResolver.close();
+    // Nothing is loaded for a native view, so there is nothing to release.
   }
 
   private static String trimParenthesis(String value) {

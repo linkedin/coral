@@ -43,45 +43,31 @@ public class HiveUDFTransformer extends SqlCallTransformer {
           // for unit test
           "com.linkedin.coral.hive.hive2rel.CoralTestUnsupportedUDF");
   private final Set<SparkUDFInfo> sparkUDFInfos;
-  private final boolean logArtifacts;
 
   public HiveUDFTransformer(Set<SparkUDFInfo> sparkUDFInfos) {
-    this(sparkUDFInfos, true);
-  }
-
-  /**
-   * @param logArtifacts whether to log the artifact coordinates of the function; native views do not, because
-   *                     coordinates may carry credentials
-   */
-  public HiveUDFTransformer(Set<SparkUDFInfo> sparkUDFInfos, boolean logArtifacts) {
     this.sparkUDFInfos = sparkUDFInfos;
-    this.logArtifacts = logArtifacts;
   }
 
   @Override
   protected boolean condition(SqlCall sqlCall) {
     final SqlOperator operator = sqlCall.getOperator();
-    if (!(operator instanceof VersionedSqlUserDefinedFunction)) {
-      return false;
-    }
-    final String operatorName = ((VersionedSqlUserDefinedFunction) operator).getImplementationName();
-    return operatorName.contains(".") && !operatorName.equals(".");
+    final String operatorName = operator.getName();
+    return operator instanceof VersionedSqlUserDefinedFunction && operatorName.contains(".")
+        && !operatorName.equals(".");
   }
 
   @Override
   protected SqlCall transform(SqlCall sqlCall) {
     final VersionedSqlUserDefinedFunction operator = (VersionedSqlUserDefinedFunction) sqlCall.getOperator();
-    final String operatorName = operator.getImplementationName();
+    final String operatorName = operator.getName();
     if (UNSUPPORTED_HIVE_UDFS.contains(operatorName)) {
       throw new UnsupportedUDFException(operatorName);
     }
     final String originalViewTextFunctionName = operator.getOriginalViewTextFunctionName();
     final List<String> dependencies = operator.getIvyDependencies();
     List<URI> listOfUris = dependencies.stream().map(URI::create).collect(Collectors.toList());
-    if (logArtifacts) {
-      LOG.info("Function: {} is not a Builtin UDF or Transport UDF. We fall back to its Hive "
-          + "function with ivy dependency: {}", operatorName, String.join(",", dependencies));
-    }
+    LOG.info("Function: {} is not a Builtin UDF or Transport UDF. We fall back to its Hive "
+        + "function with ivy dependency: {}", operatorName, String.join(",", dependencies));
     final SparkUDFInfo sparkUDFInfo = new SparkUDFInfo(operator.getFunctionClassName(), originalViewTextFunctionName,
         listOfUris, SparkUDFInfo.UDFTYPE.HIVE_CUSTOM_UDF);
     sparkUDFInfos.add(sparkUDFInfo);

@@ -87,7 +87,6 @@ public class DataTypeDerivedSqlCallConverter extends SqlShuttle {
     @Override
     public SqlNode visit(SqlCall sqlCall) {
       if (sqlCall instanceof SqlBasicCall && sqlCall.getOperator() instanceof VersionedSqlUserDefinedFunction
-          && !((VersionedSqlUserDefinedFunction) sqlCall.getOperator()).isNativeBound()
           && sqlCall.getOperator().getName().contains(".")) {
         // Register versioned SqlUserDefinedFunctions in RelConverter's dynamicFunctionRegistry.
         // This enables the SqlValidator to derive RelDataType for SqlCalls that involve these operators.

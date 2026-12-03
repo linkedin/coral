@@ -7,9 +7,7 @@ package com.linkedin.coral.hive.hive2rel.functions;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
@@ -33,7 +31,6 @@ import org.apache.hadoop.hive.metastore.api.Table;
 import com.linkedin.coral.com.google.common.base.Preconditions;
 import com.linkedin.coral.com.google.common.collect.ImmutableList;
 import com.linkedin.coral.common.HiveCalciteTableAdapter;
-import com.linkedin.coral.common.catalog.CoralViewUdf;
 import com.linkedin.coral.common.functions.Function;
 import com.linkedin.coral.common.functions.FunctionRegistry;
 import com.linkedin.coral.common.functions.UnknownSqlFunctionException;
@@ -52,25 +49,8 @@ public class HiveFunctionResolver {
   public final FunctionRegistry registry;
   private final ConcurrentHashMap<String, Function> dynamicFunctionRegistry;
   private final List<SqlOperator> operators;
-  // Null unless this resolver owns the loaders it creates, which only a native request, that closes its resolvers,
-  // does. Legacy resolvers are never closed, so tracking their loaders would only keep them reachable.
-  private final List<AutoCloseable> ownedInferences;
-  // The inference of each declaration, and the function of each declaration and arity, of a native request.
-  private final Map<List<Object>, HiveGenericUDFReturnTypeInference> nativeInferences = new HashMap<>();
-  private final Map<List<Object>, Function> nativeFunctions = new HashMap<>();
-  private final Map<List<Object>, String> comparisonNames = new HashMap<>();
 
   public HiveFunctionResolver(FunctionRegistry registry, ConcurrentHashMap<String, Function> dynamicRegistry) {
-    this(registry, dynamicRegistry, false);
-  }
-
-  /**
-   * @param ownsLoaders whether the caller will {@link #close()} this resolver, which then releases the class loaders
-   *                    it created to infer the return types of dynamically loaded UDFs
-   */
-  public HiveFunctionResolver(FunctionRegistry registry, ConcurrentHashMap<String, Function> dynamicRegistry,
-      boolean ownsLoaders) {
-    this.ownedInferences = ownsLoaders ? new ArrayList<>() : null;
     this.registry = registry;
     this.dynamicFunctionRegistry = dynamicRegistry;
     this.operators = new ArrayList<>(SqlStdOperatorTable.instance().getOperatorList());
@@ -147,105 +127,6 @@ public class HiveFunctionResolver {
     if (functions.isEmpty() && hiveTable != null) {
       functions = tryResolveAsDaliFunction(originalViewTextFunctionName, hiveTable, numOfOperands);
     }
-    return pickResolved(originalViewTextFunctionName, functions);
-  }
-
-  /**
-   * Resolves a function name used by a native view definition. Built-in and statically registered functions resolve
-   * first; any other name must be one of the UDFs {@code udfs} declared for that definition, which supplies its
-   * implementation class and artifacts. A declaration is never applied to another definition's functions.
-   *
-   * @throws UnknownSqlFunctionException if the name is neither registered nor declared
-   */
-  public Function tryResolveNative(@Nonnull String functionName, List<CoralViewUdf> udfs, int numOfOperands) {
-    checkNotNull(functionName);
-    Collection<Function> functions = registry.lookup(functionName);
-    if (functions.isEmpty()) {
-      CoralViewUdf declared = null;
-      for (CoralViewUdf udf : udfs) {
-        if (!udf.getAuthoredName().equalsIgnoreCase(functionName)) {
-          continue;
-        }
-        if (declared == null) {
-          declared = udf;
-        } else if (!declared.getImplementationClass().equals(udf.getImplementationClass())
-            || !declared.getArtifactCoordinates().equals(udf.getArtifactCoordinates())) {
-          // Every declaration of the name is examined before any implementation is chosen or loaded.
-          throw new ConflictingUdfDeclarationException(functionName);
-        }
-      }
-      if (declared != null) {
-        if (registry.lookup(removeVersioningPrefix(declared.getImplementationClass())).isEmpty()) {
-          functions = ImmutableList.of(boundNativeFunction(functionName, declared, numOfOperands));
-        } else {
-          functions = resolveDeclaredFunction(functionName, declared.getImplementationClass(),
-              declared.getArtifactCoordinates(), numOfOperands, true);
-          if (functions.size() > 1) {
-            // Calcite chooses among the registered overloads, each of which keeps the declaration of the call.
-            functions = ImmutableList.of(overloadGroup(functionName, declared, functions));
-          }
-        }
-      }
-    }
-    return pickResolved(functionName, functions);
-  }
-
-  /**
-   * The function of a declared UDF that no registry knows, bound to its declaration and the number of operands of the
-   * call. A declaration and arity always give the same operator, and it infers return types with the loader of its
-   * own declaration, so neither another artifact nor another arity of the same class can reach it by class name.
-   */
-  private Function boundNativeFunction(String authoredName, CoralViewUdf declared, int numOfOperands) {
-    List<String> artifacts = ImmutableList.copyOf(declared.getArtifactCoordinates());
-    String className = declared.getImplementationClass();
-    // Declared names match case-insensitively; two names are two declarations even if they declare the same thing.
-    List<Object> declaration = ImmutableList.of(authoredName.toLowerCase(Locale.ROOT), className, artifacts);
-    HiveGenericUDFReturnTypeInference inference = nativeInferences.get(declaration);
-    if (inference == null) {
-      inference = new HiveGenericUDFReturnTypeInference(className, artifacts, false);
-      if (ownedInferences != null) {
-        ownedInferences.add(inference);
-      }
-      nativeInferences.put(declaration, inference);
-    }
-    List<Object> binding = ImmutableList.of(authoredName.toLowerCase(Locale.ROOT), className, artifacts, numOfOperands);
-    Function function = nativeFunctions.get(binding);
-    if (function == null) {
-      function = new Function(className,
-          new NativeBoundUdf(
-              new SqlUserDefinedFunction(new SqlIdentifier(className, ZERO), inference, null,
-                  createSqlOperandTypeChecker(numOfOperands), null, null),
-              comparisonName(binding), artifacts, authoredName, className));
-      nativeFunctions.put(binding, function);
-    }
-    return function;
-  }
-
-  private Function overloadGroup(String authoredName, CoralViewUdf declared, Collection<Function> wrapped) {
-    String className = declared.getImplementationClass();
-    List<String> artifacts = ImmutableList.copyOf(declared.getArtifactCoordinates());
-    List<SqlOperator> registered = new ArrayList<>();
-    for (Function function : wrapped) {
-      registered.add(function.getSqlOperator());
-    }
-    // The group and every overload it can select share one name: Calcite compares the group, which a GROUP BY keeps,
-    // with the overload a select item was given by name, and calls of one declaration that select different overloads
-    // differ in their operands. Only another declaration compares apart.
-    String comparisonName =
-        comparisonName(ImmutableList.of(authoredName.toLowerCase(Locale.ROOT), className, artifacts));
-    return new Function(className,
-        NativeOverloadGroup.of(comparisonName, registered, artifacts, authoredName, className));
-  }
-
-  /**
-   * The opaque name that Calcite compares calls of one binding by in this resolver's definition. It carries nothing of
-   * the binding, and is the same whenever the binding is, however often it is resolved.
-   */
-  private String comparisonName(List<Object> binding) {
-    return comparisonNames.computeIfAbsent(binding, k -> "$native_udf_binding_" + comparisonNames.size());
-  }
-
-  private Function pickResolved(String originalViewTextFunctionName, Collection<Function> functions) {
     if (functions.isEmpty()) {
       throw new UnknownSqlFunctionException(originalViewTextFunctionName);
     }
@@ -304,18 +185,12 @@ public class HiveFunctionResolver {
     if (functionClassName == null) {
       return ImmutableList.of();
     }
-    return resolveDeclaredFunction(originalViewTextFunctionName, functionClassName, hiveTable.getDaliUdfDependencies(),
-        numOfOperands, false);
-  }
-
-  private Collection<Function> resolveDeclaredFunction(String originalViewTextFunctionName, String functionClassName,
-      List<String> dependencies, int numOfOperands, boolean isolateInferenceDependencies) {
     // If the UDF class name is versioned, remove the versioning prefix, which allows user to
     // register the unversioned UDF once and use different versioning prefix in the view
     final Collection<Function> functions = registry.lookup(removeVersioningPrefix(functionClassName));
     if (functions.isEmpty()) {
-      Collection<Function> dynamicResolvedFunctions = resolveDaliFunctionDynamically(originalViewTextFunctionName,
-          functionClassName, dependencies, numOfOperands, isolateInferenceDependencies);
+      Collection<Function> dynamicResolvedFunctions =
+          resolveDaliFunctionDynamically(originalViewTextFunctionName, functionClassName, hiveTable, numOfOperands);
 
       if (dynamicResolvedFunctions.isEmpty()) {
         // we want to see class name in the exception message for coverage testing
@@ -328,43 +203,9 @@ public class HiveFunctionResolver {
 
     return functions.stream()
         .map(f -> new Function(f.getFunctionName(),
-            new VersionedSqlUserDefinedFunction((SqlUserDefinedFunction) f.getSqlOperator(), dependencies,
-                originalViewTextFunctionName, functionClassName)))
+            new VersionedSqlUserDefinedFunction((SqlUserDefinedFunction) f.getSqlOperator(),
+                hiveTable.getDaliUdfDependencies(), originalViewTextFunctionName, functionClassName)))
         .collect(Collectors.toList());
-  }
-
-  /**
-   * Closes the class loaders this resolver created to infer the return types of dynamically loaded UDFs. Parent and
-   * shared class loaders are not affected. Only resolvers created as owners track their loaders.
-   */
-  public void close() {
-    if (ownedInferences != null) {
-      closeAll(ownedInferences);
-    }
-  }
-
-  /**
-   * Closes every resource in {@code owned}, newest first, and empties the list, so a repeated call retries nothing.
-   * A failing close does not stop the others: the first failure is thrown, with the later ones suppressed on it.
-   */
-  static void closeAll(List<? extends AutoCloseable> owned) {
-    RuntimeException failure = null;
-    for (int i = owned.size() - 1; i >= 0; i--) {
-      try {
-        owned.get(i).close();
-      } catch (Exception e) {
-        RuntimeException wrapped = e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
-        if (failure == null) {
-          failure = wrapped;
-        } else {
-          failure.addSuppressed(wrapped);
-        }
-      }
-    }
-    owned.clear();
-    if (failure != null) {
-      throw failure;
-    }
   }
 
   public void addDynamicFunctionToTheRegistry(String functionClassName, Function function) {
@@ -374,20 +215,16 @@ public class HiveFunctionResolver {
   }
 
   private @Nonnull Collection<Function> resolveDaliFunctionDynamically(String originalViewTextFunctionName,
-      String functionClassName, List<String> dependencies, int numOfOperands, boolean isolateInferenceDependencies) {
+      String functionClassName, HiveCalciteTableAdapter hiveTable, int numOfOperands) {
     if (dynamicFunctionRegistry.contains(functionClassName)) {
       return ImmutableList.of(dynamicFunctionRegistry.get(originalViewTextFunctionName));
     }
-    HiveGenericUDFReturnTypeInference inference =
-        new HiveGenericUDFReturnTypeInference(functionClassName, dependencies, !isolateInferenceDependencies);
-    if (ownedInferences != null) {
-      ownedInferences.add(inference);
-    }
     Function function = new Function(functionClassName,
         new VersionedSqlUserDefinedFunction(
-            new SqlUserDefinedFunction(new SqlIdentifier(functionClassName, ZERO), inference, null,
+            new SqlUserDefinedFunction(new SqlIdentifier(functionClassName, ZERO),
+                new HiveGenericUDFReturnTypeInference(functionClassName, hiveTable.getDaliUdfDependencies()), null,
                 createSqlOperandTypeChecker(numOfOperands), null, null),
-            dependencies, originalViewTextFunctionName, functionClassName));
+            hiveTable.getDaliUdfDependencies(), originalViewTextFunctionName, functionClassName));
     dynamicFunctionRegistry.put(functionClassName, function);
     return ImmutableList.of(function);
   }

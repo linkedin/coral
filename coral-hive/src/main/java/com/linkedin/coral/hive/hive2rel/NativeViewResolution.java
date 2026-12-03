@@ -61,7 +61,6 @@ import com.linkedin.coral.common.catalog.NativeViewResolutionException.Stage;
 import com.linkedin.coral.common.functions.UnknownSqlFunctionException;
 import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.common.utils.NativeFailures;
-import com.linkedin.coral.hive.hive2rel.functions.ConflictingUdfDeclarationException;
 import com.linkedin.coral.hive.hive2rel.functions.HiveFunctionResolver;
 import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
 import com.linkedin.coral.hive.hive2rel.parsetree.UnexpectedASTChildCountException;
@@ -78,8 +77,7 @@ import com.linkedin.coral.hive.hive2rel.parsetree.parser.ParseException;
  *
  * <h2>Ownership</h2>
  * The provider is borrowed: it is never closed, and the caller keeps using it afterwards. The request catalog, its
- * captured metadata, the planner and validator state and the class loaders created for dynamically loaded UDFs are
- * owned by the request and released by {@link #close()}, whether a stage succeeded, failed or was interrupted. Use the
+ * captured metadata and the planner and validator state are owned by the request and released by {@link #close()}, whether a stage succeeded, failed or was interrupted. Use the
  * request in a try-with-resources block on the thread that opens it. Only detached results, such as SQL text, UDF
  * requirements and Avro schemas, may outlive it; the {@link RelNode} and the catalog must not.
  *
@@ -97,7 +95,6 @@ public final class NativeViewResolution implements AutoCloseable {
   private final Map<CoralObjectId, ResolvedView> resolved = new HashMap<>();
   private NativeViewResolutionException terminalFailure;
   private final List<NativeViewScope> scopes = new ArrayList<>();
-  private final List<HiveFunctionResolver> sourceResolvers = new ArrayList<>();
   private final NativeGeneratedCandidateRunner generatedCandidates;
   private final NativeRequestCatalog catalog;
   private final JavaTypeFactory typeFactory;
@@ -214,10 +211,9 @@ public final class NativeViewResolution implements AutoCloseable {
    */
   public NativeSourceValidation newSourceValidation() {
     checkOpen();
-    // The resolver lives with the request. Candidates are made one at a time, from this provider-free configuration.
+    // Candidates are made one at a time, from this provider-free configuration.
     HiveFunctionResolver functionResolver =
-        new HiveFunctionResolver(new StaticHiveFunctionRegistry(), new ConcurrentHashMap<>(), true);
-    sourceResolvers.add(functionResolver);
+        new HiveFunctionResolver(new StaticHiveFunctionRegistry(), new ConcurrentHashMap<>());
     SqlOperatorTable operatorTable =
         ChainedSqlOperatorTable.of(SqlStdOperatorTable.instance(), new DaliOperatorTable(functionResolver));
     CalciteCatalogReader catalogReader = new NativeViewScope.NativeCatalogReader(generatedSchema,
@@ -265,18 +261,6 @@ public final class NativeViewResolution implements AutoCloseable {
         }
       }
     }
-    for (int i = sourceResolvers.size() - 1; i >= 0; i--) {
-      try {
-        sourceResolvers.get(i).close();
-      } catch (RuntimeException e) {
-        if (failure == null) {
-          failure = e;
-        } else {
-          failure.addSuppressed(e);
-        }
-      }
-    }
-    sourceResolvers.clear();
     scopes.clear();
     resolved.clear();
     terminalFailure = null;
@@ -544,6 +528,12 @@ public final class NativeViewResolution implements AutoCloseable {
         throw catalog.failure(Category.INVALID_METADATA, Stage.LOOKUP, null,
             "the object carries no native view definition", null);
       }
+      if (!definition.getUdfs().isEmpty()) {
+        // External function declarations are not supported: reject them whatever the SQL calls, before it, or its
+        // dialect, is examined, and without naming what was declared.
+        throw catalog.failure(Category.UNSUPPORTED, Stage.EXPAND, null,
+            "the view definition supplies function declarations, which are not supported", null);
+      }
       if (!isSupportedDialect(definition.getSourceDialect())) {
         throw catalog.failure(Category.UNSUPPORTED, Stage.EXPAND, null,
             "the view was authored in an unsupported dialect: " + definition.getSourceDialect(), null);
@@ -634,13 +624,9 @@ public final class NativeViewResolution implements AutoCloseable {
       return catalog.failure(Category.INVALID_SQL, Stage.PARSE, null, "the view definition could not be parsed",
           parseFailure);
     }
-    if (find(t, ConflictingUdfDeclarationException.class) != null) {
-      return catalog.failure(Category.INVALID_METADATA, Stage.EXPAND, null,
-          "the view declares a function more than once with different implementations", t);
-    }
     if (find(t, UnknownSqlFunctionException.class) != null) {
-      return catalog.failure(Category.UNSUPPORTED, Stage.EXPAND, null,
-          "the view uses a function that is neither built in nor declared", t);
+      return catalog.failure(Category.UNSUPPORTED, Stage.EXPAND, null, "the view uses a function that is not supported",
+          t);
     }
     if (t instanceof UnhandledASTTokenException || t instanceof UnsupportedASTException
         || t instanceof UnexpectedASTChildCountException) {
