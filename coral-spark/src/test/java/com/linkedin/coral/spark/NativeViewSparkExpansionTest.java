@@ -316,6 +316,31 @@ public class NativeViewSparkExpansionTest {
     }
   }
 
+  @DataProvider(name = "ordinaryRenderings")
+  public Object[][] ordinaryRenderings() {
+    return new Object[][] {
+        // functions, struct field access, a CASE rewrite and the generated coalesce_struct helper
+        { "SELECT upper(s.name) AS u, s.age AS a, coalesce(x, 0) AS c, "
+            + "extract_union(named_struct('tag', 0, 'field0', x)) AS e FROM base", new String[] { "u:string", "a:int", "c:int", "e:struct<tag_0:int>" }, "SELECT UPPER(base.s.name) u, base.s.age a, CASE WHEN base.x IS NOT NULL THEN base.x ELSE 0 END c, "
+                + "coalesce_struct(named_struct('tag', 0, 'field0', base.x), 'uniontype<int>') e\n"
+                + "FROM spark_catalog.db.base base" },
+
+        // a lateral view alias and its column
+        { "SELECT t.y AS y FROM base LATERAL VIEW explode(arr) t AS y", new String[] { "y:int" }, "SELECT t0.y\nFROM spark_catalog.db.base base LATERAL VIEW EXPLODE(base.arr) t0 AS y" },
+
+        // reserved words as stored names
+        { "SELECT x AS `select`, x AS `order` FROM base", new String[] { "select:int", "order:int" }, "SELECT base.x `select`, base.x `order`\nFROM spark_catalog.db.base base" } };
+  }
+
+  /** Ordinary native output, with bare-safe names and reserved words, is emitted exactly as before. */
+  @Test(dataProvider = "ordinaryRenderings")
+  public void testOrdinaryNativeRenderingIsUnchanged(String sql, String[] stored, String expected) {
+    NativeViewTestCatalog provider = new NativeViewTestCatalog();
+    provider.put(BASE, table(BASE, "x:int", "s:struct<name:string,age:int>", "arr:array<int>"));
+
+    assertEquals(expand(provider, localView(ROOT, sql, struct(stored)), baseToSparkCatalog()).getSql(), expected);
+  }
+
   /** Built-ins need neither a Scala runtime line nor registration metadata. */
   @Test
   public void testBuiltinsNeedNoRuntimeOrUdfMetadata() {
