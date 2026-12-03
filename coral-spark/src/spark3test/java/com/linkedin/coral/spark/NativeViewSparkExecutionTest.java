@@ -68,6 +68,9 @@ public class NativeViewSparkExecutionTest {
     spark.sql("INSERT INTO db1.base VALUES (1, 'l1'), (2, 'l2')");
     spark.sql("CREATE TABLE db2.base (x INT, tag STRING) USING parquet");
     spark.sql("INSERT INTO db2.base VALUES (2, 'r2'), (3, 'r3')");
+    // The right input of a theta join on a computed field.
+    spark.sql("CREATE TABLE db1.other_t (x INT) USING parquet");
+    spark.sql("INSERT INTO db1.other_t VALUES (1), (3)");
     // Nonempty, empty and null arrays for OUTER explode.
     spark.sql("CREATE TABLE db1.lists (id INT, arr ARRAY<INT>) USING parquet");
     spark.sql("INSERT INTO db1.lists VALUES (1, array(10, 20)), (2, CAST(array() AS ARRAY<INT>)), (3, NULL)");
@@ -208,6 +211,99 @@ public class NativeViewSparkExecutionTest {
     }
     Collections.sort(actual);
     assertEquals(actual, expected, sql);
+  }
+
+  private static final String BOTH_TAGS = "SELECT a.tag, b.tag AS btag FROM db1.base a JOIN db2.base b ON ";
+
+  @DataProvider(name = "computedFieldJoins")
+  public Object[][] computedFieldJoins() {
+    List<String> theta = Arrays.asList("l1,r2", "l1,r3", "l2,r3");
+    List<String> in = Arrays.asList("l1,r2", "l2,r2", "l2,r3");
+    return new Object[][] {
+        // a field of a call on the left side of a theta comparison
+        { "named_struct('s', a.x).s < b.x", theta, null },
+
+        // a nested field of a nested call on the right side, with the operand roles reversed
+        { "named_struct('s', named_struct('f', b.x)).s.f > a.x", theta, null },
+
+        // a field of a call whose argument is itself a field of a call
+        { "named_struct('a', named_struct('s', b.x).s).a > a.x", theta, null },
+
+        // a field of a call in an IN join condition
+        { "b.x IN (named_struct('s', a.x).s, a.x + 1)", in, null },
+
+        // controls, emitted exactly as before: the plain theta comparison, a plain IN, and an equi-join on a computed
+        // key, which reads a projected slot $f2
+        { "a.x < b.x", theta, "SELECT base.tag, base0.tag btag\nFROM spark_catalog.db1.base base\n"
+            + "INNER JOIN spark_catalog.db2.base base0 ON base.x < base0.x" },
+
+        { "b.x IN (a.x, a.x + 1)", in, "SELECT base.tag, base0.tag btag\nFROM spark_catalog.db1.base base\n"
+            + "INNER JOIN spark_catalog.db2.base base0 ON base0.x\nIN (base.x, base.x + 1)" },
+
+        { "named_struct('s', a.x).s = b.x", Collections.singletonList(
+            "l2,r2"), "SELECT t.tag, base0.tag btag\nFROM (SELECT base.x, base.tag, named_struct('s', base.x).s `$f2`\n"
+                + "FROM spark_catalog.db1.base base) t\nINNER JOIN spark_catalog.db2.base base0 ON t.`$f2` = base0.x" } };
+  }
+
+  /**
+   * A join condition reading a field of a computed struct is emitted as that call's field, not as a column named like
+   * the call. Executed over db1.base x {1, 2} and db2.base x {2, 3}, it keeps the same pairs as the equivalent condition
+   * on the plain columns, with the side-specific tags showing which side each operand binds to.
+   */
+  @Test(dataProvider = "computedFieldJoins")
+  public void testJoinConditionOnAComputedFieldKeepsItsMeaning(String condition, List<String> expected,
+      String expectedSql) {
+    CoralObjectId root = id("oh", "db1", "root");
+    CoralObjectId first = id("oh", "db1", "base");
+    CoralObjectId second = id("oh", "db2", "base");
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(first, table(first, "x:int", "tag:string"))
+        .put(second, table(second, "x:int", "tag:string"));
+    String sql;
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root,
+        localView(root, BOTH_TAGS + condition, struct("tag:string", "btag:string")))) {
+      sql = CoralSpark.expandNativeView(request,
+          source -> Optional.of(CoralObjectId.of("spark_catalog", source.getNamespace(), source.getName())),
+          Optional.empty()).getSql();
+    }
+    if (expectedSql != null) {
+      assertEquals(sql, expectedSql);
+    }
+
+    List<String> actual = new ArrayList<>();
+    for (Row row : spark.sql(sql).collectAsList()) {
+      actual.add(row.mkString(","));
+    }
+    Collections.sort(actual);
+    assertEquals(actual, expected, sql);
+  }
+
+  @DataProvider(name = "computedFieldThetaJoins")
+  public Object[][] computedFieldThetaJoins() {
+    return new Object[][] { { "named_struct('s', l.x).s > r.x" }, { "named_struct('s', named_struct('f', l.x)).s.f > r.x" },
+
+        // control: the plain columns
+        { "l.x > r.x" } };
+  }
+
+  /** Over base x {1, 2} and other_t x {1, 3}, a theta join on a computed field of l.x keeps only l.x = 2. */
+  @Test(dataProvider = "computedFieldThetaJoins")
+  public void testThetaJoinOnAComputedFieldReturnsTheMatchingRow(String condition) {
+    CoralObjectId root = id("oh", "db1", "root");
+    CoralObjectId base = id("oh", "db1", "base");
+    CoralObjectId other = id("oh", "db1", "other_t");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(base, table(base, "x:int", "tag:string")).put(other, table(other, "x:int"));
+    String sql;
+    try (NativeViewResolution request = NativeViewResolution.open(provider, root,
+        localView(root, "SELECT l.x AS v FROM base l JOIN other_t r ON " + condition, struct("v:int")))) {
+      sql = CoralSpark.expandNativeView(request,
+          source -> Optional.of(CoralObjectId.of("spark_catalog", source.getNamespace(), source.getName())),
+          Optional.empty()).getSql();
+    }
+
+    List<Row> rows = spark.sql(sql).collectAsList();
+    assertEquals(rows.size(), 1, sql);
+    assertEquals(rows.get(0).getInt(0), 2, sql);
   }
 
   @DataProvider(name = "outerExplodeOperands")
