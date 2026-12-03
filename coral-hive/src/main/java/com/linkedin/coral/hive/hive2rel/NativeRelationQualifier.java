@@ -107,7 +107,13 @@ final class NativeRelationQualifier {
         do {
           alias = input.alias + "$" + (++n);
         } while (!allNames.add(lower(alias)));
-        input.as.setOperand(1, new SqlIdentifier(alias, SqlParserPos.ZERO));
+        SqlIdentifier label = new SqlIdentifier(alias, SqlParserPos.ZERO);
+        if (input.as != null) {
+          input.as.setOperand(1, label);
+        } else {
+          // The use keeps naming the WITH item; only this occurrence is registered under the private alias.
+          input.replacement.accept(SqlStdOperatorTable.AS.createCall(SqlParserPos.ZERO, input.declaration, label));
+        }
         transports.put(input.declaration, new NativeViewScope.Transport(input.alias, alias));
       }
     }
@@ -247,6 +253,7 @@ final class NativeRelationQualifier {
       if (declared != null) {
         relation.setNames(ImmutableList.of(declared), null);
         show(frame, declared);
+        aliasInputs.add(new AliasInput(frame, relation, null, declared, replacement));
       } else {
         List<String> authored = ImmutableList.copyOf(relation.names);
         CoralObjectId id = qualifyRelation(relation);
@@ -296,7 +303,7 @@ final class NativeRelationQualifier {
   /** A derived table or common table expression input that an explicit alias names, not a catalog relation. */
   private void registerAliasInput(Frame frame, SqlNode declaration, SqlBasicCall as, String alias) {
     if (alias != null) {
-      aliasInputs.add(new AliasInput(frame, declaration, as, alias));
+      aliasInputs.add(new AliasInput(frame, declaration, as, alias, null));
     }
   }
 
@@ -305,12 +312,15 @@ final class NativeRelationQualifier {
     final SqlNode declaration;
     final SqlBasicCall as;
     final String alias;
+    // For a use written without an alias: what replaces the use by one that has an alias.
+    final Consumer<SqlNode> replacement;
 
-    AliasInput(Frame frame, SqlNode declaration, SqlBasicCall as, String alias) {
+    AliasInput(Frame frame, SqlNode declaration, SqlBasicCall as, String alias, Consumer<SqlNode> replacement) {
       this.frame = frame;
       this.declaration = declaration;
       this.as = as;
       this.alias = alias;
+      this.replacement = replacement;
     }
   }
 
