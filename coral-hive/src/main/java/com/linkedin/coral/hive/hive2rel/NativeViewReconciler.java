@@ -226,6 +226,10 @@ final class NativeViewReconciler {
     if (storedName == SqlTypeName.DECIMAL) {
       return stored.getPrecision() == actual.getPrecision() && stored.getScale() == actual.getScale();
     }
+    if (storedName == SqlTypeName.BINARY) {
+      // A fixed width is part of the type, and is not equal to an unbounded one.
+      return stored.getPrecision() == actual.getPrecision();
+    }
     return true;
   }
 
