@@ -14,6 +14,8 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.runtime.CalciteContextException;
 import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
@@ -153,19 +155,55 @@ public class NativeTypeDerivationFallbackTest {
     assertEquals(validations.get(), 2);
   }
 
-  /** When every candidate misses, the generic derivation failure keeps the miss chained for the emitter. */
+  private static final String TOP_MARKER = "TOP_SELECT_MARKER_7c1";
+  private static final String EXPRESSION_MARKER = "EXPRESSION_MARKER_7c1";
+
+  /**
+   * When every candidate misses, the generic derivation failure tries every candidate and the alias fallback, keeps the
+   * fallback's own miss as its direct cause, unchanged, and names neither the expression nor a candidate's SQL.
+   */
   @Test
   public void testExhaustedOrdinaryMissesRetainTheChainedFailure() throws Exception {
+    CalciteContextException first = candidateMiss();
+    CalciteContextException second = candidateMiss();
+    CalciteContextException fallback =
+        new CalciteContextException("alias fallback miss", new SqlValidatorException("alias fallback miss", null));
     AtomicInteger validations = new AtomicInteger();
-    TypeDerivationUtil util = TypeDerivationUtil.forNativeView(validator(candidateMiss(), validations, true),
-        SqlParser.create(TOP_SQL).parseQuery(), TRANSLATE, ROOT);
+    String top = "SELECT a FROM foo WHERE b = '" + TOP_MARKER + "' UNION ALL SELECT a FROM bar";
+    TypeDerivationUtil util = TypeDerivationUtil.forNativeView(validator(validations, first, second, fallback),
+        SqlParser.create(top).parseQuery(), TRANSLATE, ROOT);
 
-    Throwable failure = derive(util);
+    SqlNode expression =
+        ((SqlSelect) SqlParser.create("SELECT concat(a, '" + EXPRESSION_MARKER + "') FROM t").parseQuery())
+            .getSelectList().get(0);
+
+    Throwable failure = expectThrowable(() -> util.getRelDataType(expression));
 
     assertTrue(failure instanceof RuntimeException, "got " + failure);
     assertFalse(failure instanceof NativeViewResolutionException, "an ordinary miss is not a typed native failure");
-    assertNotNull(failure.getCause());
-    assertTrue(validations.get() > 1, "every candidate must be tried");
+    assertEquals(validations.get(), 3, "both candidates and the alias fallback must be tried");
+    assertSame(failure.getCause(), fallback);
+    assertSame(failure.getCause().getCause(), fallback.getCause());
+    assertFalse(failure.getMessage().contains(TOP_MARKER), failure.getMessage());
+    assertFalse(failure.getMessage().contains(EXPRESSION_MARKER), failure.getMessage());
+  }
+
+  /** A validator whose successive validations throw {@code failures} in order. */
+  private static SqlValidator validator(AtomicInteger validations, Throwable... failures) {
+    RelDataTypeFactory typeFactory = new JavaTypeFactoryImpl();
+    return (SqlValidator) Proxy.newProxyInstance(SqlValidator.class.getClassLoader(),
+        new Class<?>[] { SqlValidator.class }, (proxy, method, args) -> {
+          switch (method.getName()) {
+            case "getValidatedNodeTypeIfKnown":
+              return null;
+            case "validate":
+              throw failures[Math.min(validations.getAndIncrement(), failures.length - 1)];
+            case "getTypeFactory":
+              return typeFactory;
+            default:
+              throw new UnsupportedOperationException(method.getName());
+          }
+        });
   }
 
   private static CalciteContextException candidateMiss() {

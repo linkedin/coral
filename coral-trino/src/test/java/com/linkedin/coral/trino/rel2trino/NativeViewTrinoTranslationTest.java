@@ -20,7 +20,9 @@ import java.util.regex.Pattern;
 
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.runtime.CalciteContextException;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.validate.SqlValidatorException;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -304,6 +306,42 @@ public class NativeViewTrinoTranslationTest {
       return Optional.of(id("tc", "ts", "base"));
     })), UNSUPPORTED, EXPAND, path);
     assertEquals(mapped, Collections.emptyList());
+  }
+
+  private static final String DIAGNOSTIC_MARKER = "FICTIONAL_DIAGNOSTIC_MARKER_123";
+
+  /**
+   * A type-dependent Trino rewrite that no generated candidate can validate fails translation without copying the
+   * view's SQL into the message of the failure or of the derivation failure it wraps, which still chains the
+   * validator's failure.
+   */
+  @Test
+  public void testExhaustedTypeDerivationNamesNoViewSql() {
+    CoralObjectId other = id("oh", "db1", "other_t");
+    NativeViewTestCatalog provider =
+        new NativeViewTestCatalog().put(BASE, table(BASE, "x:int")).put(other, table(other, "x:int"));
+    NativeCoralView root =
+        localView(ROOT,
+            "SELECT l.x AS v FROM base l WHERE l.x > 0 AND EXISTS ("
+                + "SELECT 1 FROM other_t r WHERE concat(r.x, l.x, '" + DIAGNOSTIC_MARKER + "') = 'k')",
+            struct("v:int"));
+
+    try (NativeViewResolution request = NativeViewResolution.open(provider, ROOT, root)) {
+      request.expand();
+      NativeViewResolutionException e = expectNativeFailure(() -> RelToTrinoConverter.convert(request,
+          mapping(BASE, id("tc", "ts", "base"), other, id("tc", "ts", "other_t"))));
+
+      assertFailure(e, TRANSLATION, TRANSLATE, ROOT);
+      assertFalse(e.getMessage().contains(DIAGNOSTIC_MARKER), e.getMessage());
+      Throwable wrapper = e.getCause();
+      assertNotNull(wrapper);
+      assertFalse(String.valueOf(wrapper.getMessage()).contains(DIAGNOSTIC_MARKER), wrapper.getMessage());
+      boolean validatorFailure = false;
+      for (Throwable t = wrapper.getCause(); t != null; t = t.getCause()) {
+        validatorFailure |= t instanceof CalciteContextException || t instanceof SqlValidatorException;
+      }
+      assertTrue(validatorFailure, "the validator's failure is not chained: " + wrapper);
+    }
   }
 
   @Test

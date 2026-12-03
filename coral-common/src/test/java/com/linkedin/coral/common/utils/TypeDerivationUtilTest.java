@@ -43,6 +43,9 @@ public class TypeDerivationUtilTest {
     } catch (RuntimeException e) {
       assertTrue(e.getMessage().startsWith("Failed to derive the RelDataType for SqlNode:"),
           "Unexpected message: " + e.getMessage());
+      // the legacy diagnostic still names the expression and the top SELECT
+      assertEquals(e.getMessage(),
+          "Failed to derive the RelDataType for SqlNode: a with topSqlNode: SELECT `A`\nFROM `FOO`");
       assertNotNull(e.getCause(), "RuntimeException must chain the underlying derivation failure");
       assertSame(e.getCause(), sentinel);
     }
