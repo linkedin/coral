@@ -7,15 +7,26 @@ package com.linkedin.coral.schema.avro;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
 
 import org.apache.avro.Schema;
 import org.apache.commons.io.FileUtils;
 import org.apache.hadoop.hive.conf.HiveConf;
+import org.apache.hadoop.hive.metastore.api.FieldSchema;
 import org.apache.hadoop.hive.metastore.api.MetaException;
+import org.apache.hadoop.hive.metastore.api.SerDeInfo;
+import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
+import org.apache.hadoop.hive.metastore.api.Table;
+import org.apache.hadoop.hive.ql.metadata.Hive;
 import org.apache.hadoop.hive.ql.metadata.HiveException;
 import org.testng.Assert;
 import org.testng.annotations.AfterTest;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.HiveMetastoreClient;
@@ -1293,5 +1304,125 @@ public class ViewToAvroSchemaConverterTests {
         TestUtils.loadSchema("testLiGrootCastNullability-expected.avsc"));
   }
 
-  // TODO: add more unit tests
+  private static final String SORT_DB = "sort_parity";
+
+  /** A Hive table or view in {@link #SORT_DB} over integer columns, registered without Hive's view analysis. */
+  private void createSortParityObject(String name, String type, String sql, String... columns) throws Exception {
+    List<FieldSchema> fields = new ArrayList<>();
+    for (String column : columns) {
+      fields.add(new FieldSchema(column, "int", null));
+    }
+    StorageDescriptor sd = new StorageDescriptor();
+    sd.setCols(fields);
+    sd.setSerdeInfo(new SerDeInfo("serde", "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe", new HashMap<>()));
+    sd.setInputFormat("org.apache.hadoop.mapred.TextInputFormat");
+    sd.setOutputFormat("org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat");
+    Table table = new Table();
+    table.setDbName(SORT_DB);
+    table.setTableName(name);
+    table.setTableType(type);
+    table.setSd(sd);
+    table.setPartitionKeys(new ArrayList<>());
+    table.setParameters(new HashMap<>());
+    table.setViewOriginalText(sql);
+    table.setViewExpandedText(sql);
+    Hive.get(conf).getMSC().createTable(table);
+  }
+
+  private void createSortParityFixtures() throws Exception {
+    if (Hive.get(conf).getMSC().getAllDatabases().contains(SORT_DB)) {
+      return;
+    }
+    Hive.get(conf).getMSC().createDatabase(new org.apache.hadoop.hive.metastore.api.Database(SORT_DB, null,
+        new File(conf.get(TestUtils.CORAL_SCHEMA_TEST_DIR), SORT_DB).toURI().toString(), new HashMap<>()));
+    createSortParityObject("base", "MANAGED_TABLE", null, "x", "sort_key");
+    for (Object[] view : legacySortViews()) {
+      createSortParityObject((String) view[0], "VIRTUAL_VIEW", (String) view[1], "out");
+    }
+  }
+
+  private static final String SORTED_SQL = "SELECT x AS out FROM " + SORT_DB + ".base ORDER BY sort_key LIMIT 2";
+
+  @DataProvider(name = "legacySortViews")
+  public Object[][] legacySortViews() {
+    return new Object[][] {
+        // ordered by a column it does not select, and limited
+        { "sorted_view", SORTED_SQL },
+
+        // limited only
+        { "limited_view", "SELECT x AS out FROM " + SORT_DB + ".base LIMIT 2" },
+
+        // ordered and limited below a projection
+        { "nested_sorted_view", "SELECT out FROM (SELECT x AS out, sort_key FROM " + SORT_DB
+            + ".base ORDER BY sort_key LIMIT 2) t" } };
+  }
+
+  /** The field names of {@code schema}, or null for no schema. */
+  private static List<String> fieldNames(Schema schema) {
+    if (schema == null) {
+      return null;
+    }
+    List<String> names = new ArrayList<>();
+    for (Schema.Field field : schema.getFields()) {
+      names.add(field.name());
+    }
+    return names;
+  }
+
+  /**
+   * Legacy Avro inference of a Hive view that orders or limits keeps its historical outcome: inference of the view's SQL
+   * infers no schema (or fails, when a projection reads the sorted rows), and inference of the named view fails, rather
+   * than returning a record that adds the hidden sort key to the selected column.
+   */
+  @Test(dataProvider = "legacySortViews")
+  public void testLegacySortKeepsItsHistoricalOutcome(String view, String sql) throws Exception {
+    createSortParityFixtures();
+    ViewToAvroSchemaConverter converter = ViewToAvroSchemaConverter.create(hiveMetastoreClient);
+    boolean projected = view.startsWith("nested");
+
+    Schema fromSql = null;
+    Throwable sqlFailure = null;
+    try {
+      fromSql = converter.toAvroSchema(sql);
+    } catch (Throwable t) {
+      sqlFailure = t;
+    }
+    Assert.assertNotEquals(fieldNames(fromSql), Arrays.asList("out", "sort_key"), "the hidden sort key leaked");
+    if (projected) {
+      Assert.assertTrue(sqlFailure instanceof NullPointerException, String.valueOf(fromSql) + " / " + sqlFailure);
+    } else {
+      Assert.assertNull(sqlFailure);
+      Assert.assertNull(fromSql, String.valueOf(fromSql));
+    }
+
+    Schema named = null;
+    Throwable namedFailure = null;
+    try {
+      named = converter.toAvroSchema(SORT_DB, view, false, false);
+    } catch (Throwable t) {
+      namedFailure = t;
+    }
+    Assert.assertNotEquals(fieldNames(named), Arrays.asList("out", "sort_key"), "the hidden sort key leaked");
+    Assert.assertTrue(namedFailure instanceof NullPointerException, String.valueOf(named) + " / " + namedFailure);
+  }
+
+  /** Control: the same view without ordering or limit infers exactly its selected column through both entry points. */
+  @Test
+  public void testLegacyUnsortedViewInfersItsSelectedColumn() throws Exception {
+    createSortParityFixtures();
+    if (Hive.get(conf).getMSC().getTables(SORT_DB, "plain_view").isEmpty()) {
+      createSortParityObject("plain_view", "VIRTUAL_VIEW", "SELECT x AS out FROM " + SORT_DB + ".base", "out");
+    }
+    ViewToAvroSchemaConverter converter = ViewToAvroSchemaConverter.create(hiveMetastoreClient);
+
+    for (Schema schema : new Schema[] { converter.toAvroSchema("SELECT x AS out FROM " + SORT_DB + ".base"), converter
+        .toAvroSchema(SORT_DB, "plain_view", false, false) }) {
+      Assert.assertEquals(fieldNames(schema), Collections.singletonList("out"), schema.toString());
+      Schema out = schema.getField("out").schema();
+      if (out.getType() == Schema.Type.UNION) {
+        out = out.getTypes().get(out.getTypes().get(0).getType() == Schema.Type.NULL ? 1 : 0);
+      }
+      Assert.assertEquals(out.getType(), Schema.Type.INT, schema.toString());
+    }
+  }
 }

@@ -888,6 +888,28 @@ public class NativeViewAvroSchemaTest {
     }
   }
 
+  @DataProvider(name = "nativeSorts")
+  public Object[][] nativeSorts() {
+    return new Object[][] {
+        // ordered by a column it does not select, and limited
+        { "SELECT x AS v FROM base ORDER BY sort_key LIMIT 2" },
+
+        // ordered only, and limited only
+        { "SELECT x AS v FROM base ORDER BY sort_key" }, { "SELECT x AS v FROM base LIMIT 2" },
+
+        // ordered and limited below a projection
+        { "SELECT v FROM (SELECT x AS v, sort_key FROM base ORDER BY sort_key LIMIT 2) t" } };
+  }
+
+  /** A native view that orders or limits infers exactly its stored column, never the hidden sort key. */
+  @Test(dataProvider = "nativeSorts")
+  public void testNativeSortInfersTheStoredColumn(String sql) {
+    Schema schema = infer(provider("x:int", "sort_key:int"), localView(ROOT, sql, struct("StoredV:int")));
+
+    assertEquals(fieldNames(schema), Collections.singletonList("StoredV"), schema.toString());
+    assertEquals(fieldType(schema, "StoredV").getType(), Schema.Type.INT, schema.toString());
+  }
+
   @DataProvider(name = "unavailablePartnerFieldUses")
   public Object[][] unavailablePartnerFieldUses() {
     String[][] uses = {
