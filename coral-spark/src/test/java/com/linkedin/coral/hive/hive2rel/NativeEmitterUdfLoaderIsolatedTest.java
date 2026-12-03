@@ -115,6 +115,7 @@ public class NativeEmitterUdfLoaderIsolatedTest {
         NativeViewResolution.open(provider, ROOT, localView(ROOT, sql, struct(stored.split(";")), udfs))) {
       request.expand();
       int reads = provider.totalReads();
+      assertEquals(reads, 1, "base was not read exactly once by the expansion");
       IllegalStateException sentinel = new IllegalStateException("sentinel: no provider call after expansion");
       provider.onRead(id -> {
         throw sentinel;
@@ -181,9 +182,9 @@ public class NativeEmitterUdfLoaderIsolatedTest {
       SqlNode call = cast ? ((SqlCall) operand).operand(0) : operand;
       assertTrue(call instanceof SqlCall && ((SqlCall) call).getOperator() instanceof VersionedSqlUserDefinedFunction,
           String.valueOf(sql));
-      String name = ((VersionedSqlUserDefinedFunction) ((SqlCall) call).getOperator()).getOriginalViewTextFunctionName()
-          .toLowerCase();
-      operands.add((name.contains("fn_a") ? "fn_a" : name.contains("fn_b") ? "fn_b" : name) + (cast ? " cast" : ""));
+      String name =
+          ((VersionedSqlUserDefinedFunction) ((SqlCall) call).getOperator()).getOriginalViewTextFunctionName();
+      operands.add(name + (cast ? " cast" : ""));
     }
     return operands;
   }
@@ -462,6 +463,8 @@ public class NativeEmitterUdfLoaderIsolatedTest {
         expectNativeFailure(() -> emit(sql, stored, NativeEmitterUdfLoaderIsolatedTest::trino, FN_A, FN_B));
 
     assertFailure(e, TRANSLATION, TRANSLATE, ROOT);
+    assertTrue(e.getMessage().contains("incompatible requirements"), e.getMessage());
+    assertTrue(e.getMessage().contains(TRINO_FUNCTION), e.getMessage());
     assertRecordedLoadersClosed();
   }
 }

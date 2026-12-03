@@ -348,8 +348,7 @@ public class NativeUdfLoaderIsolatedTest {
     assertEquals(call.getType().getSqlTypeName(), type, plan);
     assertEquals(udf.getFunctionClassName(), NativeUdfArtifactFixture.WORKING_UDF, plan);
     assertEquals(udf.getIvyDependencies(), Collections.singletonList(coordinate), plan);
-    assertTrue(udf.getOriginalViewTextFunctionName().toLowerCase().contains(name),
-        udf.getOriginalViewTextFunctionName());
+    assertEquals(udf.getOriginalViewTextFunctionName(), name, plan);
     assertEquals(rel.getRowType().getFieldList().get(ordinal).getType().getSqlTypeName(), type, plan);
   }
 
