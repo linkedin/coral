@@ -22,6 +22,7 @@ import org.apache.calcite.rel.core.Uncollect;
 import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rel.logical.LogicalTableFunctionScan;
 import org.apache.calcite.rel.rel2sql.RelToSqlConverter;
+import org.apache.calcite.rel.rel2sql.SqlImplementor;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexCall;
@@ -572,28 +573,76 @@ public class CoralRelToSqlNodeConverter extends RelToSqlConverter {
     return new AliasContext(INSTANCE, aliases, qualified) {
       @Override
       public SqlNode toSql(RexProgram program, RexNode rex) {
-        if (rex.getKind() == SqlKind.FIELD_ACCESS) {
-          final List<String> accessNames = new ArrayList<>();
-          RexNode referencedExpr = rex;
-          // Use the loop to get the top-level struct (`f(x)` in the example above),
-          // and store the accessed field names ([`y`] in the example above)
-          while (referencedExpr.getKind() == SqlKind.FIELD_ACCESS) {
-            accessNames.add(((RexFieldAccess) referencedExpr).getField().getName());
-            referencedExpr = ((RexFieldAccess) referencedExpr).getReferenceExpr();
-          }
-          final SqlKind sqlKind = referencedExpr.getKind();
-          if (sqlKind == SqlKind.OTHER_FUNCTION || sqlKind == SqlKind.CAST || sqlKind == SqlKind.ROW) {
-            SqlNode functionCall = toSql(program, referencedExpr);
-            Collections.reverse(accessNames);
-            for (String accessName : accessNames) {
-              functionCall = FunctionFieldReferenceOperator.DOT.createCall(SqlParserPos.ZERO, functionCall,
-                  new SqlIdentifier(accessName, POS));
-            }
-            return functionCall;
-          }
-        }
-        return super.toSql(program, rex);
+        SqlNode functionFieldAccess = functionFieldAccess(this, program, rex);
+        return functionFieldAccess != null ? functionFieldAccess : super.toSql(program, rex);
       }
     };
+  }
+
+  /**
+   * For a native view, the context that converts a join condition keeps a field of a computed value structural, as the
+   * alias context does for projections and filters, instead of rendering the computed value as the name of a column.
+   * Calcite's own join context still owns the ordinals, qualification and aliases of both sides; this one only wraps it.
+   * Legacy conversion keeps Calcite's join context.
+   */
+  @Override
+  public Context joinContext(Context leftContext, Context rightContext) {
+    final Context joined = super.joinContext(leftContext, rightContext);
+    if (nativeRequest == null) {
+      return joined;
+    }
+    return new Context(dialect, joined.fieldList().size()) {
+      @Override
+      public SqlNode field(int ordinal) {
+        return joined.field(ordinal);
+      }
+
+      @Override
+      public SqlImplementor implementor() {
+        return joined.implementor();
+      }
+
+      @Override
+      protected Context getAliasContext(RexCorrelVariable variable) {
+        return correlTableMap.get(variable.id);
+      }
+
+      @Override
+      public SqlNode toSql(RexProgram program, RexNode rex) {
+        // Operands of a call convert through this context again, so a nested field access stays structural too.
+        SqlNode functionFieldAccess = functionFieldAccess(this, program, rex);
+        return functionFieldAccess != null ? functionFieldAccess : super.toSql(program, rex);
+      }
+    };
+  }
+
+  /**
+   * Converts a field access whose receiver is a function call, a cast or a row, as {@code f(x).y}, with the operator
+   * {@link FunctionFieldReferenceOperator#DOT}, or returns null for any other expression. The receiver converts with
+   * {@code context}.
+   */
+  private static SqlNode functionFieldAccess(Context context, RexProgram program, RexNode rex) {
+    if (rex.getKind() != SqlKind.FIELD_ACCESS) {
+      return null;
+    }
+    final List<String> accessNames = new ArrayList<>();
+    RexNode referencedExpr = rex;
+    // Use the loop to get the top-level struct (`f(x)` in the example above),
+    // and store the accessed field names ([`y`] in the example above)
+    while (referencedExpr.getKind() == SqlKind.FIELD_ACCESS) {
+      accessNames.add(((RexFieldAccess) referencedExpr).getField().getName());
+      referencedExpr = ((RexFieldAccess) referencedExpr).getReferenceExpr();
+    }
+    final SqlKind sqlKind = referencedExpr.getKind();
+    if (sqlKind != SqlKind.OTHER_FUNCTION && sqlKind != SqlKind.CAST && sqlKind != SqlKind.ROW) {
+      return null;
+    }
+    SqlNode functionCall = context.toSql(program, referencedExpr);
+    Collections.reverse(accessNames);
+    for (String accessName : accessNames) {
+      functionCall = FunctionFieldReferenceOperator.DOT.createCall(SqlParserPos.ZERO, functionCall,
+          new SqlIdentifier(accessName, POS));
+    }
+    return functionCall;
   }
 }
