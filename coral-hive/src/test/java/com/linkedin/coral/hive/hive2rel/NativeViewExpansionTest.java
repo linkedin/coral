@@ -1719,6 +1719,69 @@ public class NativeViewExpansionTest {
     assertEquals(provider.reads(child), 1);
   }
 
+  private static final CoralObjectId MEMBER = id("oh", "db1", "member");
+  private static final CoralObjectId CONNECTIONS = id("oh", "db1", "connections");
+  private static final String MEMBER_EXISTS = "SELECT db1.member.id AS v FROM db1.member WHERE EXISTS "
+      + "(SELECT 1 FROM db1.connections WHERE connections.owner_id = ";
+
+  /** member (id) and connections (owner_id, a struct column with the given name and type). */
+  private static NativeViewTestCatalog memberAndConnections(String innerStruct) {
+    return new NativeViewTestCatalog().put(MEMBER, table(MEMBER, "id:bigint")).put(CONNECTIONS,
+        table(CONNECTIONS, "owner_id:bigint", innerStruct));
+  }
+
+  @DataProvider(name = "outerPhysicalReferencesBesideLocalStruct")
+  public Object[][] outerPhysicalReferencesBesideLocalStruct() {
+    return new Object[][] {
+        // the outer physical db1.member.id beside an inner struct named member that has no id
+        { MEMBER_EXISTS + "db1.member.id)", "member:struct<urn:string>" },
+
+        // the inner struct member has its own id
+        { MEMBER_EXISTS + "db1.member.id)", "member:struct<urn:string,id:bigint>" },
+
+        // controls: the inner struct renamed, and an explicit outer alias
+        { MEMBER_EXISTS + "db1.member.id)", "decoy:struct<urn:string>" },
+
+        { "SELECT m.id AS v FROM db1.member m WHERE EXISTS "
+            + "(SELECT 1 FROM db1.connections WHERE connections.owner_id = m.id)", "member:struct<urn:string>" } };
+  }
+
+  /**
+   * An outer physical reference bound inside a correlated EXISTS stays bound to the outer occurrence when validation
+   * sees it again, even though its shortened spelling names the inner struct column member: the inner comparison
+   * correlates the outer id, and each declared table is read once.
+   */
+  @Test(dataProvider = "outerPhysicalReferencesBesideLocalStruct")
+  public void testOuterPhysicalReferenceKeepsItsOccurrenceOnReentry(String sql, String innerStruct) throws Exception {
+    NativeViewTestCatalog provider = memberAndConnections(innerStruct);
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:bigint")))) {
+      String plan = RelOptUtil.toString(request.expand());
+      assertTrue(plan.matches("(?s).*=\\(\\$0, \\$cor\\d+\\.id\\).*"), plan);
+    }
+    assertEquals(provider.reads(MEMBER), 1, sql);
+    assertEquals(provider.reads(CONNECTIONS), 1, sql);
+    assertEquals(provider.totalReads(), 2, sql);
+  }
+
+  /**
+   * Changing only the inner operand to an authored member.id names the inner struct member, which has no id; the
+   * reference does not fall back to the outer table, so the view is invalid SQL.
+   */
+  @Test
+  public void testAuthoredShortReferenceToLocalStructDoesNotFallBackToOuter() {
+    NativeViewTestCatalog provider = memberAndConnections("member:struct<urn:string>");
+    CoralObjectId root = id("oh", "db1", "root");
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, MEMBER_EXISTS + "member.id)", struct("v:bigint")))) {
+      assertFailure(expectNativeFailure(request::expand), INVALID_SQL, EXPAND, root);
+    }
+    assertEquals(provider.totalReads(), provider.reads(MEMBER) + provider.reads(CONNECTIONS));
+  }
+
   private static Join firstJoin(RelNode rel) {
     if (rel instanceof Join) {
       return (Join) rel;

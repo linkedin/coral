@@ -1340,6 +1340,109 @@ public class NativeViewTrinoTranslationTest {
     assertFailure(e, INVALID_SQL, EXPAND, ROOT);
   }
 
+  /** A struct value with only urn. */
+  public static final class UrnOnly {
+    public final String urn;
+
+    public UrnOnly(String urn) {
+      this.urn = urn;
+    }
+  }
+
+  /** A struct value with urn and its own id. */
+  public static final class UrnAndId {
+    public final String urn;
+    public final Long id;
+
+    public UrnAndId(String urn, Long id) {
+      this.urn = urn;
+      this.id = id;
+    }
+  }
+
+  private static final String MEMBER_EXISTS = "SELECT db1.member.id AS v FROM db1.member WHERE EXISTS "
+      + "(SELECT 1 FROM db1.connections WHERE connections.owner_id = ";
+
+  @DataProvider(name = "outerPhysicalReferencesBesideLocalStruct")
+  public Object[][] outerPhysicalReferencesBesideLocalStruct() {
+    return new Object[][] {
+        // the outer physical db1.member.id beside an inner struct named member that has no id
+        { MEMBER_EXISTS + "db1.member.id)", "member", UrnOnly.class, new UrnOnly("u") },
+
+        // the inner struct member has its own id, 9, which matches no owner
+        { MEMBER_EXISTS + "db1.member.id)", "member", UrnAndId.class, new UrnAndId("u", 9L) },
+
+        // controls: the inner struct renamed, and an explicit outer alias
+        { MEMBER_EXISTS + "db1.member.id)", "decoy", UrnOnly.class, new UrnOnly("u") },
+
+        { "SELECT m.id AS v FROM db1.member m WHERE EXISTS "
+            + "(SELECT 1 FROM db1.connections WHERE connections.owner_id = m.id)", "member", UrnOnly.class, new UrnOnly(
+                "u") } };
+  }
+
+  /**
+   * An outer physical reference inside a correlated EXISTS keeps its outer occurrence beside an inner struct column
+   * named like the outer table. Executed over member ids {1, 2, 3} and connections owner_id {2}, only 2 is returned.
+   */
+  @Test(dataProvider = "outerPhysicalReferencesBesideLocalStruct")
+  public void testOuterPhysicalReferenceBesideLocalStructCorrelates(String sql, String structName, Class<?> structClass,
+      Object structValue) throws Exception {
+    CoralObjectId member = id("oh", "db1", "member");
+    CoralObjectId connections = id("oh", "db1", "connections");
+    String structSpec = structClass == UrnAndId.class ? "struct<urn:string,id:bigint>" : "struct<urn:string>";
+    NativeViewTestCatalog provider = new NativeViewTestCatalog().put(member, table(member, "id:bigint"))
+        .put(connections, table(connections, "owner_id:bigint", structName + ":" + structSpec));
+    String trino = translate(provider, localView(ROOT, sql, struct("v:bigint")),
+        mapping(member, id("trino", "db1", "member"), connections, id("trino", "db1", "connections"))).getSql();
+    assertEquals(provider.reads(member), 1, trino);
+    assertEquals(provider.reads(connections), 1, trino);
+    assertEquals(provider.totalReads(), 2, trino);
+
+    Map<List<String>, EmittedTrinoSqlRunner.Table> tables = new HashMap<>();
+    tables.put(Arrays.asList("trino", "db1", "member"),
+        new EmittedTrinoSqlRunner.Table(factory -> factory.builder().add("id", SqlTypeName.BIGINT).build(),
+            Arrays.asList(new Object[] { 1L }, new Object[] { 2L }, new Object[] { 3L })));
+    tables.put(Arrays.asList("trino", "db1", "connections"),
+        new EmittedTrinoSqlRunner.Table(
+            factory -> factory.builder().add("owner_id", SqlTypeName.BIGINT)
+                .add(structName,
+                    ((org.apache.calcite.adapter.java.JavaTypeFactory) factory).createStructType(structClass))
+                .build(),
+            Collections.singletonList(new Object[] { 2L, structValue })));
+    List<String> actual = new ArrayList<>();
+    for (List<Object> row : EmittedTrinoSqlRunner.runTyped(trino, tables)) {
+      actual.add(String.valueOf(row.get(0)));
+    }
+    assertEquals(actual, Collections.singletonList("2"), trino);
+  }
+
+  /**
+   * A correlated reference to a struct field of one of two same-named outer inputs, inside a query that declares a
+   * table named like the struct column, keeps its outer occurrence without any generated alias reaching the provider.
+   * The inner comparison correlates the db1 input's field.
+   */
+  @Test
+  public void testCorrelatedStructFieldOfASameBasenameInputDoesNotExposeGeneratedAliases() throws Exception {
+    CoralObjectId payload = id("oh", "db1", "payload");
+    LabelRejectingCatalog provider = new LabelRejectingCatalog();
+    provider.put(EVENTS_1, table(EVENTS_1, "k:int", "payload:struct<id:int>"))
+        .put(EVENTS_2, table(EVENTS_2, "k:int", "payload:struct<id:int>")).put(payload, table(payload, "id:int"));
+    String sql = "SELECT db1.events.payload.id AS v FROM db1.events JOIN db2.events ON db1.events.k = db2.events.k "
+        + "WHERE EXISTS (SELECT 1 FROM db1.payload WHERE payload.id = db1.events.payload.id)";
+    String trino =
+        translate(provider, localView(ROOT, sql, struct("v:int")), mapping(EVENTS_1, id("trino", "db1", "events"),
+            EVENTS_2, id("trino", "db2", "events"), payload, id("trino", "db1", "payload"))).getSql();
+
+    assertEquals(provider.generatedNames, Collections.emptyList(), trino);
+    assertEquals(provider.reads(EVENTS_1), 1, trino);
+    assertEquals(provider.reads(EVENTS_2), 1, trino);
+    assertEquals(provider.reads(payload), 1, trino);
+    // the in-memory engine cannot run this correlation over a join, so check that it names the db1 input
+    Matcher db1 = Pattern.compile("\"trino\"\\.\"db1\"\\.\"events\" AS (\"[^\"]+\")").matcher(trino);
+    assertTrue(db1.find(), trino);
+    assertEquals(count(trino, Pattern.quote("\"payload\".\"id\" = " + db1.group(1) + ".\"payload\".\"id\"")), 1, trino);
+  }
+
   private static final List<String> BOTH_ARTIFACTS = Arrays.asList(UDF_ARTIFACTS.get(0), OTHER_ARTIFACTS.get(0));
   private static final List<String> BOTH_ARTIFACTS_REVERSED =
       Arrays.asList(OTHER_ARTIFACTS.get(0), UDF_ARTIFACTS.get(0));
