@@ -2323,13 +2323,18 @@ public class NativeViewExpansionTest {
   private static final String DERIVED_OUTER = "SELECT a.id AS v FROM (SELECT id, s FROM db1.member) AS a WHERE EXISTS ";
   private static final String CTE_OUTER =
       "WITH outer_src AS (SELECT id, s FROM db1.member) SELECT a.id AS v FROM outer_src AS a WHERE EXISTS ";
+  private static final String IMPLICIT_CTE_OUTER =
+      "WITH a AS (SELECT id, s FROM db1.member) SELECT a.id AS v FROM a WHERE EXISTS ";
+  private static final String SAME_NAME_CTE_OUTER =
+      "WITH a AS (SELECT id, s FROM db1.member) SELECT a.id AS v FROM a AS a WHERE EXISTS ";
+  private static final CoralObjectId CTE_NAME_DECOY = id("oh", "db1", "a");
 
   @DataProvider(name = "shadowedDerivedOuterAliases")
   public Object[][] shadowedDerivedOuterAliases() {
     String outerStruct = "(?s).*=\\(\\$cor\\d+\\.s\\.f, 1\\).*";
     List<Object[]> rows = new ArrayList<>();
-    for (String outer : new String[] { DERIVED_OUTER, CTE_OUTER }) {
-      // the inner alias a hides an outer derived or CTE input a, but only the outer input has s
+    for (String outer : new String[] { DERIVED_OUTER, CTE_OUTER, IMPLICIT_CTE_OUTER, SAME_NAME_CTE_OUTER }) {
+      // the inner alias a hides an outer derived or CTE input a, aliased or named a, but only the outer input has s
       rows.add(new Object[] { outer
           + "(SELECT 1 FROM db1.connections AS a WHERE s.f = 1)", "member:struct<urn:string>", outerStruct });
       rows.add(new Object[] { outer
@@ -2360,6 +2365,8 @@ public class NativeViewExpansionTest {
     NativeViewTestCatalog provider = memberAndConnections(innerColumn);
     provider.put(OUTER_SRC_DECOY, table(OUTER_SRC_DECOY, "id:bigint", "s:struct<f:bigint>")).failOn(OUTER_SRC_DECOY,
         new IllegalStateException("sentinel: the CTE must win over the catalog table"));
+    provider.put(CTE_NAME_DECOY, table(CTE_NAME_DECOY, "id:bigint", "s:struct<f:bigint>")).failOn(CTE_NAME_DECOY,
+        new IllegalStateException("sentinel: the CTE named a must win over the catalog table"));
     CoralObjectId root = id("oh", "db1", "root");
 
     try (NativeViewResolution request =
@@ -2377,12 +2384,43 @@ public class NativeViewExpansionTest {
     assertEquals(provider.reads(MEMBER), 1, sql);
     assertEquals(provider.reads(CONNECTIONS), 1, sql);
     assertEquals(provider.reads(OUTER_SRC_DECOY), 0, sql);
+    assertEquals(provider.reads(CTE_NAME_DECOY), 0, sql);
     assertEquals(provider.totalReads(), 2, sql);
+  }
+
+  /**
+   * An implicit CTE whose name an inner input shadows, also used unshadowed in a second subquery: the shadowed use
+   * correlates the outer s.f, the unshadowed use reads the same CTE definition, and the catalog table a is never
+   * read.
+   */
+  @Test
+  public void testShadowedImplicitCteBesideAnUnshadowedUse() throws Exception {
+    NativeViewTestCatalog provider = memberAndConnections("member:struct<urn:string>");
+    provider.put(CTE_NAME_DECOY, table(CTE_NAME_DECOY, "id:bigint", "s:struct<f:bigint>")).failOn(CTE_NAME_DECOY,
+        new IllegalStateException("sentinel: the CTE named a must win over the catalog table"));
+    CoralObjectId root = id("oh", "db1", "root");
+    String sql =
+        IMPLICIT_CTE_OUTER + "(SELECT 1 FROM db1.connections AS a WHERE s.f = 1) " + "AND a.id IN (SELECT id FROM a)";
+
+    try (NativeViewResolution request =
+        NativeViewResolution.open(provider, root, localView(root, sql, struct("v:bigint")))) {
+      RelNode rel = request.expand();
+      String plan = RelOptUtil.toString(rel);
+      assertTrue(plan.matches("(?s).*=\\(\\$cor\\d+\\.s\\.f, 1\\).*"), plan);
+      List<CoralObjectId> scans = scanIds(request, rel);
+      assertEquals(Collections.frequency(scans, MEMBER), 2, plan);
+      assertEquals(Collections.frequency(scans, CONNECTIONS), 1, plan);
+      assertEquals(scans.size(), 3, plan);
+    }
+    assertEquals(provider.reads(MEMBER), 1);
+    assertEquals(provider.reads(CONNECTIONS), 1);
+    assertEquals(provider.reads(CTE_NAME_DECOY), 0);
+    assertEquals(provider.totalReads(), 2);
   }
 
   @DataProvider(name = "derivedOuterForms")
   public Object[][] derivedOuterForms() {
-    return new Object[][] { { DERIVED_OUTER }, { CTE_OUTER } };
+    return new Object[][] { { DERIVED_OUTER }, { CTE_OUTER }, { IMPLICIT_CTE_OUTER }, { SAME_NAME_CTE_OUTER } };
   }
 
   /** An authored inner a.s.f names the inner a, which has no s; it does not fall back to an outer derived or CTE a. */

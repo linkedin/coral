@@ -1616,8 +1616,12 @@ public class NativeViewTrinoTranslationTest {
         + "db1.connections AS ";
     String cte = "WITH outer_src AS (SELECT id, s FROM db1.member) SELECT a.id AS v FROM outer_src AS a WHERE EXISTS "
         + "(SELECT 1 FROM db1.connections AS ";
+    String implicitCte = "WITH a AS (SELECT id, s FROM db1.member) SELECT a.id AS v FROM a WHERE EXISTS "
+        + "(SELECT 1 FROM db1.connections AS ";
+    String sameNameCte = "WITH a AS (SELECT id, s FROM db1.member) SELECT a.id AS v FROM a AS a WHERE EXISTS "
+        + "(SELECT 1 FROM db1.connections AS ";
     List<Object[]> rows = new ArrayList<>();
-    for (String outer : new String[] { derived, cte }) {
+    for (String outer : new String[] { derived, cte, implicitCte, sameNameCte }) {
       rows.add(new Object[] { outer + "a WHERE s.f = 1)", "member:struct<urn:string>", true, false });
       rows.add(new Object[] { outer + "a WHERE s.F = 1)", "member:struct<urn:string>", true, false });
       rows.add(new Object[] { outer + "a WHERE s.f = 1 AND a.owner_id = 1)", "member:struct<urn:string>", true, true });
@@ -1644,6 +1648,9 @@ public class NativeViewTrinoTranslationTest {
         .put(connections, table(connections, "owner_id:bigint", innerColumn))
         .put(decoy, table(decoy, "id:bigint", "s:struct<f:bigint>"))
         .failOn(decoy, new IllegalStateException("sentinel: the CTE must win over the catalog table"));
+    CoralObjectId nameDecoy = id("oh", "db1", "a");
+    provider.put(nameDecoy, table(nameDecoy, "id:bigint", "s:struct<f:bigint>")).failOn(nameDecoy,
+        new IllegalStateException("sentinel: the CTE named a must win over the catalog table"));
     List<CoralObjectId> mapped = new ArrayList<>();
 
     String trino;
@@ -1675,6 +1682,7 @@ public class NativeViewTrinoTranslationTest {
     assertEquals(provider.reads(member), 1, trino);
     assertEquals(provider.reads(connections), 1, trino);
     assertEquals(provider.reads(decoy), 0, trino);
+    assertEquals(provider.reads(nameDecoy), 0, trino);
     assertEquals(provider.totalReads(), 2, trino);
     String innerAlias = scanAlias(trino, "connections");
     Matcher comparison = Pattern.compile("(\"[^\"]+\")\\.\"s\"\\.\"f\" = 1").matcher(trino);
