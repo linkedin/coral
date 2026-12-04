@@ -960,31 +960,41 @@ public class NativeViewFailureTest {
   }
 
   /**
-   * A typed failure the provider raises while naming the root escapes the open as that same object, and an Error from
-   * naming or from the root's schema accessor escapes unchanged.
+   * A typed failure the provider raises while naming the root escapes the open as that same object, with the
+   * interruption suppressed on it kept but not treated as evidence for the caller's flag; an Error from naming or from
+   * the root's schema accessor escapes unchanged.
    */
   @Test
   public void testFailedOpenKeepsTypedAndFatalFailures() throws Exception {
-    NativeViewResolutionException typed = new NativeViewResolutionException(PROVIDER_FAILURE, LOOKUP,
-        Collections.singletonList(ROOT), "provider naming failed", new IllegalStateException("backend"));
-    NativeViewTestCatalog typedProvider = chain();
-    typedProvider.canonicalizeWith(id -> {
-      throw typed;
-    });
-    assertSame(expectNativeFailure(() -> NativeViewResolution.open(typedProvider, ROOT, rootOf(chain()))), typed);
+    try {
+      NativeViewResolutionException typed = new NativeViewResolutionException(PROVIDER_FAILURE, LOOKUP,
+          Collections.singletonList(ROOT), "provider naming failed", new IllegalStateException("backend"));
+      CancellationException suppressed = new CancellationException("suppressed cancellation");
+      typed.addSuppressed(suppressed);
+      NativeViewTestCatalog typedProvider = chain();
+      typedProvider.canonicalizeWith(id -> {
+        throw typed;
+      });
+      assertFalse(Thread.interrupted());
+      assertSame(expectNativeFailure(() -> NativeViewResolution.open(typedProvider, ROOT, rootOf(chain()))), typed);
+      assertFalse(Thread.interrupted(), "a suppressed interruption set the caller's interrupt flag");
+      assertEquals(Arrays.asList(typed.getSuppressed()), Collections.singletonList(suppressed));
 
-    FatalTestError fatal = new FatalTestError();
-    NativeViewTestCatalog fatalProvider = chain();
-    fatalProvider.canonicalizeWith(id -> {
-      throw fatal;
-    });
-    assertSame(expectThrowable(() -> NativeViewResolution.open(fatalProvider, ROOT, rootOf(chain()))), fatal);
+      FatalTestError fatal = new FatalTestError();
+      NativeViewTestCatalog fatalProvider = chain();
+      fatalProvider.canonicalizeWith(id -> {
+        throw fatal;
+      });
+      assertSame(expectThrowable(() -> NativeViewResolution.open(fatalProvider, ROOT, rootOf(chain()))), fatal);
 
-    FatalTestError accessorFatal = new FatalTestError();
-    assertSame(
-        expectThrowable(() -> NativeViewResolution.open(chain(), ROOT, new FailingSchemaNativeRoot(accessorFatal))),
-        accessorFatal);
-    assertFalse(Thread.interrupted());
+      FatalTestError accessorFatal = new FatalTestError();
+      assertSame(
+          expectThrowable(() -> NativeViewResolution.open(chain(), ROOT, new FailingSchemaNativeRoot(accessorFatal))),
+          accessorFatal);
+      assertFalse(Thread.interrupted());
+    } finally {
+      Thread.interrupted();
+    }
   }
 
   /** A physical table whose schema accessor fails while {@code failure} is set, counting schema reads. */
