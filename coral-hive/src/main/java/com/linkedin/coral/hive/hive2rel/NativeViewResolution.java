@@ -134,18 +134,24 @@ public final class NativeViewResolution implements AutoCloseable {
     Objects.requireNonNull(provider, "provider");
     Objects.requireNonNull(rootId, "rootId");
     HiveRelBuilder.disableSimplification();
-    NativeViewResolution request = new NativeViewResolution(provider, rootId);
     try {
-      request.seedRoot(capturedRoot);
-    } catch (Throwable t) {
+      NativeViewResolution request = new NativeViewResolution(provider, rootId);
       try {
-        request.close();
-      } catch (RuntimeException suppressed) {
-        t.addSuppressed(suppressed);
+        request.seedRoot(capturedRoot);
+      } catch (Throwable t) {
+        try {
+          request.close();
+        } catch (RuntimeException suppressed) {
+          t.addSuppressed(suppressed);
+        }
+        throw t;
       }
-      throw t;
+      return request;
+    } catch (NativeViewResolutionException e) {
+      // The typed failure of opening is thrown as it is, once any request it built has been closed, restoring an
+      // interrupt that it carries as for any other terminal failure.
+      throw NativeRequestCatalog.replay(e);
     }
-    return request;
   }
 
   private void seedRoot(CoralTable capturedRoot) {
