@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.calcite.rel.metadata.DefaultRelMetadataProvider;
 import org.apache.calcite.rel.metadata.JaninoRelMetadataProvider;
@@ -824,6 +825,166 @@ public class NativeViewFailureTest {
     } finally {
       Thread.interrupted();
     }
+  }
+
+  /**
+   * A captured root that is a plain {@link CoralTable}, not a {@link NativeCoralView}, with a valid native definition,
+   * whose schema accessor throws {@code failure}, counting schema reads.
+   */
+  private static final class FailingSchemaNativeRoot implements CoralTable {
+    private final Throwable failure;
+    private int schemaCalls;
+
+    private FailingSchemaNativeRoot(Throwable failure) {
+      this.failure = failure;
+    }
+
+    @Override
+    public String name() {
+      return "db1.root";
+    }
+
+    @Override
+    public Map<String, String> properties() {
+      return Collections.emptyMap();
+    }
+
+    @Override
+    public TableType tableType() {
+      return TableType.VIEW;
+    }
+
+    @Override
+    public CoralDataType getSchema() {
+      schemaCalls++;
+      UdfLoaderRecorder.sneakyThrow(failure);
+      return struct("x:int");
+    }
+
+    @Override
+    public Optional<CoralViewDefinition> getNativeViewDefinition() {
+      return Optional.of(CoralViewDefinition.of("SELECT x FROM child", SPARK, "oh", Collections.singletonList("db1"),
+          Collections.<CoralViewUdf> emptyList()));
+    }
+  }
+
+  @DataProvider(name = "rootAccessorFailures")
+  public Object[][] rootAccessorFailures() {
+    return new Object[][] {
+        // interrupted I/O wrapped by the accessor
+        { ioFailure(new java.io.InterruptedIOException("synthetic interrupted I/O")), true },
+
+        // controls: a direct cancellation, a wrapped timeout, and a timeout caused by an interruption
+        { new CancellationException("root schema cancelled"), true },
+
+        { ioFailure(new java.net.SocketTimeoutException("synthetic timeout")), false },
+
+        { ioFailure((java.io.IOException) new java.net.SocketTimeoutException("synthetic timeout")
+            .initCause(new InterruptedException("synthetic interrupt"))), true } };
+  }
+
+  /**
+   * A captured root whose schema accessor fails fails the public open at OPEN with the accessor's exception as its
+   * direct cause, after one schema read, reading and closing nothing of the provider; the caller's interrupt flag is
+   * set when the failure is evidence of an interruption, and stays clear for a timeout.
+   */
+  @Test(dataProvider = "rootAccessorFailures")
+  public void testRootAccessorFailureAtOpenRestoresInterruption(RuntimeException failure, boolean interrupts) {
+    NativeViewTestCatalog provider = chain();
+    FailingSchemaNativeRoot root = new FailingSchemaNativeRoot(failure);
+    try {
+      assertFalse(Thread.interrupted());
+      NativeViewResolutionException e = expectNativeFailure(() -> NativeViewResolution.open(provider, ROOT, root));
+      assertEquals(Thread.interrupted(), interrupts, "interrupt flag after the failed open");
+      assertFailure(e, PROVIDER_FAILURE, OPEN, ROOT);
+      assertSame(e.getCause(), failure);
+      assertEquals(root.schemaCalls, 1);
+      assertEquals(provider.totalReads(), 0);
+      assertEquals(provider.closeCalls(), 0, "the borrowed provider must not be closed");
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  @DataProvider(name = "rootNamingFailures")
+  public Object[][] rootNamingFailures() {
+    return new Object[][] { { new CancellationException("root naming cancelled"), true },
+
+        // control: a wrapped timeout
+        { ioFailure(new java.net.SocketTimeoutException("synthetic timeout")), false } };
+  }
+
+  /**
+   * A provider whose naming of the root fails fails the public open at LOOKUP with the provider's exception as its
+   * direct cause, after one naming call, capturing, reading and closing nothing; the caller's interrupt flag is set for a
+   * cancellation and stays clear for a timeout.
+   */
+  @Test(dataProvider = "rootNamingFailures")
+  public void testRootNamingFailureAtOpenRestoresInterruption(RuntimeException failure, boolean interrupts)
+      throws Exception {
+    NativeViewTestCatalog provider = chain();
+    NativeCoralView root = localView(ROOT, "SELECT x FROM child", struct("x:int"));
+    AtomicInteger namings = new AtomicInteger();
+    provider.canonicalizeWith(id -> {
+      namings.incrementAndGet();
+      throw failure;
+    });
+    try {
+      assertFalse(Thread.interrupted());
+      NativeViewResolutionException e = expectNativeFailure(() -> NativeViewResolution.open(provider, ROOT, root));
+      assertEquals(Thread.interrupted(), interrupts, "interrupt flag after the failed open");
+      assertFailure(e, PROVIDER_FAILURE, LOOKUP, ROOT);
+      assertSame(e.getCause(), failure);
+      assertEquals(namings.get(), 1);
+      assertEquals(provider.totalReads(), 0);
+      assertEquals(provider.closeCalls(), 0, "the borrowed provider must not be closed");
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  /** A pre-set interrupt flag stays set when a failed open has only a timeout as evidence. */
+  @Test
+  public void testFailedOpenKeepsAnInterruptFlagTheCallerSet() {
+    NativeViewTestCatalog provider = chain();
+    FailingSchemaNativeRoot root =
+        new FailingSchemaNativeRoot(ioFailure(new java.net.SocketTimeoutException("synthetic timeout")));
+    try {
+      Thread.currentThread().interrupt();
+      assertFailure(expectNativeFailure(() -> NativeViewResolution.open(provider, ROOT, root)), PROVIDER_FAILURE, OPEN,
+          ROOT);
+      assertTrue(Thread.interrupted(), "the caller's interrupt flag was cleared");
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  /**
+   * A typed failure the provider raises while naming the root escapes the open as that same object, and an Error from
+   * naming or from the root's schema accessor escapes unchanged.
+   */
+  @Test
+  public void testFailedOpenKeepsTypedAndFatalFailures() throws Exception {
+    NativeViewResolutionException typed = new NativeViewResolutionException(PROVIDER_FAILURE, LOOKUP,
+        Collections.singletonList(ROOT), "provider naming failed", new IllegalStateException("backend"));
+    NativeViewTestCatalog typedProvider = chain();
+    typedProvider.canonicalizeWith(id -> {
+      throw typed;
+    });
+    assertSame(expectNativeFailure(() -> NativeViewResolution.open(typedProvider, ROOT, rootOf(chain()))), typed);
+
+    FatalTestError fatal = new FatalTestError();
+    NativeViewTestCatalog fatalProvider = chain();
+    fatalProvider.canonicalizeWith(id -> {
+      throw fatal;
+    });
+    assertSame(expectThrowable(() -> NativeViewResolution.open(fatalProvider, ROOT, rootOf(chain()))), fatal);
+
+    FatalTestError accessorFatal = new FatalTestError();
+    assertSame(
+        expectThrowable(() -> NativeViewResolution.open(chain(), ROOT, new FailingSchemaNativeRoot(accessorFatal))),
+        accessorFatal);
+    assertFalse(Thread.interrupted());
   }
 
   /** A physical table whose schema accessor fails while {@code failure} is set, counting schema reads. */
