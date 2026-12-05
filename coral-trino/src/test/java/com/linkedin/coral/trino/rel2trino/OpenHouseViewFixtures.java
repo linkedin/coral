@@ -1,0 +1,730 @@
+/**
+ * Copyright 2026 LinkedIn Corporation. All rights reserved.
+ * Licensed under the BSD-2 Clause license.
+ * See LICENSE in the project root for license information.
+ */
+package com.linkedin.coral.trino.rel2trino;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
+
+import org.apache.avro.Schema;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelShuttleImpl;
+import org.apache.calcite.rel.core.TableScan;
+import org.apache.calcite.rel.type.RelDataTypeField;
+import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.hadoop.hive.metastore.api.FieldSchema;
+import org.apache.hadoop.hive.metastore.api.SerDeInfo;
+import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.LocationProvider;
+import org.apache.iceberg.types.Types;
+
+import com.linkedin.coral.common.catalog.CoralCatalog;
+import com.linkedin.coral.common.catalog.CoralTable;
+import com.linkedin.coral.common.catalog.CoralView;
+import com.linkedin.coral.common.catalog.HiveTable;
+import com.linkedin.coral.common.catalog.IcebergTable;
+import com.linkedin.coral.common.types.CoralDataType;
+import com.linkedin.coral.common.types.CoralTypeKind;
+import com.linkedin.coral.common.types.PrimitiveType;
+import com.linkedin.coral.common.types.StructField;
+import com.linkedin.coral.common.types.StructType;
+import com.linkedin.coral.common.types.VarcharType;
+import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
+import com.linkedin.coral.schema.avro.RelToAvroSchemaConverter;
+import com.linkedin.coral.trino.trino2rel.parsetree.TrinoParserDriver;
+
+import static org.testng.Assert.*;
+
+import coral.shading.io.trino.sql.tree.AllColumns;
+import coral.shading.io.trino.sql.tree.DereferenceExpression;
+import coral.shading.io.trino.sql.tree.Expression;
+import coral.shading.io.trino.sql.tree.FunctionCall;
+import coral.shading.io.trino.sql.tree.Identifier;
+import coral.shading.io.trino.sql.tree.Node;
+import coral.shading.io.trino.sql.tree.Query;
+import coral.shading.io.trino.sql.tree.QuerySpecification;
+import coral.shading.io.trino.sql.tree.SelectItem;
+import coral.shading.io.trino.sql.tree.SingleColumn;
+import coral.shading.io.trino.sql.tree.Statement;
+import coral.shading.io.trino.sql.tree.Table;
+
+
+/**
+ * Small local fixtures for the OpenHouse (OH) native view tests: live in-memory Iceberg tables whose schema and
+ * properties can be mutated in place, an instrumented {@link CoralCatalog} provider, and helpers that inspect the
+ * observable outputs (Calcite scans, parsed Trino SQL, Avro field lists and exception cause chains).
+ */
+final class OpenHouseViewFixtures {
+
+  private OpenHouseViewFixtures() {
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Live in-memory Iceberg tables
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Creates a real Iceberg {@link org.apache.iceberg.Table} backed by in-memory {@link TableOperations}, so
+   * {@code updateSchema()} and {@code updateProperties()} mutate the same live table object in place.
+   */
+  static org.apache.iceberg.Table liveIcebergTable(String db, String name, org.apache.iceberg.Schema schema,
+      Map<String, String> properties) {
+    TableMetadata metadata = TableMetadata.newTableMetadata(schema, PartitionSpec.unpartitioned(),
+        "memory://" + db + "/" + name, new LinkedHashMap<>(properties));
+    return new org.apache.iceberg.BaseTable(new InMemoryTableOperations(metadata), db + "." + name);
+  }
+
+  static IcebergTable icebergTable(String db, String name, org.apache.iceberg.Schema schema) {
+    return new IcebergTable(liveIcebergTable(db, name, schema, Collections.emptyMap()));
+  }
+
+  private static final class InMemoryTableOperations implements TableOperations {
+    private volatile TableMetadata current;
+
+    InMemoryTableOperations(TableMetadata metadata) {
+      this.current = metadata;
+    }
+
+    @Override
+    public TableMetadata current() {
+      return current;
+    }
+
+    @Override
+    public TableMetadata refresh() {
+      return current;
+    }
+
+    @Override
+    public synchronized void commit(TableMetadata base, TableMetadata metadata) {
+      if (base != current) {
+        throw new CommitFailedException("Stale in-memory table metadata");
+      }
+      current = metadata;
+    }
+
+    @Override
+    public FileIO io() {
+      throw new UnsupportedOperationException("Metadata-only fixture has no FileIO");
+    }
+
+    @Override
+    public String metadataFileLocation(String fileName) {
+      return "memory://metadata/" + fileName;
+    }
+
+    @Override
+    public LocationProvider locationProvider() {
+      throw new UnsupportedOperationException("Metadata-only fixture has no LocationProvider");
+    }
+  }
+
+  /**
+   * Evolves {@code tracking.evolving} in place from {@code [id, label]} to {@code [id, inserted, label, appended]}.
+   * The new columns use types no stored column has, so binding a stored column to them changes the output type.
+   */
+  static void evolveInsertAndAppend(org.apache.iceberg.Table table) {
+    table.updateSchema().addColumn("inserted", Types.DoubleType.get()).moveAfter("inserted", "id")
+        .addColumn("appended", Types.BooleanType.get()).commit();
+  }
+
+  static HiveTable hiveTable(String db, String name) {
+    org.apache.hadoop.hive.metastore.api.Table table = new org.apache.hadoop.hive.metastore.api.Table();
+    table.setDbName(db);
+    table.setTableName(name);
+    table.setTableType("MANAGED_TABLE");
+    StorageDescriptor sd = new StorageDescriptor();
+    sd.setCols(Collections.singletonList(new FieldSchema("id", "bigint", null)));
+    sd.setSerdeInfo(new SerDeInfo());
+    table.setSd(sd);
+    table.setPartitionKeys(Collections.emptyList());
+    table.setParameters(new HashMap<>());
+    return new HiveTable(table);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Native views and the standard provider
+  // ---------------------------------------------------------------------------------------------
+
+  static final String OWNING_CATALOG = "openhouse";
+
+  /** A captured Spark-authored view whose recorded default database is its own database. */
+  static CoralView.Builder sparkView(String db, String name, String sql, StructType storedSchema) {
+    return CoralView.builder(db, name).sql(sql).dialect("spark").schema(storedSchema).defaultCatalog(OWNING_CATALOG)
+        .defaultNamespace(Collections.singletonList(db));
+  }
+
+  static org.apache.iceberg.Schema eventsSchema() {
+    return new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
+        Types.NestedField.optional(2, "label", Types.StringType.get()),
+        Types.NestedField.optional(3, "region", Types.StringType.get()));
+  }
+
+  /**
+   * The provider used by the integration and soak tests.
+   *
+   * <p>Physical tables: {@code tracking.events(id, label, region)}, {@code lookup.labels(label_id, name)} (join
+   * columns intentionally have distinct names: the existing Avro join inference rejects duplicate field names) and
+   * the live {@code tracking.evolving(id, label)} with property {@code owner=team-a}. Decoys with the same shapes are
+   * {@code reports.events}, {@code default.events} and {@code default.child}; resolving any of them is a scoping bug.
+   *
+   * <p>Views: {@code reports.root} (default database {@code reports}) reads unqualified {@code child} through a CTE
+   * named {@code events}; {@code reports.child} records default database {@code tracking}, reads unqualified
+   * {@code events} and explicit {@code lookup.labels}. {@code reports.diamond} reads {@code left_v} and
+   * {@code right_v}, which both read {@code shared_v}.
+   */
+  static final class StandardFixture {
+    final FixtureCatalog provider;
+    final org.apache.iceberg.Table evolving;
+
+    StandardFixture() {
+      this(null);
+    }
+
+    StandardFixture(ExecutorService lookupExecutor) {
+      provider = new FixtureCatalog(lookupExecutor);
+      provider.put(icebergTable("tracking", "events", eventsSchema()));
+      provider.put(icebergTable("lookup", "labels",
+          new org.apache.iceberg.Schema(Types.NestedField.optional(1, "label_id", Types.LongType.get()),
+              Types.NestedField.optional(2, "name", Types.StringType.get()))));
+      Map<String, String> evolvingProperties = new HashMap<>();
+      evolvingProperties.put("owner", "team-a");
+      evolving = liveIcebergTable("tracking", "evolving",
+          new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
+              Types.NestedField.optional(2, "label", Types.StringType.get())),
+          evolvingProperties);
+      provider.put(new IcebergTable(evolving));
+
+      // Decoys: same shapes as the real inputs.
+      provider.put(icebergTable("reports", "events", eventsSchema()));
+      provider.put(icebergTable("default", "events", eventsSchema()));
+      provider.put(icebergTable("default", "child",
+          new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
+              Types.NestedField.optional(2, "label", Types.StringType.get()),
+              Types.NestedField.optional(3, "label_name", Types.StringType.get()))));
+
+      provider.put(sparkView("reports", "root",
+          "WITH events AS (SELECT id, label, label_name FROM child WHERE id > 10) "
+              + "SELECT events.id, concat(events.label, events.id) AS tag, events.label_name FROM events",
+          struct(bigintField("id"), stringField("tag"), stringField("label_name"))).build());
+      provider.put(CoralView.builder("reports", "child")
+          .sql("SELECT e.id, nvl(e.label, 'none') AS label, l.name AS label_name "
+              + "FROM events e LEFT JOIN lookup.labels l ON e.id = l.label_id WHERE e.region = 'us'")
+          .dialect("spark").schema(struct(bigintField("id"), stringField("label"), stringField("label_name")))
+          .defaultCatalog(OWNING_CATALOG).defaultNamespace(Collections.singletonList("tracking")).build());
+
+      provider.put(sparkView("reports", "diamond",
+          "SELECT l.id, concat(l.label, r.rid) AS tag FROM left_v l JOIN right_v r ON l.id = r.rid",
+          struct(bigintField("id"), stringField("tag"))).build());
+      provider.put(sparkView("reports", "left_v", "SELECT id, label FROM shared_v",
+          struct(bigintField("id"), stringField("label"))).build());
+      provider.put(
+          sparkView("reports", "right_v", "SELECT id AS rid FROM shared_v WHERE id > 0", struct(bigintField("rid")))
+              .build());
+      provider.put(sparkView("reports", "shared_v", "SELECT id, label FROM tracking.events",
+          struct(bigintField("id"), stringField("label"))).build());
+
+      provider.put(sparkView("reports", "star_root", "SELECT * FROM tracking.evolving",
+          struct(bigintField("id"), stringField("label"))).queryColumnNames(Arrays.asList("id", "label")).build());
+    }
+
+    StandardFixture with(CoralTable table) {
+      provider.put(table);
+      return this;
+    }
+  }
+
+  /** The outputs of one resolution request: the expanded plan, its Trino SQL and the Avro inferred from the plan. */
+  static final class Resolution {
+    final RelNode rel;
+    final String trinoSql;
+    final Statement trino;
+    final Schema avro;
+
+    Resolution(RelNode rel, String trinoSql, Schema avro) {
+      this.rel = rel;
+      this.trinoSql = trinoSql;
+      this.trino = parseTrino(trinoSql);
+      this.avro = avro;
+    }
+  }
+
+  /** The planned caller flow: expand once, then emit Trino and infer Avro from the same plan and catalog. */
+  static Resolution resolve(CoralCatalog catalog, String db, String view) {
+    RelNode rel = new HiveToRelConverter(catalog).convertView(db, view);
+    String trinoSql = new RelToTrinoConverter(catalog).convert(rel);
+    Schema avro = new RelToAvroSchemaConverter(catalog).convert(rel, false, false);
+    return new Resolution(rel, trinoSql, avro);
+  }
+
+  static List<SqlTypeName> relTypes(RelNode rel) {
+    List<SqlTypeName> types = new ArrayList<>();
+    for (RelDataTypeField field : rel.getRowType().getFieldList()) {
+      types.add(field.getType().getSqlTypeName());
+    }
+    return types;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Coral types
+  // ---------------------------------------------------------------------------------------------
+
+  static StructType struct(StructField... fields) {
+    List<StructField> list = new ArrayList<>();
+    Collections.addAll(list, fields);
+    return StructType.of(list, true);
+  }
+
+  static StructField bigintField(String name) {
+    return StructField.of(name, PrimitiveType.of(CoralTypeKind.BIGINT, true));
+  }
+
+  static StructField stringField(String name) {
+    return StructField.of(name, VarcharType.of(Integer.MAX_VALUE, true));
+  }
+
+  static StructField field(String name, CoralDataType type) {
+    return StructField.of(name, type);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Instrumented provider
+  // ---------------------------------------------------------------------------------------------
+
+  /** Action run by the provider in place of a lookup; it is expected to throw. */
+  interface LookupFailure {
+    void fail();
+  }
+
+  /**
+   * In-memory OH-like provider. It counts every {@link #getTable} call per canonical {@code db.name}, can inject
+   * failures, tracks lookup "handles" opened and closed per call, optionally performs lookups on a shared executor
+   * owned by the fixture (like a provider's shared client pool) and records whether anybody closed it.
+   */
+  static final class FixtureCatalog implements CoralCatalog, AutoCloseable {
+    private final Map<String, CoralTable> tables = new ConcurrentHashMap<>();
+    private final Map<String, LookupFailure> failures = new ConcurrentHashMap<>();
+    private final Map<String, AtomicInteger> lookups = new ConcurrentHashMap<>();
+    private final java.util.Set<String> namespaces = ConcurrentHashMap.newKeySet();
+    private final AtomicInteger openHandles = new AtomicInteger();
+    private final AtomicInteger closeCalls = new AtomicInteger();
+    private final ExecutorService lookupExecutor;
+
+    FixtureCatalog() {
+      this(null);
+    }
+
+    FixtureCatalog(ExecutorService lookupExecutor) {
+      this.lookupExecutor = lookupExecutor;
+    }
+
+    FixtureCatalog put(CoralTable table) {
+      String key = canonical(table.name());
+      tables.put(key, table);
+      namespaces.add(key.substring(0, key.indexOf('.')));
+      return this;
+    }
+
+    FixtureCatalog put(String db, String name, CoralTable table) {
+      String key = canonical(db + "." + name);
+      tables.put(key, table);
+      namespaces.add(canonical(db));
+      return this;
+    }
+
+    FixtureCatalog failOn(String db, String name, LookupFailure failure) {
+      failures.put(canonical(db + "." + name), failure);
+      namespaces.add(canonical(db));
+      return this;
+    }
+
+    FixtureCatalog clearFailure(String db, String name) {
+      failures.remove(canonical(db + "." + name));
+      return this;
+    }
+
+    int lookups(String db, String name) {
+      AtomicInteger count = lookups.get(canonical(db + "." + name));
+      return count == null ? 0 : count.get();
+    }
+
+    void resetLookups() {
+      lookups.clear();
+    }
+
+    int openHandles() {
+      return openHandles.get();
+    }
+
+    int closeCalls() {
+      return closeCalls.get();
+    }
+
+    @Override
+    public CoralTable getTable(String namespace, String tableName) {
+      String key = canonical(namespace + "." + tableName);
+      lookups.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet();
+      openHandles.incrementAndGet();
+      try {
+        LookupFailure failure = failures.get(key);
+        if (failure != null) {
+          failure.fail();
+        }
+        if (lookupExecutor == null) {
+          return tables.get(key);
+        }
+        Future<CoralTable> result = lookupExecutor.submit(() -> tables.get(key));
+        try {
+          return result.get();
+        } catch (InterruptedException e) {
+          result.cancel(true);
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException("Interrupted while looking up " + key, e);
+        } catch (ExecutionException e) {
+          throw new IllegalStateException("Lookup failed for " + key, e.getCause());
+        }
+      } finally {
+        openHandles.decrementAndGet();
+      }
+    }
+
+    @Override
+    public boolean namespaceExists(String namespace) {
+      return namespaces.contains(canonical(namespace));
+    }
+
+    @Override
+    public List<String> getAllTables(String namespace) {
+      String prefix = canonical(namespace) + ".";
+      List<String> names = new ArrayList<>();
+      for (String key : new TreeSet<>(tables.keySet())) {
+        if (key.startsWith(prefix)) {
+          names.add(key.substring(prefix.length()));
+        }
+      }
+      return names;
+    }
+
+    @Override
+    public List<String> getAllNamespaces() {
+      return new ArrayList<>(new TreeSet<>(namespaces));
+    }
+
+    @Override
+    public void close() {
+      closeCalls.incrementAndGet();
+    }
+
+    private static String canonical(String name) {
+      return name.toLowerCase(Locale.ROOT);
+    }
+  }
+
+  /** A provider whose every lookup throws the given sentinel. */
+  static CoralCatalog throwingCatalog(RuntimeException sentinel) {
+    return new CoralCatalog() {
+      @Override
+      public CoralTable getTable(String namespace, String tableName) {
+        throw sentinel;
+      }
+
+      @Override
+      public boolean namespaceExists(String namespace) {
+        throw sentinel;
+      }
+
+      @Override
+      public List<String> getAllTables(String namespace) {
+        throw sentinel;
+      }
+
+      @Override
+      public List<String> getAllNamespaces() {
+        throw sentinel;
+      }
+    };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Calcite plan inspection
+  // ---------------------------------------------------------------------------------------------
+
+  /** Returns the {@code db.table} of every scan in the plan, in visiting order (duplicates retained). */
+  static List<String> scannedTables(RelNode rel) {
+    List<String> scans = new ArrayList<>();
+    rel.accept(new RelShuttleImpl() {
+      @Override
+      public RelNode visit(TableScan scan) {
+        List<String> qualifiedName = scan.getTable().getQualifiedName();
+        assertTrue(qualifiedName.size() >= 2, "Unexpected scan name " + qualifiedName);
+        scans.add(String.join(".", qualifiedName.subList(qualifiedName.size() - 2, qualifiedName.size()))
+            .toLowerCase(Locale.ROOT));
+        return scan;
+      }
+    });
+    return scans;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Trino SQL inspection (parsed with the Trino parser, not string matching)
+  // ---------------------------------------------------------------------------------------------
+
+  static Statement parseTrino(String sql) {
+    return TrinoParserDriver.parse(sql);
+  }
+
+  static List<Node> allNodes(Node root) {
+    List<Node> nodes = new ArrayList<>();
+    collect(root, nodes);
+    return nodes;
+  }
+
+  private static void collect(Node node, List<Node> nodes) {
+    nodes.add(node);
+    for (Node child : node.getChildren()) {
+      collect(child, nodes);
+    }
+  }
+
+  static <T extends Node> List<T> nodesOfType(Node root, Class<T> type) {
+    List<T> result = new ArrayList<>();
+    for (Node node : allNodes(root)) {
+      if (type.isInstance(node)) {
+        result.add(type.cast(node));
+      }
+    }
+    return result;
+  }
+
+  /** Physical relation names referenced by the Trino SQL, each as its original parts joined with '.'. */
+  static List<String> trinoTableNames(Statement statement) {
+    List<String> names = new ArrayList<>();
+    for (Table table : nodesOfType(statement, Table.class)) {
+      names.add(String.join(".", table.getName().getParts()));
+    }
+    return names;
+  }
+
+  static List<Table> trinoTables(Statement statement) {
+    return nodesOfType(statement, Table.class);
+  }
+
+  static List<String> trinoFunctionNames(Statement statement) {
+    List<String> names = new ArrayList<>();
+    for (FunctionCall call : nodesOfType(statement, FunctionCall.class)) {
+      names.add(call.getName().toString().toLowerCase(Locale.ROOT));
+    }
+    return names;
+  }
+
+  static List<FunctionCall> trinoFunctions(Statement statement, String name) {
+    List<FunctionCall> calls = new ArrayList<>();
+    for (FunctionCall call : nodesOfType(statement, FunctionCall.class)) {
+      if (call.getName().toString().equalsIgnoreCase(name)) {
+        calls.add(call);
+      }
+    }
+    return calls;
+  }
+
+  /** The top-level select items of the emitted query. */
+  static List<SelectItem> topLevelSelectItems(Statement statement) {
+    assertTrue(statement instanceof Query, "Expected a query but was " + statement);
+    Node body = ((Query) statement).getQueryBody();
+    assertTrue(body instanceof QuerySpecification, "Expected a plain query specification but was " + body);
+    return ((QuerySpecification) body).getSelect().getSelectItems();
+  }
+
+  /**
+   * Output column names of the top-level select. Fails when the top-level select is {@code *}: the caller uses this
+   * when the output must be pinned explicitly.
+   */
+  static List<String> topLevelOutputNames(Statement statement) {
+    List<String> names = new ArrayList<>();
+    for (SelectItem item : topLevelSelectItems(statement)) {
+      assertFalse(item instanceof AllColumns, "Top-level select must not be a wildcard: " + statement);
+      SingleColumn column = (SingleColumn) item;
+      if (column.getAlias().isPresent()) {
+        names.add(column.getAlias().get().getValue());
+      } else {
+        names.add(implicitName(column.getExpression()));
+      }
+    }
+    return names;
+  }
+
+  /** The top-level expression for an output column (by output name, case-insensitive). */
+  static Expression topLevelExpression(Statement statement, String outputName) {
+    List<String> names = topLevelOutputNames(statement);
+    List<SelectItem> items = topLevelSelectItems(statement);
+    for (int i = 0; i < names.size(); i++) {
+      if (names.get(i).equalsIgnoreCase(outputName)) {
+        return ((SingleColumn) items.get(i)).getExpression();
+      }
+    }
+    fail("No top-level output " + outputName + " in " + names);
+    return null;
+  }
+
+  static boolean topLevelIsWildcard(Statement statement) {
+    List<SelectItem> items = topLevelSelectItems(statement);
+    return items.size() == 1 && items.get(0) instanceof AllColumns;
+  }
+
+  private static String implicitName(Expression expression) {
+    if (expression instanceof Identifier) {
+      return ((Identifier) expression).getValue();
+    }
+    if (expression instanceof DereferenceExpression) {
+      return ((DereferenceExpression) expression).getField().getValue();
+    }
+    fail("Top-level expression has no output name: " + expression);
+    return null;
+  }
+
+  /** Lower-cased identifier parts, including the field of each dereference ({@code t.id} yields {@code t, id}). */
+  static List<String> identifierValues(Node root) {
+    List<String> values = new ArrayList<>();
+    for (Node node : allNodes(root)) {
+      if (node instanceof Identifier) {
+        values.add(((Identifier) node).getValue().toLowerCase(Locale.ROOT));
+      } else if (node instanceof DereferenceExpression) {
+        values.add(((DereferenceExpression) node).getField().getValue().toLowerCase(Locale.ROOT));
+      }
+    }
+    return values;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Avro field lists (record identity is intentionally ignored)
+  // ---------------------------------------------------------------------------------------------
+
+  static List<String> avroFieldNames(Schema record) {
+    List<String> names = new ArrayList<>();
+    for (Schema.Field field : record.getFields()) {
+      names.add(field.name());
+    }
+    return names;
+  }
+
+  /** Compares names, order, types and nullability of the top-level fields; not record name or namespace. */
+  static void assertSameAvroFieldLists(Schema actual, Schema expected) {
+    assertEquals(avroFieldNames(actual), avroFieldNames(expected), "Avro field names/order differ");
+    for (int i = 0; i < expected.getFields().size(); i++) {
+      Schema.Field e = expected.getFields().get(i);
+      Schema.Field a = actual.getFields().get(i);
+      assertEquals(a.schema(), e.schema(), "Avro type/nullability differs for field " + e.name());
+    }
+  }
+
+  static Schema.Type avroNonNullType(Schema.Field field) {
+    Schema schema = field.schema();
+    if (schema.getType() == Schema.Type.UNION) {
+      for (Schema branch : schema.getTypes()) {
+        if (branch.getType() != Schema.Type.NULL) {
+          return branch.getType();
+        }
+      }
+    }
+    return schema.getType();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Failures
+  // ---------------------------------------------------------------------------------------------
+
+  interface Action {
+    void run() throws Exception;
+  }
+
+  /** TestNG 6.4 has no {@code Assert.expectThrows}. */
+  static <T extends Throwable> T expectThrows(Class<T> type, Action action) {
+    try {
+      action.run();
+    } catch (Throwable thrown) {
+      if (type.isInstance(thrown)) {
+        return type.cast(thrown);
+      }
+      throw new AssertionError("Expected " + type.getName() + " but got " + thrown, thrown);
+    }
+    throw new AssertionError("Expected " + type.getName() + " but nothing was thrown");
+  }
+
+  static List<Throwable> causeChain(Throwable throwable) {
+    List<Throwable> chain = new ArrayList<>();
+    for (Throwable t = throwable; t != null && !chain.contains(t); t = t.getCause()) {
+      chain.add(t);
+    }
+    return chain;
+  }
+
+  static boolean chainHas(Throwable throwable, Predicate<Throwable> predicate) {
+    for (Throwable t : causeChain(throwable)) {
+      if (predicate.test(t)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static boolean chainHasType(Throwable throwable, Class<? extends Throwable> type) {
+    return chainHas(throwable, type::isInstance);
+  }
+
+  static String chainMessages(Throwable throwable) {
+    StringBuilder messages = new StringBuilder();
+    for (Throwable t : causeChain(throwable)) {
+      messages.append(t.getClass().getName()).append(": ").append(t.getMessage()).append('\n');
+    }
+    return messages.toString();
+  }
+
+  static void assertChainMentions(Throwable throwable, String text) {
+    assertTrue(chainMessages(throwable).toLowerCase(Locale.ROOT).contains(text.toLowerCase(Locale.ROOT)),
+        "Expected the failure to identify '" + text + "' but was:\n" + chainMessages(throwable));
+  }
+
+  /** Asserts that the given texts appear in the cause-chain messages in order (for example an ordered cycle). */
+  static void assertChainMentionsInOrder(Throwable throwable, String... texts) {
+    String messages = chainMessages(throwable).toLowerCase(Locale.ROOT);
+    boolean found = false;
+    for (String line : messages.split("\n")) {
+      int from = 0;
+      boolean all = true;
+      for (String text : texts) {
+        int at = line.indexOf(text.toLowerCase(Locale.ROOT), from);
+        if (at < 0) {
+          all = false;
+          break;
+        }
+        from = at + text.length();
+      }
+      if (all) {
+        found = true;
+        break;
+      }
+    }
+    assertTrue(found, "Expected one failure message to list " + String.join(" -> ", texts) + " in order but was:\n"
+        + chainMessages(throwable));
+  }
+}
