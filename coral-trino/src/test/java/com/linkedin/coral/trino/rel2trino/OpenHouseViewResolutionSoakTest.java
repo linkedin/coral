@@ -7,16 +7,18 @@ package com.linkedin.coral.trino.rel2trino;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.PrintWriter;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.OperatingSystemMXBean;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -30,6 +32,7 @@ import org.testng.annotations.Test;
 import com.linkedin.coral.common.catalog.CoralCatalogSnapshot;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
 import com.linkedin.coral.schema.avro.RelToAvroSchemaConverter;
+import com.linkedin.coral.schema.avro.exceptions.SchemaNotFoundException;
 
 import static com.linkedin.coral.trino.rel2trino.OpenHouseViewFixtures.*;
 import static org.testng.Assert.*;
@@ -39,11 +42,14 @@ import static org.testng.Assert.*;
  * Opt-in A4 soak test for repeated OpenHouse view resolution. It is excluded from {@code :coral-trino:test} and runs
  * only in the dedicated single-fork {@code :coral-trino:openHouseViewSoakTest} JVM.
  *
- * <p>After 3 warm-up batches and 5 idle samples it runs 8 measured batches of 40 successful and 40 mixed failing
- * requests and samples, after quiescence and an observed GC: used heap, live threads (and new thread ids), the
- * provider's shared executor queue/outstanding work, the JVM common-pool queue, open file descriptors and open
- * provider handles. Samples are written as CSV even when a threshold fails. These are test limits, not runtime limits,
- * and this proves library/fixture behavior, not an OpenHouse-hosted load test.
+ * <p>Thread ids are recorded after fixture setup and before any request. After 3 warm-up batches and 5 idle samples it
+ * runs 8 measured batches of 40 successful and 40 mixed failing requests. Every sample is taken only after both the
+ * provider's shared executor and the JVM common pool are quiescent (bounded poll) and a garbage collection was observed.
+ * Samples record used heap, one thread observation (count, ids and threads not present before the first request),
+ * provider executor queued/active/outstanding work and pool size, common-pool queued/active work, open file
+ * descriptors and open provider handles. Samples are written as CSV even when a threshold fails; CSV I/O errors fail
+ * the test. An unsupported file descriptor counter makes the run inconclusive (skipped), never passing. These are test
+ * limits, not runtime limits, and this proves library/fixture behavior, not an OpenHouse-hosted load test.
  */
 public class OpenHouseViewResolutionSoakTest {
 
@@ -54,6 +60,7 @@ public class OpenHouseViewResolutionSoakTest {
   private static final int FAILURES_PER_BATCH = 40;
   private static final long MIN_HEAP_GROWTH_BYTES = 4L * 1024 * 1024;
   private static final int FD_SLACK = 2;
+  private static final long QUIESCENCE_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(10);
   private static final String PROVIDER_THREAD_PREFIX = "oh-fixture-provider-";
   private static final RuntimeException EMISSION_SENTINEL = new IllegalStateException("soak emission sentinel");
 
@@ -70,29 +77,37 @@ public class OpenHouseViewResolutionSoakTest {
     final String phase;
     final int index;
     final long heapUsed;
-    final int liveThreads;
     final Set<Long> threadIds;
-    final Set<String> newThreadNames = new HashSet<>();
+    final Map<Long, String> newThreads;
     final int providerQueued;
+    final int providerActive;
     final long providerOutstanding;
     final int providerPoolSize;
     final long commonPoolQueued;
+    final int commonPoolActive;
     final long openFds;
     final int openHandles;
 
-    Sample(String phase, int index, long heapUsed, int liveThreads, Set<Long> threadIds, int providerQueued,
-        long providerOutstanding, int providerPoolSize, long commonPoolQueued, long openFds, int openHandles) {
+    Sample(String phase, int index, long heapUsed, Set<Long> threadIds, Map<Long, String> newThreads,
+        int providerQueued, int providerActive, long providerOutstanding, int providerPoolSize, long commonPoolQueued,
+        int commonPoolActive, long openFds, int openHandles) {
       this.phase = phase;
       this.index = index;
       this.heapUsed = heapUsed;
-      this.liveThreads = liveThreads;
       this.threadIds = threadIds;
+      this.newThreads = newThreads;
       this.providerQueued = providerQueued;
+      this.providerActive = providerActive;
       this.providerOutstanding = providerOutstanding;
       this.providerPoolSize = providerPoolSize;
       this.commonPoolQueued = commonPoolQueued;
+      this.commonPoolActive = commonPoolActive;
       this.openFds = openFds;
       this.openHandles = openHandles;
+    }
+
+    int liveThreads() {
+      return threadIds.size();
     }
   }
 
@@ -105,47 +120,41 @@ public class OpenHouseViewResolutionSoakTest {
           thread.setDaemon(true);
           return thread;
         });
-    providerPool.prestartAllCoreThreads();
-    StandardFixture fixture = new StandardFixture(providerPool);
-    OpenHouseViewIntegrationTest.addFailingViews(fixture);
-
     List<Sample> samples = new ArrayList<>();
     try {
+      providerPool.prestartAllCoreThreads();
+      StandardFixture fixture = new StandardFixture(providerPool);
+      OpenHouseViewIntegrationTest.addFailingViews(fixture);
+      // Every thread alive now belongs to the JVM, the test harness or the provider; anything new is request-owned.
+      Set<Long> preRequestThreadIds = liveThreads().keySet();
+
       for (int batch = 1; batch <= WARMUP_BATCHES; batch++) {
         runBatch(fixture, batch);
       }
-
       for (int i = 1; i <= IDLE_SAMPLES; i++) {
         Thread.sleep(100);
-        samples.add(sample("idle", i, fixture, providerPool));
+        samples.add(sample("idle", i, fixture, providerPool, preRequestThreadIds));
       }
-      Set<Long> idleThreadIds = new HashSet<>();
-      for (Sample idle : samples) {
-        idleThreadIds.addAll(idle.threadIds);
-      }
-
       for (int batch = 1; batch <= MEASURED_BATCHES; batch++) {
         runBatch(fixture, batch);
-        Sample measured = sample("batch", batch, fixture, providerPool);
-        for (Thread thread : Thread.getAllStackTraces().keySet()) {
-          if (!idleThreadIds.contains(thread.getId()) && thread.isAlive() && isRequestOwned(thread)) {
-            measured.newThreadNames.add(thread.getName());
-          }
-        }
-        samples.add(measured);
+        samples.add(sample("batch", batch, fixture, providerPool, preRequestThreadIds));
       }
 
       // A final good request after all failure paths.
       try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(fixture.provider)) {
-        Resolution resolution = resolve(snapshot, "reports", "root");
-        assertEquals(resolution.rel.getRowType().getFieldNames(), java.util.Arrays.asList("id", "tag", "label_name"));
+        assertEquals(resolve(snapshot, "reports", "root").rel.getRowType().getFieldNames(),
+            Arrays.asList("id", "tag", "label_name"));
       }
-    } finally {
-      writeCsv(samples);
-    }
 
-    assertThresholds(samples, fixture, providerPool);
-    providerPool.shutdownNow();
+      assertThresholds(samples, fixture, providerPool);
+    } finally {
+      try {
+        writeCsv(samples);
+      } finally {
+        providerPool.shutdownNow();
+        assertTrue(providerPool.awaitTermination(10, TimeUnit.SECONDS), "Fixture executor did not terminate");
+      }
+    }
   }
 
   private static void assertThresholds(List<Sample> samples, StandardFixture fixture, ThreadPoolExecutor providerPool) {
@@ -160,21 +169,27 @@ public class OpenHouseViewResolutionSoakTest {
     long idleMinHeap = Long.MAX_VALUE;
     long idleMaxHeap = Long.MIN_VALUE;
     int idleThreadHighWater = 0;
-    long idleFdHighWater = -1;
+    long idleFdHighWater = Long.MIN_VALUE;
+    boolean fdSupported = true;
     for (Sample sample : idle) {
       idleMinHeap = Math.min(idleMinHeap, sample.heapUsed);
       idleMaxHeap = Math.max(idleMaxHeap, sample.heapUsed);
-      idleThreadHighWater = Math.max(idleThreadHighWater, sample.liveThreads);
+      idleThreadHighWater = Math.max(idleThreadHighWater, sample.liveThreads());
       idleFdHighWater = Math.max(idleFdHighWater, sample.openFds);
     }
 
     for (Sample sample : samples) {
-      assertEquals(sample.openHandles, 0, "Open provider handles at " + sample.phase + " " + sample.index);
-      assertEquals(sample.providerQueued, 0, "Provider executor queue at " + sample.phase + " " + sample.index);
-      assertEquals(sample.providerOutstanding, 0L,
-          "Provider executor outstanding tasks at " + sample.phase + " " + sample.index);
-      assertEquals(sample.providerPoolSize, 2, "Provider pool size at " + sample.phase + " " + sample.index);
-      assertEquals(sample.commonPoolQueued, 0L, "JVM common-pool queue at " + sample.phase + " " + sample.index);
+      String at = " at " + sample.phase + " " + sample.index;
+      fdSupported &= sample.openFds >= 0;
+      assertEquals(sample.openHandles, 0, "Open provider handles" + at);
+      assertEquals(sample.providerQueued, 0, "Provider executor queued work" + at);
+      assertEquals(sample.providerActive, 0, "Provider executor running work" + at);
+      assertEquals(sample.providerOutstanding, 0L, "Provider executor outstanding work" + at);
+      assertEquals(sample.providerPoolSize, 2, "Provider pool size" + at);
+      assertEquals(sample.commonPoolQueued, 0L, "JVM common-pool queued work" + at);
+      assertEquals(sample.commonPoolActive, 0, "JVM common-pool running work" + at);
+      // Includes warm-up: a thread started by any request and still alive is a leak, common-pool workers included.
+      assertTrue(sample.newThreads.isEmpty(), "Request-created threads alive" + at + ": " + sample.newThreads);
     }
     assertEquals(fixture.provider.closeCalls(), 0, "The borrowed provider must not be closed");
     assertFalse(providerPool.isShutdown(), "The provider's shared executor must not be shut down");
@@ -185,103 +200,128 @@ public class OpenHouseViewResolutionSoakTest {
         "Heap grew by " + heapGrowth + " bytes from batch 5 to 8; allowed " + allowedHeapGrowth);
 
     for (Sample sample : measured.subList(MEASURED_BATCHES - 4, MEASURED_BATCHES)) {
-      assertTrue(sample.liveThreads <= idleThreadHighWater, "Live threads " + sample.liveThreads
-          + " exceed idle high-water mark " + idleThreadHighWater + " at batch " + sample.index);
-      assertTrue(sample.newThreadNames.isEmpty(),
-          "Request-owned threads survived batch " + sample.index + ": " + sample.newThreadNames);
-      if (idleFdHighWater >= 0) {
+      assertTrue(sample.liveThreads() <= idleThreadHighWater, "Live threads " + sample.liveThreads()
+          + " exceed warmed idle high-water mark " + idleThreadHighWater + " at batch " + sample.index);
+      if (fdSupported) {
         assertTrue(sample.openFds <= idleFdHighWater + FD_SLACK, "Open file descriptors " + sample.openFds
             + " exceed idle high-water mark " + idleFdHighWater + " + " + FD_SLACK + " at batch " + sample.index);
       }
     }
 
-    if (idleFdHighWater < 0) {
-      throw new SkipException("Inconclusive: open file descriptor counts are not supported by this JVM/OS");
+    if (!fdSupported) {
+      throw new SkipException("Inconclusive: open file descriptor counts were not available for every sample");
     }
   }
 
-  /** The JVM's shared common pool and the provider's own executor are not request-owned; their queues are checked. */
-  private static boolean isRequestOwned(Thread thread) {
-    String name = thread.getName();
-    return !name.startsWith(PROVIDER_THREAD_PREFIX) && !name.startsWith("ForkJoinPool.commonPool-worker");
-  }
-
-  private static void runBatch(StandardFixture fixture, int batch) {
+  private static void runBatch(StandardFixture fixture, int batch) throws Exception {
     for (int i = 0; i < SUCCESSES_PER_BATCH; i++) {
       String view = i % 2 == 0 ? "root" : "diamond";
       try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(fixture.provider)) {
-        Resolution resolution = resolve(snapshot, "reports", view);
-        assertFalse(resolution.trinoSql.isEmpty());
+        assertFalse(resolve(snapshot, "reports", view).trinoSql.isEmpty());
       }
     }
     Failure[] failures = Failure.values();
     for (int i = 0; i < FAILURES_PER_BATCH; i++) {
-      Failure failure = failures[(i + batch) % failures.length];
-      RuntimeException thrown = null;
-      boolean interrupted;
-      try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(fixture.provider)) {
-        runFailure(snapshot, failure);
-      } catch (RuntimeException e) {
-        thrown = e;
-      } finally {
-        interrupted = Thread.interrupted();
-      }
-      assertNotNull(thrown, "Expected " + failure + " to fail");
-      assertEquals(interrupted, failure == Failure.INTERRUPT, "Interrupt status after " + failure);
+      runFailure(fixture, failures[(i + batch) % failures.length]);
     }
   }
 
-  private static void runFailure(CoralCatalogSnapshot snapshot, Failure failure) {
-    switch (failure) {
-      case PARSE:
-        resolve(snapshot, "reports", "broken");
-        break;
-      case PROVIDER_AFTER_OPEN:
-        resolve(snapshot, "reports", "uses_failing");
-        break;
-      case INTERRUPT:
-        resolve(snapshot, "reports", "uses_interrupting");
-        break;
-      case CYCLE:
-        resolve(snapshot, "reports", "cyc_a");
-        break;
-      case EMISSION: {
-        RelNode rel = new HiveToRelConverter(snapshot).convertView("reports", "root");
-        new RelToTrinoConverter(throwingCatalog(EMISSION_SENTINEL)).convert(rel);
-        break;
+  /** Opens and closes the snapshot outside the expected-failure boundary and checks the branch-specific cause. */
+  private static void runFailure(StandardFixture fixture, Failure failure) throws Exception {
+    CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(fixture.provider);
+    try {
+      switch (failure) {
+        case PARSE:
+          assertChainMentions(expectThrows(RuntimeException.class, () -> resolve(snapshot, "reports", "broken")),
+              "reports.broken");
+          break;
+        case PROVIDER_AFTER_OPEN: {
+          RuntimeException thrown =
+              expectThrows(RuntimeException.class, () -> resolve(snapshot, "reports", "uses_failing"));
+          assertTrue(chainHas(thrown, t -> t == OpenHouseViewIntegrationTest.PROVIDER_SENTINEL), chainMessages(thrown));
+          break;
+        }
+        case INTERRUPT: {
+          RuntimeException thrown;
+          boolean interrupted;
+          try {
+            thrown = expectThrows(RuntimeException.class, () -> resolve(snapshot, "reports", "uses_interrupting"));
+          } finally {
+            interrupted = Thread.interrupted();
+          }
+          assertTrue(chainHasType(thrown, InterruptedException.class), chainMessages(thrown));
+          assertTrue(interrupted, "The interrupt status must be preserved");
+          break;
+        }
+        case CYCLE:
+          assertChainMentionsInOrder(expectThrows(RuntimeException.class, () -> resolve(snapshot, "reports", "cyc_a")),
+              "reports.cyc_a", "reports.cyc_b", "reports.cyc_a");
+          break;
+        case EMISSION:
+          emitRootWithFailingTypeDerivation(snapshot, fixture.provider, EMISSION_SENTINEL);
+          break;
+        case INFERENCE: {
+          RelNode rel = new HiveToRelConverter(snapshot).convertView("reports", "root");
+          RuntimeException thrown = expectThrows(RuntimeException.class,
+              () -> new RelToAvroSchemaConverter(snapshot).convert(rel, true, false));
+          assertTrue(chainHasType(thrown, SchemaNotFoundException.class), chainMessages(thrown));
+          break;
+        }
+        default:
+          throw new AssertionError(failure);
       }
-      case INFERENCE: {
-        RelNode rel = new HiveToRelConverter(snapshot).convertView("reports", "root");
-        new RelToAvroSchemaConverter(snapshot).convert(rel, true, false);
-        break;
-      }
-      default:
-        throw new AssertionError(failure);
+      assertFalse(Thread.currentThread().isInterrupted(), "Interrupt status leaked after " + failure);
+    } finally {
+      snapshot.close();
     }
   }
 
-  private static Sample sample(String phase, int index, StandardFixture fixture, ThreadPoolExecutor providerPool)
-      throws InterruptedException {
+  private static Map<Long, String> liveThreads() {
+    Map<Long, String> threads = new TreeMap<>();
+    for (Thread thread : Thread.getAllStackTraces().keySet()) {
+      if (thread.isAlive()) {
+        threads.put(thread.getId(), thread.getName());
+      }
+    }
+    return threads;
+  }
+
+  private static Sample sample(String phase, int index, StandardFixture fixture, ThreadPoolExecutor providerPool,
+      Set<Long> preRequestThreadIds) throws InterruptedException {
     awaitQuiescence(providerPool);
     long heapUsed = usedHeapAfterObservedGc();
-    Set<Long> threadIds = new HashSet<>();
-    for (Thread thread : Thread.getAllStackTraces().keySet()) {
-      threadIds.add(thread.getId());
-    }
+    awaitQuiescence(providerPool);
+    Map<Long, String> threads = liveThreads();
+    Map<Long, String> newThreads = new TreeMap<>(threads);
+    newThreads.keySet().removeAll(preRequestThreadIds);
     ForkJoinPool commonPool = ForkJoinPool.commonPool();
-    return new Sample(phase, index, heapUsed, ManagementFactory.getThreadMXBean().getThreadCount(), threadIds,
-        providerPool.getQueue().size(), providerPool.getTaskCount() - providerPool.getCompletedTaskCount(),
-        providerPool.getPoolSize(), commonPool.getQueuedTaskCount() + commonPool.getQueuedSubmissionCount(),
+    return new Sample(phase, index, heapUsed, new TreeSet<>(threads.keySet()), newThreads,
+        providerPool.getQueue().size(), providerPool.getActiveCount(),
+        providerPool.getTaskCount() - providerPool.getCompletedTaskCount(), providerPool.getPoolSize(),
+        commonPool.getQueuedTaskCount() + commonPool.getQueuedSubmissionCount(), commonPool.getActiveThreadCount(),
         openFileDescriptors(), fixture.provider.openHandles());
   }
 
+  /** Bounded poll until both the provider executor and the JVM common pool have no queued or running work. */
   private static void awaitQuiescence(ThreadPoolExecutor providerPool) throws InterruptedException {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-    while (System.nanoTime() < deadline && (!providerPool.getQueue().isEmpty() || providerPool.getActiveCount() > 0
-        || providerPool.getTaskCount() != providerPool.getCompletedTaskCount())) {
+    ForkJoinPool commonPool = ForkJoinPool.commonPool();
+    long deadline = System.nanoTime() + QUIESCENCE_TIMEOUT_NANOS;
+    while (true) {
+      boolean providerQuiet = providerPool.getQueue().isEmpty() && providerPool.getActiveCount() == 0
+          && providerPool.getTaskCount() == providerPool.getCompletedTaskCount();
+      boolean commonQuiet = commonPool.isQuiescent() && commonPool.getQueuedTaskCount() == 0
+          && commonPool.getQueuedSubmissionCount() == 0 && commonPool.getActiveThreadCount() == 0;
+      if (providerQuiet && commonQuiet) {
+        return;
+      }
+      assertTrue(System.nanoTime() < deadline,
+          "Pools did not become quiescent: provider queued=" + providerPool.getQueue().size() + " active="
+              + providerPool.getActiveCount() + " outstanding="
+              + (providerPool.getTaskCount() - providerPool.getCompletedTaskCount()) + "; common pool queued="
+              + (commonPool.getQueuedTaskCount() + commonPool.getQueuedSubmissionCount()) + " active="
+              + commonPool.getActiveThreadCount());
       Thread.sleep(10);
     }
-    ForkJoinPool.commonPool().awaitQuiescence(10, TimeUnit.SECONDS);
   }
 
   private static long usedHeapAfterObservedGc() throws InterruptedException {
@@ -311,19 +351,29 @@ public class OpenHouseViewResolutionSoakTest {
     return -1;
   }
 
+  /** Writes all samples; I/O errors propagate. */
   private static void writeCsv(List<Sample> samples) throws IOException {
     File dir = new File(System.getProperty("coral.openhouse.soak.reportDir", "build/reports/openhouse-view-soak"));
     Files.createDirectories(dir.toPath());
-    File csv = new File(dir, "openhouse-view-soak-samples.csv");
-    try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(csv.toPath(), StandardCharsets.UTF_8))) {
-      out.println("phase,index,heap_used_bytes,live_threads,new_request_threads,provider_queued,"
-          + "provider_outstanding,provider_pool_size,common_pool_queued,open_fds,open_provider_handles");
-      for (Sample s : samples) {
-        out.println(String.join(",", s.phase, String.valueOf(s.index), String.valueOf(s.heapUsed),
-            String.valueOf(s.liveThreads), String.valueOf(s.newThreadNames.size()), String.valueOf(s.providerQueued),
-            String.valueOf(s.providerOutstanding), String.valueOf(s.providerPoolSize),
-            String.valueOf(s.commonPoolQueued), String.valueOf(s.openFds), String.valueOf(s.openHandles)));
+    List<String> lines = new ArrayList<>();
+    lines.add("phase,index,heap_used_bytes,live_threads,thread_ids,new_request_threads,provider_queued,"
+        + "provider_active,provider_outstanding,provider_pool_size,common_pool_queued,common_pool_active,open_fds,"
+        + "open_provider_handles");
+    for (Sample s : samples) {
+      List<String> newThreads = new ArrayList<>();
+      for (Map.Entry<Long, String> thread : s.newThreads.entrySet()) {
+        newThreads.add(thread.getKey() + ":" + thread.getValue().replace(',', '_').replace(';', '_'));
       }
+      List<String> ids = new ArrayList<>();
+      for (Long id : s.threadIds) {
+        ids.add(String.valueOf(id));
+      }
+      lines.add(String.join(",", s.phase, String.valueOf(s.index), String.valueOf(s.heapUsed),
+          String.valueOf(s.liveThreads()), String.join(";", ids), String.join(";", newThreads),
+          String.valueOf(s.providerQueued), String.valueOf(s.providerActive), String.valueOf(s.providerOutstanding),
+          String.valueOf(s.providerPoolSize), String.valueOf(s.commonPoolQueued), String.valueOf(s.commonPoolActive),
+          String.valueOf(s.openFds), String.valueOf(s.openHandles)));
     }
+    Files.write(new File(dir, "openhouse-view-soak-samples.csv").toPath(), lines, StandardCharsets.UTF_8);
   }
 }

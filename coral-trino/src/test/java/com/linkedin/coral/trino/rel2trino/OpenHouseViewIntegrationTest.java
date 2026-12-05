@@ -6,9 +6,11 @@
 package com.linkedin.coral.trino.rel2trino;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -33,7 +35,6 @@ import com.linkedin.coral.common.catalog.CoralCatalogSnapshot;
 import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.CoralView;
 import com.linkedin.coral.common.functions.UnknownSqlFunctionException;
-import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
 import com.linkedin.coral.schema.avro.RelToAvroSchemaConverter;
@@ -43,13 +44,7 @@ import com.linkedin.coral.schema.avro.exceptions.SchemaNotFoundException;
 import static com.linkedin.coral.trino.rel2trino.OpenHouseViewFixtures.*;
 import static org.testng.Assert.*;
 
-import coral.shading.io.trino.sql.tree.Cast;
-import coral.shading.io.trino.sql.tree.CoalesceExpression;
-import coral.shading.io.trino.sql.tree.Expression;
-import coral.shading.io.trino.sql.tree.FunctionCall;
 import coral.shading.io.trino.sql.tree.Join;
-import coral.shading.io.trino.sql.tree.LongLiteral;
-import coral.shading.io.trino.sql.tree.StringLiteral;
 import coral.shading.io.trino.sql.tree.Table;
 
 
@@ -104,25 +99,30 @@ public class OpenHouseViewIntegrationTest {
         resolution.trinoSql);
     assertFalse(identifierValues(resolution.trino).contains(OWNING_CATALOG), resolution.trinoSql);
 
-    // Join kind and predicate, filters from both views, projections and aliases.
+    // Semantics resolved through aliases and subqueries back to physical columns.
+    TrinoLineage lineage = lineage(provider);
     List<Join> joins = nodesOfType(resolution.trino, Join.class);
     assertEquals(joins.size(), 1, resolution.trinoSql);
-    assertEquals(joins.get(0).getType(), Join.Type.LEFT, resolution.trinoSql);
-    assertTrue(joins.get(0).getCriteria().isPresent(), resolution.trinoSql);
-    assertTrue(identifierValues(joins.get(0)).contains("label_id"), resolution.trinoSql);
-    assertTrue(nodesOfType(resolution.trino, StringLiteral.class).stream().anyMatch(l -> l.getValue().equals("us")),
-        resolution.trinoSql);
-    assertTrue(nodesOfType(resolution.trino, LongLiteral.class).stream().anyMatch(l -> l.getValue() == 10L),
-        resolution.trinoSql);
-    assertEquals(topLevelOutputNames(resolution.trino), Arrays.asList("id", "tag", "label_name"));
+    Join join = joins.get(0);
+    assertEquals(join.getType(), Join.Type.LEFT, resolution.trinoSql);
+    assertEquals(trinoTableNames(join.getLeft()), Collections.singletonList("tracking.events"), resolution.trinoSql);
+    assertEquals(trinoTableNames(join.getRight()), Collections.singletonList("lookup.labels"), resolution.trinoSql);
+    assertTrue(
+        Arrays.asList("tracking.events.id = lookup.labels.label_id", "lookup.labels.label_id = tracking.events.id")
+            .contains(lineage.joinCondition(join)),
+        lineage.joinCondition(join) + "\n" + resolution.trinoSql);
+    assertEquals(sorted(lineage.whereConjuncts(resolution.trino)),
+        Arrays.asList("tracking.events.id > 10", "tracking.events.region = 'us'"), resolution.trinoSql);
 
-    // AC2 existing functions without per-view registration: nvl lowers to coalesce, concat gets its type-derived cast.
+    Map<String, String> outputs = lineage.outputs(resolution.trino);
+    assertEquals(new ArrayList<>(outputs.keySet()), Arrays.asList("id", "tag", "label_name"), resolution.trinoSql);
+    assertEquals(outputs.get("id"), "tracking.events.id", resolution.trinoSql);
+    assertEquals(outputs.get("label_name"), "lookup.labels.name", resolution.trinoSql);
+    // AC2 existing functions without per-view registration: nvl lowers to coalesce and concat casts the numeric id.
+    assertTrue(outputs.get("tag").matches(
+        "concat\\(coalesce\\(tracking\\.events\\.label, 'none'\\), cast\\(tracking\\.events\\.id as varchar(\\(\\d+\\))?\\)\\)"),
+        outputs.get("tag") + "\n" + resolution.trinoSql);
     assertFalse(trinoFunctionNames(resolution.trino).contains("nvl"), resolution.trinoSql);
-    assertFalse(nodesOfType(resolution.trino, CoalesceExpression.class).isEmpty(), resolution.trinoSql);
-    List<FunctionCall> concats = trinoFunctions(resolution.trino, "concat");
-    assertEquals(concats.size(), 1, resolution.trinoSql);
-    assertTrue(concats.get(0).getArguments().stream().anyMatch(argument -> argument instanceof Cast),
-        resolution.trinoSql);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -214,24 +214,38 @@ public class OpenHouseViewIntegrationTest {
 
   @Test
   public void testNonStarViewPublishesStoredNamesByPosition() throws Exception {
-    // Stored column-list names differ from both the Spark label and Calcite's generated alias of upper(label).
+    // Mixed-case stored column-list names differ from the Spark label and Calcite's generated alias of upper(label).
+    // Stored types deliberately differ from the computed ones: computed types are kept, not cast to stored types.
     fixture
         .with(sparkView("reports", "renamed", "SELECT id, upper(label) FROM tracking.events",
-            struct(bigintField("user_id"), stringField("label_upper"))).build())
-        .with(sparkView("reports", "renamed_parent", "SELECT user_id, label_upper FROM renamed WHERE user_id > 0",
-            struct(bigintField("user_id"), stringField("label_upper"))).build());
+            struct(stringField("userId"), bigintField("Label_Upper"))).build())
+        .with(sparkView("reports", "renamed_parent", "SELECT Label_Upper, userId FROM renamed",
+            struct(stringField("Label_Upper"), bigintField("userId"))).build());
 
     try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
-      for (String view : Arrays.asList("renamed", "renamed_parent")) {
-        Resolution resolution = resolve(snapshot, "reports", view);
-        List<String> expected = Arrays.asList("user_id", "label_upper");
-        assertEquals(resolution.rel.getRowType().getFieldNames(), expected, view);
-        assertEquals(relTypes(resolution.rel), Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.VARCHAR), view);
-        assertEquals(topLevelOutputNames(resolution.trino), expected, resolution.trinoSql);
-        assertEquals(avroFieldNames(resolution.avro), expected, view);
-        assertSameAvroFieldLists(resolution.avro,
-            ViewToAvroSchemaConverter.create(snapshot).toAvroSchema("reports", view));
-      }
+      Resolution renamed = resolve(snapshot, "reports", "renamed");
+      assertEquals(renamed.rel.getRowType().getFieldNames(), Arrays.asList("userId", "Label_Upper"));
+      assertEquals(relTypes(renamed.rel), Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.VARCHAR));
+      Map<String, String> outputs = lineage(provider).outputs(renamed.trino);
+      assertEquals(new ArrayList<>(outputs.keySet()), Arrays.asList("userId", "Label_Upper"), renamed.trinoSql);
+      assertEquals(new ArrayList<>(outputs.values()),
+          Arrays.asList("tracking.events.id", "upper(tracking.events.label)"), renamed.trinoSql);
+      assertEquals(avroFieldNames(renamed.avro), Arrays.asList("userId", "Label_Upper"));
+      assertEquals(avroNonNullType(renamed.avro.getField("userId")), Schema.Type.LONG);
+      assertEquals(avroNonNullType(renamed.avro.getField("Label_Upper")), Schema.Type.STRING);
+      assertSameAvroFieldLists(renamed.avro,
+          ViewToAvroSchemaConverter.create(snapshot).toAvroSchema("reports", "renamed"));
+
+      Resolution parent = resolve(snapshot, "reports", "renamed_parent");
+      assertEquals(parent.rel.getRowType().getFieldNames(), Arrays.asList("Label_Upper", "userId"));
+      assertEquals(relTypes(parent.rel), Arrays.asList(SqlTypeName.VARCHAR, SqlTypeName.BIGINT));
+      Map<String, String> parentOutputs = lineage(provider).outputs(parent.trino);
+      assertEquals(new ArrayList<>(parentOutputs.keySet()), Arrays.asList("Label_Upper", "userId"), parent.trinoSql);
+      assertEquals(new ArrayList<>(parentOutputs.values()),
+          Arrays.asList("upper(tracking.events.label)", "tracking.events.id"), parent.trinoSql);
+      assertEquals(avroFieldNames(parent.avro), Arrays.asList("Label_Upper", "userId"));
+      assertSameAvroFieldLists(parent.avro,
+          ViewToAvroSchemaConverter.create(snapshot).toAvroSchema("reports", "renamed_parent"));
     }
   }
 
@@ -241,14 +255,13 @@ public class OpenHouseViewIntegrationTest {
         struct(bigintField("id"), stringField("upper(label)"))).build());
 
     try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
-      RelNode rel = new HiveToRelConverter(snapshot).convertView("reports", "spark_label");
-      assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("id", "upper(label)"));
+      Resolution expansion = expand(snapshot, "reports", "spark_label");
+      assertEquals(expansion.rel.getRowType().getFieldNames(), Arrays.asList("id", "upper(label)"));
+      assertEquals(lineage(provider).outputs(expansion.trino).keySet(),
+          new java.util.LinkedHashSet<>(Arrays.asList("id", "upper(label)")), expansion.trinoSql);
 
-      String trinoSql = new RelToTrinoConverter(snapshot).convert(rel);
-      assertEquals(topLevelOutputNames(parseTrino(trinoSql)), Arrays.asList("id", "upper(label)"), trinoSql);
-
-      RuntimeException relInference =
-          expectThrows(RuntimeException.class, () -> new RelToAvroSchemaConverter(snapshot).convert(rel, false, false));
+      RuntimeException relInference = expectThrows(RuntimeException.class,
+          () -> new RelToAvroSchemaConverter(snapshot).convert(expansion.rel, false, false));
       assertTrue(chainHasType(relInference, AvroRuntimeException.class), chainMessages(relInference));
       RuntimeException namedInference = expectThrows(RuntimeException.class,
           () -> ViewToAvroSchemaConverter.create(snapshot).toAvroSchema("reports", "spark_label"));
@@ -258,23 +271,22 @@ public class OpenHouseViewIntegrationTest {
 
   @Test
   public void testStarViewsKeepStoredColumnsAfterBaseEvolution() throws Exception {
-    // Nested child_alias.* with column-list names; authoritative source labels differ from the base only in case.
+    // Nested child_alias.* with mixed-case column-list names; source labels differ from the base only in case.
     fixture
         .with(sparkView("reports", "star_child", "SELECT src.* FROM tracking.evolving src",
-            struct(bigintField("user_id"), stringField("user_label"))).queryColumnNames(Arrays.asList("ID", "LABEL"))
+            struct(bigintField("User_Id"), stringField("user_label"))).queryColumnNames(Arrays.asList("ID", "LABEL"))
             .build())
         .with(sparkView("reports", "star_parent", "SELECT * FROM star_child",
-            struct(bigintField("user_id"), stringField("user_label")))
-            .queryColumnNames(Arrays.asList("user_id", "user_label")).build());
-    Map<String, List<String>> expected = new HashMap<>();
+            struct(bigintField("User_Id"), stringField("user_label")))
+            .queryColumnNames(Arrays.asList("User_Id", "user_label")).build());
+    Map<String, List<String>> expected = new LinkedHashMap<>();
     expected.put("star_root", Arrays.asList("id", "label"));
-    expected.put("star_child", Arrays.asList("user_id", "user_label"));
-    expected.put("star_parent", Arrays.asList("user_id", "user_label"));
+    expected.put("star_child", Arrays.asList("User_Id", "user_label"));
+    expected.put("star_parent", Arrays.asList("User_Id", "user_label"));
 
     try (CoralCatalogSnapshot before = CoralCatalogSnapshot.open(provider)) {
       for (Map.Entry<String, List<String>> view : expected.entrySet()) {
-        Resolution resolution = resolve(before, "reports", view.getKey());
-        assertStarOutput(before, view.getKey(), view.getValue(), resolution, true);
+        assertStarOutput(before, view.getKey(), view.getValue(), resolve(before, "reports", view.getKey()));
       }
     }
 
@@ -282,56 +294,78 @@ public class OpenHouseViewIntegrationTest {
 
     try (CoralCatalogSnapshot after = CoralCatalogSnapshot.open(provider)) {
       for (Map.Entry<String, List<String>> view : expected.entrySet()) {
-        Resolution resolution = resolve(after, "reports", view.getKey());
-        assertStarOutput(after, view.getKey(), view.getValue(), resolution, false);
+        assertStarOutput(after, view.getKey(), view.getValue(), resolve(after, "reports", view.getKey()));
       }
-      // The pinned base columns are the original ones, not a prefix of the evolved ordinals.
-      Resolution child = resolve(after, "reports", "star_child");
-      assertTrue(identifierValues(topLevelExpression(child.trino, "user_id")).contains("id"), child.trinoSql);
-      assertTrue(identifierValues(topLevelExpression(child.trino, "user_label")).contains("label"), child.trinoSql);
     }
   }
 
-  private static void assertStarOutput(CoralCatalog snapshot, String view, List<String> expectedNames,
-      Resolution resolution, boolean identityStarAllowed) {
+  /**
+   * The published output (after expanding any emitted {@code *} against the current base) must be exactly the stored
+   * names, bound to the original base columns. A {@code *} is therefore accepted only when its input already has the
+   * published names and order.
+   */
+  private void assertStarOutput(CoralCatalog snapshot, String view, List<String> expectedNames, Resolution resolution) {
     assertEquals(resolution.rel.getRowType().getFieldNames(), expectedNames, view);
     assertEquals(relTypes(resolution.rel), Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.VARCHAR), view);
     assertEquals(trinoTableNames(resolution.trino), Collections.singletonList("tracking.evolving"),
         resolution.trinoSql);
-    if (!(identityStarAllowed && topLevelIsWildcard(resolution.trino))) {
-      assertEquals(topLevelOutputNames(resolution.trino), expectedNames, resolution.trinoSql);
-    }
+    Map<String, String> outputs = lineage(provider).outputs(resolution.trino);
+    assertEquals(new ArrayList<>(outputs.keySet()), expectedNames, view + "\n" + resolution.trinoSql);
+    assertEquals(new ArrayList<>(outputs.values()), Arrays.asList("tracking.evolving.id", "tracking.evolving.label"),
+        view + "\n" + resolution.trinoSql);
     assertEquals(avroFieldNames(resolution.avro), expectedNames, view);
     assertSameAvroFieldLists(resolution.avro, ViewToAvroSchemaConverter.create(snapshot).toAvroSchema("reports", view));
   }
 
+  /** A binding failure must name the view, say it is about query output labels and identify the offending label. */
+  private static void assertBindingFailure(RuntimeException failure, String view, String... mentions) {
+    assertChainMentions(failure, view);
+    assertChainMentions(failure, "output label");
+    for (String mention : mentions) {
+      assertChainMentions(failure, mention);
+    }
+  }
+
   @DataProvider(name = "unbindableStar")
   public Object[][] unbindableStar() {
+    String star = "SELECT * FROM tracking.evolving";
+    StructType idLabel = struct(bigintField("id"), stringField("label"));
     return new Object[][] {
         // A column-list star needs authoritative labels even though the current arity matches.
-        { "missing labels", "SELECT * FROM tracking.evolving", Arrays.asList("a",
-            "b"), null }, { "label count differs from stored arity", "SELECT * FROM tracking.evolving", Arrays
-                .asList("id", "label"), Collections.singletonList(
-                    "id") }, { "empty label", "SELECT * FROM tracking.evolving", Arrays.asList("id", "label"), Arrays
-                        .asList("id", "") }, { "label without a source field", "SELECT * FROM tracking.evolving", Arrays
-                            .asList("id", "label"), Arrays.asList("id",
-                                "nope") }, { "ambiguous label", "SELECT * FROM tracking.evolving x JOIN tracking.events y ON x.id = y.id", Arrays
-                                    .asList("id", "label", "id2", "label2",
-                                        "region"), Arrays.asList("id", "label", "id", "label", "region") } };
+        { "missing labels", star, struct(bigintField("a"), stringField(
+            "b")), null, false, new String[0] }, { "label count differs from stored arity", star, idLabel, Collections
+                .singletonList("id"), false, new String[0] }, { "empty label", star, idLabel, Arrays.asList("id",
+                    ""), false, new String[0] }, { "label without a source field", star, idLabel, Arrays.asList("id",
+                        "nope"), false, new String[] { "nope" } },
+        // Unique, valid labels that bind before evolution; evolution adds a second source field named region.
+        { "ambiguous source field", "SELECT * FROM tracking.evolving x JOIN (SELECT id AS rid, region FROM tracking.events) y ON x.id = y.rid", struct(
+            bigintField("id"), stringField("label"), bigintField("rid"),
+            stringField("region")), Arrays.asList("id", "label", "rid", "region"), true, new String[] { "region" } } };
   }
 
   @Test(dataProvider = "unbindableStar")
-  public void testStarWithoutSafeLabelBindingFails(String description, String sql, List<String> storedNames,
-      List<String> labels) throws Exception {
-    StructType stored = struct(storedNames.stream()
-        .map(name -> name.startsWith("id") ? bigintField(name) : stringField(name)).toArray(StructField[]::new));
-    fixture.with(sparkView("reports", "bad_star", sql, stored).queryColumnNames(labels).build());
+  public void testStarWithoutSafeLabelBindingFails(String description, String sql, StructType stored,
+      List<String> labels, boolean ambiguousAfterEvolution, String[] mentions) throws Exception {
+    CoralView.Builder view = sparkView("reports", "bad_star", sql, stored);
+    if (labels != null) {
+      view.queryColumnNames(labels);
+    }
+    fixture.with(view.build());
+
+    if (ambiguousAfterEvolution) {
+      // Control: the same labels bind before the base gains a second matching source field.
+      try (CoralCatalogSnapshot before = CoralCatalogSnapshot.open(provider)) {
+        assertEquals(expand(before, "reports", "bad_star").rel.getRowType().getFieldNames(), labels);
+      }
+      fixture.evolving.updateSchema().addColumn("region", Types.StringType.get()).commit();
+    }
 
     try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
       // Control: a star view with safe labels over the same base resolves in the same snapshot.
-      resolve(snapshot, "reports", "star_root");
-      RuntimeException failure = expectThrows(RuntimeException.class, () -> resolve(snapshot, "reports", "bad_star"));
-      assertChainMentions(failure, "reports.bad_star");
+      assertEquals(expand(snapshot, "reports", "star_root").rel.getRowType().getFieldNames(),
+          Arrays.asList("id", "label"));
+      RuntimeException failure = expectThrows(RuntimeException.class, () -> expand(snapshot, "reports", "bad_star"));
+      assertBindingFailure(failure, "reports.bad_star", mentions);
     }
   }
 
@@ -339,36 +373,25 @@ public class OpenHouseViewIntegrationTest {
   public Object[][] mixedStar() {
     return new Object[][] {
         // Unaliased expression next to *: the Spark label differs from Calcite's generated alias.
-        { "unaliased expression", "SELECT *, upper(label) FROM tracking.evolving", Arrays.asList("id", "label",
-            "upper(label)"), false, "upper", null },
+        { "unaliased expression", "SELECT *, upper(label) FROM tracking.evolving", "upper(label)", false, "upper(tracking.evolving.label)" },
         // After evolution the base gains a column named like the expression alias.
-        { "alias collision after evolution", "SELECT *, upper(label) AS u FROM tracking.evolving", Arrays.asList("id",
-            "label", "u"), true, "upper", null },
+        { "alias collision after evolution", "SELECT *, upper(label) AS u FROM tracking.evolving", "u", true, "upper(tracking.evolving.label)" },
         // A comma-containing label supplied as a typed list.
-        { "comma label (typed)", "SELECT *, concat(label, label) FROM tracking.evolving", Arrays.asList("id", "label",
-            "concat(label, label)"), false, "concat", null },
-        // Only the serialized Spark property is available, and it cannot be split safely.
-        { "comma label (property only)", "SELECT *, concat(label, label) FROM tracking.evolving", null, false, "concat", "id,label,concat(label, label)" } };
+        { "comma label (typed)", "SELECT *, concat(label, label) FROM tracking.evolving", "concat(label, label)", false, "concat(tracking.evolving.label, tracking.evolving.label)" } };
   }
 
   /**
    * Mixed {@code *} plus expression outputs must either bind each stored column to its original source after base
-   * evolution or fail clearly; they must never silently bind a different column.
+   * evolution or fail with a binding diagnostic; they must never silently bind a different column. Expansion and
+   * emission are checked without Avro, whose name validation would reject Spark labels such as {@code upper(label)}.
    */
   @Test(dataProvider = "mixedStar")
   public void testMixedStarAndExpressionBindsCorrectlyOrFailsClearly(String description, String sql,
-      List<String> labels, boolean addCollidingBaseColumn, String expressionFunction, String labelProperty)
-      throws Exception {
-    List<String> stored = labels != null ? labels : Arrays.asList("id", "label", "concat(label, label)");
-    CoralView.Builder view = sparkView("reports", "mixed", sql,
-        struct(bigintField(stored.get(0)), stringField(stored.get(1)), stringField(stored.get(2))));
-    if (labels != null) {
-      view.queryColumnNames(labels);
-    }
-    if (labelProperty != null) {
-      view.properties(Collections.singletonMap("spark.query-column-names", labelProperty));
-    }
-    fixture.with(view.build());
+      String expressionLabel, boolean addCollidingBaseColumn, String expectedExpression) throws Exception {
+    List<String> stored = Arrays.asList("id", "label", expressionLabel);
+    fixture.with(sparkView("reports", "mixed", sql,
+        struct(bigintField("id"), stringField("label"), stringField(expressionLabel))).queryColumnNames(stored)
+        .build());
 
     evolveInsertAndAppend(fixture.evolving);
     if (addCollidingBaseColumn) {
@@ -377,29 +400,37 @@ public class OpenHouseViewIntegrationTest {
 
     try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
       // Control: a star view with safe labels over the same evolved base resolves in the same snapshot.
-      assertEquals(resolve(snapshot, "reports", "star_root").rel.getRowType().getFieldNames(),
+      assertEquals(expand(snapshot, "reports", "star_root").rel.getRowType().getFieldNames(),
           Arrays.asList("id", "label"));
-      Resolution resolution;
+      Resolution expansion;
       try {
-        resolution = resolve(snapshot, "reports", "mixed");
+        expansion = expand(snapshot, "reports", "mixed");
       } catch (RuntimeException failure) {
-        assertChainMentions(failure, "reports.mixed");
+        assertBindingFailure(failure, "reports.mixed");
         return;
       }
-      assertEquals(resolution.rel.getRowType().getFieldNames(), stored, description);
-      assertEquals(relTypes(resolution.rel),
-          Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.VARCHAR, SqlTypeName.VARCHAR), description);
-      List<String> outputs = topLevelOutputNames(resolution.trino);
-      assertEquals(outputs, stored, resolution.trinoSql);
-      Expression expression = topLevelExpression(resolution.trino, stored.get(2));
-      assertTrue(
-          expression instanceof FunctionCall
-              && ((FunctionCall) expression).getName().toString().equalsIgnoreCase(expressionFunction),
-          resolution.trinoSql);
-      assertTrue(identifierValues(topLevelExpression(resolution.trino, stored.get(0))).contains("id"),
-          resolution.trinoSql);
-      assertTrue(identifierValues(topLevelExpression(resolution.trino, stored.get(1))).contains("label"),
-          resolution.trinoSql);
+      assertEquals(expansion.rel.getRowType().getFieldNames(), stored, description);
+      assertEquals(relTypes(expansion.rel), Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.VARCHAR, SqlTypeName.VARCHAR),
+          description);
+      Map<String, String> outputs = lineage(provider).outputs(expansion.trino);
+      assertEquals(new ArrayList<>(outputs.keySet()), stored, expansion.trinoSql);
+      assertEquals(new ArrayList<>(outputs.values()),
+          Arrays.asList("tracking.evolving.id", "tracking.evolving.label", expectedExpression), expansion.trinoSql);
+    }
+  }
+
+  /** The serialized Spark property cannot be split safely when a label contains a comma; it must not be scraped. */
+  @Test
+  public void testPropertyOnlyCommaLabelFailsClearly() throws Exception {
+    fixture.with(sparkView("reports", "mixed", "SELECT *, concat(label, label) FROM tracking.evolving",
+        struct(bigintField("id"), stringField("label"), stringField("concat(label, label)")))
+        .properties(Collections.singletonMap("spark.query-column-names", "id,label,concat(label, label)")).build());
+
+    try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
+      assertEquals(expand(snapshot, "reports", "star_root").rel.getRowType().getFieldNames(),
+          Arrays.asList("id", "label"));
+      RuntimeException failure = expectThrows(RuntimeException.class, () -> expand(snapshot, "reports", "mixed"));
+      assertBindingFailure(failure, "reports.mixed");
     }
   }
 
@@ -452,8 +483,16 @@ public class OpenHouseViewIntegrationTest {
 
   @Test
   public void testCapturedMetadataIsFrozenAgainstInPlaceMutationOfTheLiveTable() throws Exception {
+    fixture.with(sparkView("reports", "live_tag", "SELECT id, label, concat(label, id) AS tag FROM tracking.evolving",
+        struct(bigintField("id"), stringField("label"), stringField("tag"))).build());
+
     try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
-      RelNode viewRel = new HiveToRelConverter(snapshot).convertView("reports", "star_root");
+      // One plan built before the mutation is the oracle for everything that follows in this snapshot.
+      RelNode plan = new HiveToRelConverter(snapshot).convertView("reports", "live_tag");
+      Schema planAvroBefore = new RelToAvroSchemaConverter(snapshot).convert(plan, false, false);
+      String planSqlBefore = new RelToTrinoConverter(snapshot).convert(plan);
+      Schema baseAvroBefore = ViewToAvroSchemaConverter.create(snapshot).toAvroSchema("tracking", "evolving");
+      assertEquals(provider.lookups("tracking", "evolving"), 1);
 
       // Mutate the same live Iceberg table object (schema and property backing map), not the provider registry.
       evolveInsertAndAppend(fixture.evolving);
@@ -470,17 +509,23 @@ public class OpenHouseViewIntegrationTest {
       }
       assertEquals(snapshot.getTable("tracking", "evolving").properties().get("owner"), "team-a");
 
+      // The same pre-mutation plan: Avro scan lookup and Trino concat type derivation see the captured metadata.
+      assertSameAvroFieldLists(new RelToAvroSchemaConverter(snapshot).convert(plan, false, false), planAvroBefore);
+      String planSqlAfter = new RelToTrinoConverter(snapshot).convert(plan);
+      assertEquals(planSqlAfter, planSqlBefore);
+      assertTrue(
+          lineage(provider).outputs(parseTrino(planSqlAfter)).get("tag").matches(
+              "concat\\(tracking\\.evolving\\.label, cast\\(tracking\\.evolving\\.id as varchar(\\(\\d+\\))?\\)\\)"),
+          planSqlAfter);
+
+      // Base-table conversion and named base-table Avro in the same snapshot.
       RelNode baseRel = new HiveToRelConverter(snapshot).convertView("tracking", "evolving");
       assertEquals(baseRel.getRowType().getFieldNames(), Arrays.asList("id", "label"));
-      assertEquals(avroFieldNames(ViewToAvroSchemaConverter.create(snapshot).toAvroSchema("tracking", "evolving")),
-          Arrays.asList("id", "label"));
+      assertSameAvroFieldLists(ViewToAvroSchemaConverter.create(snapshot).toAvroSchema("tracking", "evolving"),
+          baseAvroBefore);
 
-      Resolution view = resolve(snapshot, "reports", "star_root");
-      assertEquals(view.rel.getRowType().getFieldNames(), Arrays.asList("id", "label"));
-      assertEquals(avroFieldNames(view.avro), Arrays.asList("id", "label"));
-      String earlierPlanSql = new RelToTrinoConverter(snapshot).convert(viewRel);
-      assertFalse(identifierValues(parseTrino(earlierPlanSql)).contains("inserted"), earlierPlanSql);
-      assertFalse(identifierValues(view.trino).contains("inserted"), view.trinoSql);
+      // No phase reread the live table.
+      assertEquals(provider.lookups("tracking", "evolving"), 1);
     }
 
     try (CoralCatalogSnapshot fresh = CoralCatalogSnapshot.open(provider)) {
@@ -488,6 +533,8 @@ public class OpenHouseViewIntegrationTest {
       assertEquals(current.properties().get("owner"), "team-b");
       assertEquals(current.properties().get("added.prop"), "x");
       assertEquals(new HiveToRelConverter(fresh).convertView("tracking", "evolving").getRowType().getFieldNames(),
+          Arrays.asList("id", "inserted", "label", "appended"));
+      assertEquals(avroFieldNames(ViewToAvroSchemaConverter.create(fresh).toAvroSchema("tracking", "evolving")),
           Arrays.asList("id", "inserted", "label", "appended"));
     }
   }
@@ -536,7 +583,7 @@ public class OpenHouseViewIntegrationTest {
   // A3: failures
   // ---------------------------------------------------------------------------------------------
 
-  private static final RuntimeException PROVIDER_SENTINEL = new IllegalStateException("provider sentinel failure");
+  static final RuntimeException PROVIDER_SENTINEL = new IllegalStateException("provider sentinel failure");
 
   @DataProvider(name = "resolutionFailures")
   public Object[][] resolutionFailures() {
@@ -580,14 +627,10 @@ public class OpenHouseViewIntegrationTest {
 
   @Test
   public void testTrinoEmissionFailureKeepsTheProviderCause() throws Exception {
-    RelNode rel;
     try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
-      rel = new HiveToRelConverter(snapshot).convertView("reports", "root");
+      // Expansion succeeds and the source snapshot stays open; only the tracking.events type-derivation lookup fails.
+      emitRootWithFailingTypeDerivation(snapshot, provider, PROVIDER_SENTINEL);
     }
-    // concat type derivation of an already built plan consults the catalog.
-    RuntimeException failure = expectThrows(RuntimeException.class,
-        () -> new RelToTrinoConverter(throwingCatalog(PROVIDER_SENTINEL)).convert(rel));
-    assertTrue(chainHas(failure, t -> t == PROVIDER_SENTINEL), chainMessages(failure));
   }
 
   @Test

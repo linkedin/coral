@@ -43,6 +43,7 @@ import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.CoralView;
 import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.IcebergTable;
+import com.linkedin.coral.common.catalog.TableType;
 import com.linkedin.coral.common.types.CoralDataType;
 import com.linkedin.coral.common.types.CoralTypeKind;
 import com.linkedin.coral.common.types.PrimitiveType;
@@ -55,18 +56,29 @@ import com.linkedin.coral.trino.trino2rel.parsetree.TrinoParserDriver;
 
 import static org.testng.Assert.*;
 
+import coral.shading.io.trino.sql.tree.AliasedRelation;
 import coral.shading.io.trino.sql.tree.AllColumns;
+import coral.shading.io.trino.sql.tree.Cast;
+import coral.shading.io.trino.sql.tree.CoalesceExpression;
+import coral.shading.io.trino.sql.tree.ComparisonExpression;
 import coral.shading.io.trino.sql.tree.DereferenceExpression;
 import coral.shading.io.trino.sql.tree.Expression;
 import coral.shading.io.trino.sql.tree.FunctionCall;
 import coral.shading.io.trino.sql.tree.Identifier;
+import coral.shading.io.trino.sql.tree.Join;
+import coral.shading.io.trino.sql.tree.JoinOn;
+import coral.shading.io.trino.sql.tree.LogicalBinaryExpression;
+import coral.shading.io.trino.sql.tree.LongLiteral;
 import coral.shading.io.trino.sql.tree.Node;
 import coral.shading.io.trino.sql.tree.Query;
 import coral.shading.io.trino.sql.tree.QuerySpecification;
+import coral.shading.io.trino.sql.tree.Relation;
 import coral.shading.io.trino.sql.tree.SelectItem;
 import coral.shading.io.trino.sql.tree.SingleColumn;
 import coral.shading.io.trino.sql.tree.Statement;
+import coral.shading.io.trino.sql.tree.StringLiteral;
 import coral.shading.io.trino.sql.tree.Table;
+import coral.shading.io.trino.sql.tree.TableSubquery;
 
 
 /**
@@ -271,10 +283,16 @@ final class OpenHouseViewFixtures {
 
   /** The planned caller flow: expand once, then emit Trino and infer Avro from the same plan and catalog. */
   static Resolution resolve(CoralCatalog catalog, String db, String view) {
+    Resolution expansion = expand(catalog, db, view);
+    Schema avro = new RelToAvroSchemaConverter(catalog).convert(expansion.rel, false, false);
+    return new Resolution(expansion.rel, expansion.trinoSql, avro);
+  }
+
+  /** Expansion and Trino emission only, so binding outcomes are not coupled to Avro name validation. */
+  static Resolution expand(CoralCatalog catalog, String db, String view) {
     RelNode rel = new HiveToRelConverter(catalog).convertView(db, view);
     String trinoSql = new RelToTrinoConverter(catalog).convert(rel);
-    Schema avro = new RelToAvroSchemaConverter(catalog).convert(rel, false, false);
-    return new Resolution(rel, trinoSql, avro);
+    return new Resolution(rel, trinoSql, null);
   }
 
   static List<SqlTypeName> relTypes(RelNode rel) {
@@ -380,6 +398,21 @@ final class OpenHouseViewFixtures {
       return closeCalls.get();
     }
 
+    /** Current top-level column names of every physical table, keyed by lower-case {@code db.table}. */
+    Map<String, List<String>> physicalColumns() {
+      Map<String, List<String>> columns = new HashMap<>();
+      for (Map.Entry<String, CoralTable> table : tables.entrySet()) {
+        if (table.getValue().tableType() == TableType.TABLE) {
+          List<String> names = new ArrayList<>();
+          for (StructField field : ((StructType) table.getValue().getSchema()).getFields()) {
+            names.add(field.getName());
+          }
+          columns.put(table.getKey(), names);
+        }
+      }
+      return columns;
+    }
+
     @Override
     public CoralTable getTable(String namespace, String tableName) {
       String key = canonical(namespace + "." + tableName);
@@ -440,29 +473,64 @@ final class OpenHouseViewFixtures {
     }
   }
 
-  /** A provider whose every lookup throws the given sentinel. */
-  static CoralCatalog throwingCatalog(RuntimeException sentinel) {
-    return new CoralCatalog() {
-      @Override
-      public CoralTable getTable(String namespace, String tableName) {
-        throw sentinel;
-      }
+  /**
+   * Forwards everything to its delegate except {@link #getTable} for one table, which throws the sentinel. Used to
+   * fail Trino type derivation at an intended base-table lookup while listings and other lookups keep working.
+   */
+  static final class TableLookupFailingCatalog implements CoralCatalog {
+    private final CoralCatalog delegate;
+    private final String failingKey;
+    private final RuntimeException sentinel;
+    private final AtomicInteger injected = new AtomicInteger();
 
-      @Override
-      public boolean namespaceExists(String namespace) {
-        throw sentinel;
-      }
+    TableLookupFailingCatalog(CoralCatalog delegate, String db, String table, RuntimeException sentinel) {
+      this.delegate = delegate;
+      this.failingKey = (db + "." + table).toLowerCase(Locale.ROOT);
+      this.sentinel = sentinel;
+    }
 
-      @Override
-      public List<String> getAllTables(String namespace) {
-        throw sentinel;
-      }
+    int injectedFailures() {
+      return injected.get();
+    }
 
-      @Override
-      public List<String> getAllNamespaces() {
+    @Override
+    public CoralTable getTable(String namespace, String tableName) {
+      if ((namespace + "." + tableName).toLowerCase(Locale.ROOT).equals(failingKey)) {
+        injected.incrementAndGet();
         throw sentinel;
       }
-    };
+      return delegate.getTable(namespace, tableName);
+    }
+
+    @Override
+    public boolean namespaceExists(String namespace) {
+      return delegate.namespaceExists(namespace);
+    }
+
+    @Override
+    public List<String> getAllTables(String namespace) {
+      return delegate.getAllTables(namespace);
+    }
+
+    @Override
+    public List<String> getAllNamespaces() {
+      return delegate.getAllNamespaces();
+    }
+  }
+
+  /**
+   * Builds an already expanded {@code reports.root} plan in the open snapshot, then emits it with a catalog that fails
+   * only the {@code tracking.events} lookup needed by {@code concat} type derivation. Returns the emission failure.
+   */
+  static RuntimeException emitRootWithFailingTypeDerivation(CoralCatalog snapshot, FixtureCatalog provider,
+      RuntimeException sentinel) {
+    RelNode rel = new HiveToRelConverter(snapshot).convertView("reports", "root");
+    TableLookupFailingCatalog failing = new TableLookupFailingCatalog(provider, "tracking", "events", sentinel);
+    RuntimeException failure =
+        expectThrows(RuntimeException.class, () -> new RelToTrinoConverter(failing).convert(rel));
+    assertTrue(failing.injectedFailures() > 0, "The intended tracking.events lookup was not reached");
+    assertTrue(chainHas(failure, t -> t == sentinel), chainMessages(failure));
+    return failure;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -517,7 +585,7 @@ final class OpenHouseViewFixtures {
   }
 
   /** Physical relation names referenced by the Trino SQL, each as its original parts joined with '.'. */
-  static List<String> trinoTableNames(Statement statement) {
+  static List<String> trinoTableNames(Node statement) {
     List<String> names = new ArrayList<>();
     for (Table table : nodesOfType(statement, Table.class)) {
       names.add(String.join(".", table.getName().getParts()));
@@ -535,16 +603,6 @@ final class OpenHouseViewFixtures {
       names.add(call.getName().toString().toLowerCase(Locale.ROOT));
     }
     return names;
-  }
-
-  static List<FunctionCall> trinoFunctions(Statement statement, String name) {
-    List<FunctionCall> calls = new ArrayList<>();
-    for (FunctionCall call : nodesOfType(statement, FunctionCall.class)) {
-      if (call.getName().toString().equalsIgnoreCase(name)) {
-        calls.add(call);
-      }
-    }
-    return calls;
   }
 
   /** The top-level select items of the emitted query. */
@@ -573,22 +631,221 @@ final class OpenHouseViewFixtures {
     return names;
   }
 
-  /** The top-level expression for an output column (by output name, case-insensitive). */
-  static Expression topLevelExpression(Statement statement, String outputName) {
-    List<String> names = topLevelOutputNames(statement);
-    List<SelectItem> items = topLevelSelectItems(statement);
-    for (int i = 0; i < names.size(); i++) {
-      if (names.get(i).equalsIgnoreCase(outputName)) {
-        return ((SingleColumn) items.get(i)).getExpression();
+  /**
+   * Resolves emitted Trino SQL back to physical columns, tolerating aliases and subqueries. Expressions are rendered
+   * canonically with physical {@code db.table.column} references, for example
+   * {@code concat(coalesce(tracking.events.label, 'none'), cast(tracking.events.id as varchar(65535)))}. Wildcards are
+   * expanded from the given physical column lists.
+   */
+  static final class TrinoLineage {
+    private final Map<String, List<String>> physicalColumns;
+
+    TrinoLineage(Map<String, List<String>> physicalColumns) {
+      this.physicalColumns = physicalColumns;
+    }
+
+    private static final class Source {
+      final String alias;
+      final LinkedHashMap<String, String> columns;
+
+      Source(String alias, LinkedHashMap<String, String> columns) {
+        this.alias = alias;
+        this.columns = columns;
       }
     }
-    fail("No top-level output " + outputName + " in " + names);
-    return null;
+
+    /** Ordered output name to canonical expression of the statement's top-level query. */
+    LinkedHashMap<String, String> outputs(Statement statement) {
+      assertTrue(statement instanceof Query, "Expected a query: " + statement);
+      return outputs((Query) statement);
+    }
+
+    List<String> outputNames(Statement statement) {
+      return new ArrayList<>(outputs(statement).keySet());
+    }
+
+    List<String> outputExpressions(Statement statement) {
+      return new ArrayList<>(outputs(statement).values());
+    }
+
+    private LinkedHashMap<String, String> outputs(Query query) {
+      assertFalse(query.getWith().isPresent(), "Unexpected WITH in emitted SQL");
+      Node body = query.getQueryBody();
+      assertTrue(body instanceof QuerySpecification, "Unsupported query body " + body);
+      QuerySpecification spec = (QuerySpecification) body;
+      List<Source> scope = spec.getFrom().isPresent() ? sources(spec.getFrom().get()) : new ArrayList<>();
+      LinkedHashMap<String, String> outputs = new LinkedHashMap<>();
+      for (SelectItem item : spec.getSelect().getSelectItems()) {
+        if (item instanceof AllColumns) {
+          AllColumns all = (AllColumns) item;
+          String target = all.getTarget().isPresent() ? render(all.getTarget().get(), new ArrayList<>()) : null;
+          for (Source source : scope) {
+            if (target == null || source.alias.equalsIgnoreCase(target)) {
+              for (Map.Entry<String, String> column : source.columns.entrySet()) {
+                assertFalse(outputs.containsKey(column.getKey()), "Duplicate output " + column.getKey());
+                outputs.put(column.getKey(), column.getValue());
+              }
+            }
+          }
+        } else {
+          SingleColumn column = (SingleColumn) item;
+          String name =
+              column.getAlias().isPresent() ? column.getAlias().get().getValue() : implicitName(column.getExpression());
+          assertFalse(outputs.containsKey(name), "Duplicate output " + name);
+          outputs.put(name, render(column.getExpression(), scope));
+        }
+      }
+      return outputs;
+    }
+
+    private List<Source> sources(Relation relation) {
+      List<Source> sources = new ArrayList<>();
+      if (relation instanceof Join) {
+        sources.addAll(sources(((Join) relation).getLeft()));
+        sources.addAll(sources(((Join) relation).getRight()));
+      } else if (relation instanceof AliasedRelation) {
+        AliasedRelation aliased = (AliasedRelation) relation;
+        List<Source> inner = sources(aliased.getRelation());
+        assertEquals(inner.size(), 1, "Aliased relation must have one source: " + relation);
+        LinkedHashMap<String, String> columns = inner.get(0).columns;
+        if (aliased.getColumnNames() != null && !aliased.getColumnNames().isEmpty()) {
+          LinkedHashMap<String, String> renamed = new LinkedHashMap<>();
+          List<String> values = new ArrayList<>(columns.values());
+          for (int i = 0; i < aliased.getColumnNames().size(); i++) {
+            renamed.put(aliased.getColumnNames().get(i).getValue(), i < values.size() ? values.get(i) : "?");
+          }
+          columns = renamed;
+        }
+        sources.add(new Source(aliased.getAlias().getValue(), columns));
+      } else if (relation instanceof Table) {
+        List<String> parts = ((Table) relation).getName().getParts();
+        String physical = String.join(".", parts).toLowerCase(Locale.ROOT);
+        List<String> names = physicalColumns.get(physical);
+        assertNotNull(names, "Unknown physical table " + physical);
+        LinkedHashMap<String, String> columns = new LinkedHashMap<>();
+        for (String name : names) {
+          columns.put(name, physical + "." + name.toLowerCase(Locale.ROOT));
+        }
+        sources.add(new Source(parts.get(parts.size() - 1), columns));
+      } else if (relation instanceof TableSubquery) {
+        sources.add(new Source("", outputs(((TableSubquery) relation).getQuery())));
+      } else {
+        // For example VALUES; nothing to resolve.
+        sources.add(new Source("", new LinkedHashMap<>()));
+      }
+      return sources;
+    }
+
+    /** Canonical join condition for a join, rendered in the join's own scope. */
+    String joinCondition(Join join) {
+      assertTrue(join.getCriteria().isPresent() && join.getCriteria().get() instanceof JoinOn, "Expected JOIN ON");
+      List<Source> scope = sources(join);
+      return render(((JoinOn) join.getCriteria().get()).getExpression(), scope);
+    }
+
+    /** Canonical, AND-split WHERE conjuncts of every query specification in the statement. */
+    List<String> whereConjuncts(Statement statement) {
+      List<String> conjuncts = new ArrayList<>();
+      for (QuerySpecification spec : nodesOfType(statement, QuerySpecification.class)) {
+        if (spec.getWhere().isPresent()) {
+          List<Source> scope = spec.getFrom().isPresent() ? sources(spec.getFrom().get()) : new ArrayList<>();
+          addConjuncts(spec.getWhere().get(), scope, conjuncts);
+        }
+      }
+      return conjuncts;
+    }
+
+    private void addConjuncts(Expression expression, List<Source> scope, List<String> conjuncts) {
+      if (expression instanceof LogicalBinaryExpression
+          && ((LogicalBinaryExpression) expression).getOperator() == LogicalBinaryExpression.Operator.AND) {
+        addConjuncts(((LogicalBinaryExpression) expression).getLeft(), scope, conjuncts);
+        addConjuncts(((LogicalBinaryExpression) expression).getRight(), scope, conjuncts);
+      } else {
+        conjuncts.add(render(expression, scope));
+      }
+    }
+
+    private String render(Expression expression, List<Source> scope) {
+      if (expression instanceof DereferenceExpression
+          && ((DereferenceExpression) expression).getBase() instanceof Identifier) {
+        String alias = ((Identifier) ((DereferenceExpression) expression).getBase()).getValue();
+        String field = ((DereferenceExpression) expression).getField().getValue();
+        for (Source source : scope) {
+          if (source.alias.equalsIgnoreCase(alias)) {
+            return column(source, field, expression);
+          }
+        }
+        fail("Unknown relation alias " + alias + " in " + expression);
+      }
+      if (expression instanceof Identifier) {
+        String name = ((Identifier) expression).getValue();
+        for (Source source : scope) {
+          String resolved = lookup(source, name);
+          if (resolved != null) {
+            return resolved;
+          }
+        }
+        return name.toLowerCase(Locale.ROOT);
+      }
+      if (expression instanceof FunctionCall) {
+        FunctionCall call = (FunctionCall) expression;
+        return String.join(".", call.getName().getParts()).toLowerCase(Locale.ROOT) + "("
+            + renderAll(call.getArguments(), scope) + ")";
+      }
+      if (expression instanceof CoalesceExpression) {
+        return "coalesce(" + renderAll(((CoalesceExpression) expression).getOperands(), scope) + ")";
+      }
+      if (expression instanceof Cast) {
+        Cast cast = (Cast) expression;
+        return "cast(" + render(cast.getExpression(), scope) + " as "
+            + cast.getType().toString().toLowerCase(Locale.ROOT).replace(" ", "") + ")";
+      }
+      if (expression instanceof ComparisonExpression) {
+        ComparisonExpression comparison = (ComparisonExpression) expression;
+        return render(comparison.getLeft(), scope) + " " + comparison.getOperator().getValue() + " "
+            + render(comparison.getRight(), scope);
+      }
+      if (expression instanceof LogicalBinaryExpression) {
+        LogicalBinaryExpression logical = (LogicalBinaryExpression) expression;
+        return "(" + render(logical.getLeft(), scope) + " " + logical.getOperator().name().toLowerCase(Locale.ROOT)
+            + " " + render(logical.getRight(), scope) + ")";
+      }
+      if (expression instanceof StringLiteral) {
+        return "'" + ((StringLiteral) expression).getValue() + "'";
+      }
+      if (expression instanceof LongLiteral) {
+        return String.valueOf(((LongLiteral) expression).getValue());
+      }
+      return expression.toString().toLowerCase(Locale.ROOT);
+    }
+
+    private String renderAll(List<Expression> expressions, List<Source> scope) {
+      List<String> rendered = new ArrayList<>();
+      for (Expression expression : expressions) {
+        rendered.add(render(expression, scope));
+      }
+      return String.join(", ", rendered);
+    }
+
+    private static String lookup(Source source, String name) {
+      for (Map.Entry<String, String> column : source.columns.entrySet()) {
+        if (column.getKey().equalsIgnoreCase(name)) {
+          return column.getValue();
+        }
+      }
+      return null;
+    }
+
+    private static String column(Source source, String name, Expression expression) {
+      String resolved = lookup(source, name);
+      assertNotNull(resolved, "Unknown column " + name + " of " + source.alias + " in " + expression);
+      return resolved;
+    }
   }
 
-  static boolean topLevelIsWildcard(Statement statement) {
-    List<SelectItem> items = topLevelSelectItems(statement);
-    return items.size() == 1 && items.get(0) instanceof AllColumns;
+  /** Lineage over the provider's current physical columns. */
+  static TrinoLineage lineage(FixtureCatalog provider) {
+    return new TrinoLineage(provider.physicalColumns());
   }
 
   private static String implicitName(Expression expression) {
