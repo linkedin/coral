@@ -20,9 +20,22 @@ public class CoralParseDriver extends ParseDriver {
   private static final Log LOG =
       LogFactory.getLog("com.linkedin.coral.hive.hive2rel.parsetree.parser.CoralParseDriver");
 
+  private final boolean logCommand;
+
+  public CoralParseDriver() {
+    this(true);
+  }
+
+  /**
+   * @param logCommand whether to write the parsed command to the debug log
+   */
+  public CoralParseDriver(boolean logCommand) {
+    this.logCommand = logCommand;
+  }
+
   @Override
   public ASTNode parse(String command) throws ParseException {
-    if (LOG.isDebugEnabled()) {
+    if (logCommand && LOG.isDebugEnabled()) {
       LOG.debug("Parsing command: " + command);
     }
 

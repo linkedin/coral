@@ -19,6 +19,8 @@ import org.apache.calcite.schema.Statistics;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlNode;
 
+import com.linkedin.coral.common.catalog.CapturedIcebergTable;
+import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.IcebergTable;
 import com.linkedin.coral.common.catalog.TableType;
 import com.linkedin.coral.common.types.CoralTypeToRelDataTypeConverter;
@@ -50,7 +52,7 @@ import com.linkedin.coral.common.types.StructType;
  */
 public class IcebergCalciteTableAdapter implements ScannableTable {
 
-  private final IcebergTable coralTable;
+  private final CoralTable coralTable;
 
   /**
    * Creates IcebergCalciteTableAdapter from IcebergCoralTable.
@@ -60,6 +62,19 @@ public class IcebergCalciteTableAdapter implements ScannableTable {
   public IcebergCalciteTableAdapter(IcebergTable coralTable) {
     Preconditions.checkNotNull(coralTable);
     this.coralTable = coralTable;
+  }
+
+  /**
+   * Creates the adapter over a metadata-only table captured by a
+   * {@link com.linkedin.coral.common.catalog.CoralCatalogSnapshot}. It uses the same row-type conversion.
+   */
+  private IcebergCalciteTableAdapter(CapturedIcebergTable coralTable) {
+    Preconditions.checkNotNull(coralTable);
+    this.coralTable = coralTable;
+  }
+
+  static IcebergCalciteTableAdapter captured(CapturedIcebergTable coralTable) {
+    return new IcebergCalciteTableAdapter(coralTable);
   }
 
   /**

@@ -17,8 +17,10 @@ import org.apache.calcite.linq4j.tree.Expression;
 import org.apache.calcite.rel.type.RelProtoDataType;
 import org.apache.calcite.schema.*;
 
+import com.linkedin.coral.common.catalog.CapturedIcebergTable;
 import com.linkedin.coral.common.catalog.CoralCatalog;
 import com.linkedin.coral.common.catalog.CoralTable;
+import com.linkedin.coral.common.catalog.CoralView;
 import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.IcebergTable;
 
@@ -62,6 +64,7 @@ public class CoralDatabaseSchema implements Schema {
 
   private final CoralCatalog coralCatalog;
   private final String dbName;
+  private final boolean nativeViewsEnabled;
 
   /**
    * Creates a CoralDatabaseSchema for a specific database using CoralCatalog.
@@ -72,6 +75,7 @@ public class CoralDatabaseSchema implements Schema {
   CoralDatabaseSchema(@Nonnull CoralCatalog coralCatalog, @Nonnull String dbName) {
     this.coralCatalog = checkNotNull(coralCatalog, "coralCatalog cannot be null");
     this.dbName = checkNotNull(dbName, "dbName cannot be null");
+    this.nativeViewsEnabled = coralCatalog.resolutionSnapshot().isPresent();
   }
 
   /**
@@ -80,6 +84,8 @@ public class CoralDatabaseSchema implements Schema {
    * <p>This method performs format-aware dispatch:
    * <ul>
    *   <li>Iceberg tables → {@link IcebergCalciteTableAdapter}</li>
+   *   <li>Captured Iceberg tables and catalog-native views, only from a
+   *       {@link com.linkedin.coral.common.catalog.CoralCatalogSnapshot}</li>
    *   <li>Hive views → {@link HiveCalciteViewAdapter}</li>
    *   <li>Hive tables → {@link HiveCalciteTableAdapter}</li>
    * </ul>
@@ -95,7 +101,14 @@ public class CoralDatabaseSchema implements Schema {
     }
 
     // Dispatch based on CoralTable implementation type
-    if (coralTable instanceof IcebergTable) {
+    if (coralTable instanceof CapturedIcebergTable) {
+      return IcebergCalciteTableAdapter.captured((CapturedIcebergTable) coralTable);
+    } else if (coralTable instanceof CoralView) {
+      if (!nativeViewsEnabled) {
+        throw new IllegalStateException(ToRelConverter.nativeViewRequiresSnapshotMessage(coralTable.name()));
+      }
+      return new CoralCalciteViewAdapter((CoralView) coralTable, ImmutableList.of(CoralRootSchema.ROOT_SCHEMA, dbName));
+    } else if (coralTable instanceof IcebergTable) {
       return new IcebergCalciteTableAdapter((IcebergTable) coralTable);
     } else if (coralTable instanceof HiveTable) {
       HiveTable hiveTable = (HiveTable) coralTable;

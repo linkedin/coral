@@ -6,6 +6,7 @@
 package com.linkedin.coral.common.catalog;
 
 import java.util.List;
+import java.util.Optional;
 
 
 /**
@@ -58,4 +59,17 @@ public interface CoralCatalog {
    * @return List of namespace names, empty list if no namespaces are accessible
    */
   List<String> getAllNamespaces();
+
+  /**
+   * Returns the {@link CoralCatalogSnapshot} that scopes one resolution, if this catalog is one or forwards to one.
+   *
+   * <p>This is the explicit opt-in to catalog-native view resolution and to captured, detached table metadata.
+   * A catalog that is not a snapshot returns empty and rejects native views. A decorator around a snapshot must
+   * forward this method.
+   *
+   * @return the active snapshot, or empty if this catalog does not scope a resolution
+   */
+  default Optional<CoralCatalogSnapshot> resolutionSnapshot() {
+    return Optional.empty();
+  }
 }

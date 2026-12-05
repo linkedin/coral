@@ -105,7 +105,18 @@ public class ParseTreeBuilder extends AbstractASTVisitor<SqlNode, ParseTreeBuild
   }
 
   public SqlNode process(String sql, @Nullable Table hiveView) {
-    ParseDriver pd = new CoralParseDriver();
+    return process(sql, hiveView, new CoralParseDriver());
+  }
+
+  /**
+   * Like {@link #process(String, Table)} without a Hive view, for authored SQL whose literals must not be written
+   * to debug logs.
+   */
+  public SqlNode processWithoutLoggingSql(String sql) {
+    return process(sql, null, new CoralParseDriver(false));
+  }
+
+  private SqlNode process(String sql, @Nullable Table hiveView, ParseDriver pd) {
     try {
       ASTNode root = pd.parse(sql);
       return processAST(root, hiveView);
