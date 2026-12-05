@@ -318,12 +318,29 @@ public class OpenHouseViewIntegrationTest {
     assertSameAvroFieldLists(resolution.avro, ViewToAvroSchemaConverter.create(snapshot).toAvroSchema("reports", view));
   }
 
-  /** A binding failure must name the view and, where one is known, the offending label. */
+  /**
+   * Any message in the cause chain naming the query output label metadata. The binding tests use bases and views
+   * whose names never contain these words, so neither a generic failure such as "Unsupported coral table type for:
+   * reports.mixed" nor a column-resolution error can satisfy it. No exact wording or production error API is implied.
+   */
+  private static final java.util.regex.Pattern BINDING_REASON =
+      java.util.regex.Pattern.compile("(?i)label|query[ _.-]?column");
+
+  /**
+   * A wildcard binding failure must name the view, give a label-metadata reason and, where one is known, name the
+   * offending label.
+   */
   private static void assertBindingFailure(Throwable failure, String view, String... offendingLabels) {
     assertChainMentions(failure, view);
+    assertLabelMetadataReason(failure);
     for (String label : offendingLabels) {
       assertChainMentions(failure, label);
     }
+  }
+
+  private static void assertLabelMetadataReason(Throwable failure) {
+    assertTrue(BINDING_REASON.matcher(chainMessages(failure)).find(),
+        "Expected a query output label metadata reason but was:\n" + chainMessages(failure));
   }
 
   /** Expansion only: the expected-failure boundary for wildcard label binding excludes Trino emission and Avro. */
@@ -333,40 +350,41 @@ public class OpenHouseViewIntegrationTest {
 
   @DataProvider(name = "unbindableStar")
   public Object[][] unbindableStar() {
-    String star = "SELECT * FROM tracking.evolving";
-    StructType idLabel = struct(bigintField("id"), stringField("label"));
+    String star = "SELECT * FROM tracking.titled";
+    StructType idTitle = struct(bigintField("id"), stringField("title"));
     String join =
-        "SELECT * FROM tracking.evolving x JOIN (SELECT id AS rid, region FROM tracking.events) y ON x.id = y.rid";
-    StructType joinStored = struct(bigintField("id"), stringField("label"), bigintField("rid"), stringField("region"));
-    // description, sql, stored schema, typed labels, may be rejected when the view is built, ambiguous after
-    // evolution, offending labels the diagnostic must name
+        "SELECT * FROM tracking.titled x JOIN (SELECT id AS rid, region FROM tracking.events) y ON x.id = y.rid";
+    StructType joinStored = struct(bigintField("id"), stringField("title"), bigintField("rid"), stringField("region"));
+    // description, sql, stored schema, typed labels, malformed typed metadata (may be rejected by the setter or
+    // build), ambiguous after evolution, offending labels the diagnostic must name
     return new Object[][] {
         // A column-list star needs authoritative labels even though the current arity matches.
         { "missing labels", star, struct(bigintField("a"), stringField(
-            "b")), null, false, false, new String[0] }, { "label count differs from stored arity", star, idLabel, Collections
-                .singletonList("id"), true, false, new String[0] }, { "empty label", star, idLabel, Arrays.asList("id",
-                    ""), true, false, new String[0] }, { "label without a source field", star, idLabel, Arrays
+            "b")), null, false, false, new String[0] }, { "label count differs from stored arity", star, idTitle, Collections
+                .singletonList("id"), true, false, new String[0] }, { "empty label", star, idTitle, Arrays.asList("id",
+                    ""), true, false, new String[0] }, { "label without a source field", star, idTitle, Arrays
                         .asList("id", "nope"), false, false, new String[] { "nope" } },
         // Unique, valid labels that bind before evolution; evolution adds a second source field named region.
-        { "ambiguous source field", join, joinStored, Arrays.asList("id", "label", "rid",
+        { "ambiguous source field", join, joinStored, Arrays.asList("id", "title", "rid",
             "region"), false, true, new String[] { "region" } } };
   }
 
   @Test(dataProvider = "unbindableStar")
   public void testStarWithoutSafeLabelBindingFails(String description, String sql, StructType stored,
-      List<String> labels, boolean mayRejectAtBuild, boolean ambiguousAfterEvolution, String[] offendingLabels)
+      List<String> labels, boolean malformedMetadata, boolean ambiguousAfterEvolution, String[] offendingLabels)
       throws Exception {
-    CoralView.Builder builder = sparkView("reports", "bad_star", sql, stored);
-    if (labels != null) {
-      builder.queryColumnNames(labels);
-    }
     CoralView view;
     try {
+      // Early validation boundary: the typed-label setter or build() may reject malformed metadata.
+      CoralView.Builder builder = sparkView("reports", "bad_star", sql, stored);
+      if (labels != null) {
+        builder.queryColumnNames(labels);
+      }
       view = builder.build();
-    } catch (RuntimeException rejectedAtBuild) {
-      // Malformed typed metadata (wrong count, empty label) may be rejected before resolution.
-      assertTrue(mayRejectAtBuild,
-          description + " must be rejected during expansion, not when built: " + chainMessages(rejectedAtBuild));
+    } catch (RuntimeException rejected) {
+      assertTrue(malformedMetadata, description + " must build and fail during expansion: " + chainMessages(rejected));
+      // The rejection must be about the label metadata, not an unrelated builder failure.
+      assertLabelMetadataReason(rejected);
       return;
     }
     fixture.with(view);
@@ -376,13 +394,13 @@ public class OpenHouseViewIntegrationTest {
       try (CoralCatalogSnapshot before = CoralCatalogSnapshot.open(provider)) {
         assertEquals(expand(before, "reports", "bad_star").rel.getRowType().getFieldNames(), labels);
       }
-      fixture.evolving.updateSchema().addColumn("region", Types.StringType.get()).commit();
+      fixture.titled.updateSchema().addColumn("region", Types.StringType.get()).commit();
     }
 
     try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
       // Control: a star view with safe labels over the same base resolves in the same snapshot.
-      assertEquals(expand(snapshot, "reports", "star_root").rel.getRowType().getFieldNames(),
-          Arrays.asList("id", "label"));
+      assertEquals(expand(snapshot, "reports", "titled_star").rel.getRowType().getFieldNames(),
+          Arrays.asList("id", "title"));
       RuntimeException failure = expectThrows(RuntimeException.class, () -> convertViewOnly(snapshot, "bad_star"));
       assertBindingFailure(failure, "reports.bad_star", offendingLabels);
     }
@@ -392,40 +410,42 @@ public class OpenHouseViewIntegrationTest {
   public Object[][] mixedStar() {
     return new Object[][] {
         // Unaliased expression next to *: the Spark label differs from Calcite's generated alias.
-        { "unaliased expression", "SELECT *, upper(label) FROM tracking.evolving", "upper(label)", false, "upper(tracking.evolving.label)" },
+        { "unaliased expression", "SELECT *, upper(title) FROM tracking.titled", "upper(title)", false, "upper(tracking.titled.title)" },
         // After evolution the base gains a column named like the expression alias.
-        { "alias collision after evolution", "SELECT *, upper(label) AS u FROM tracking.evolving", "u", true, "upper(tracking.evolving.label)" },
+        { "alias collision after evolution", "SELECT *, upper(title) AS shout FROM tracking.titled", "shout", true, "upper(tracking.titled.title)" },
         // A comma-containing label supplied as a typed list.
-        { "comma label (typed)", "SELECT *, concat(label, label) FROM tracking.evolving", "concat(label, label)", false, "concat(tracking.evolving.label, tracking.evolving.label)" } };
+        { "comma label (typed)", "SELECT *, concat(title, title) FROM tracking.titled", "concat(title, title)", false, "concat(tracking.titled.title, tracking.titled.title)" } };
   }
 
   /**
    * Mixed {@code *} plus expression outputs must either bind each stored column to its original source after base
-   * evolution or fail with a binding diagnostic; they must never silently bind a different column. Expansion and
-   * emission are checked without Avro, whose name validation would reject Spark labels such as {@code upper(label)}.
+   * evolution or fail for a label-binding reason naming the expression label; they must never silently bind a
+   * different column. Only expansion is inside the failure boundary; a successful expansion is then checked in IR and,
+   * separately, in emitted Trino. Avro is not involved because its name validation rejects labels like
+   * {@code upper(title)}.
    */
   @Test(dataProvider = "mixedStar")
   public void testMixedStarAndExpressionBindsCorrectlyOrFailsClearly(String description, String sql,
       String expressionLabel, boolean addCollidingBaseColumn, String expectedExpression) throws Exception {
-    List<String> stored = Arrays.asList("id", "label", expressionLabel);
+    List<String> stored = Arrays.asList("id", "title", expressionLabel);
     fixture.with(sparkView("reports", "mixed", sql,
-        struct(bigintField("id"), stringField("label"), stringField(expressionLabel))).queryColumnNames(stored)
+        struct(bigintField("id"), stringField("title"), stringField(expressionLabel))).queryColumnNames(stored)
         .build());
 
-    evolveInsertAndAppend(fixture.evolving);
+    evolveInsertAndAppend(fixture.titled);
     if (addCollidingBaseColumn) {
-      fixture.evolving.updateSchema().addColumn("u", Types.LongType.get()).commit();
+      fixture.titled.updateSchema().addColumn(expressionLabel, Types.LongType.get()).commit();
     }
 
     try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
       // Control: a star view with safe labels over the same evolved base resolves in the same snapshot.
-      assertEquals(expand(snapshot, "reports", "star_root").rel.getRowType().getFieldNames(),
-          Arrays.asList("id", "label"));
+      assertEquals(expand(snapshot, "reports", "titled_star").rel.getRowType().getFieldNames(),
+          Arrays.asList("id", "title"));
       RelNode rel;
       try {
         rel = convertViewOnly(snapshot, "mixed");
       } catch (RuntimeException bindingFailure) {
-        assertBindingFailure(bindingFailure, "reports.mixed");
+        assertBindingFailure(bindingFailure, "reports.mixed", expressionLabel);
         return;
       }
       // Binding succeeded: the IR and, separately, the emitted Trino must use the original sources.
@@ -436,20 +456,20 @@ public class OpenHouseViewIntegrationTest {
       Map<String, String> outputs = lineage(provider).outputs(parseTrino(trinoSql));
       assertEquals(new ArrayList<>(outputs.keySet()), stored, trinoSql);
       assertEquals(new ArrayList<>(outputs.values()),
-          Arrays.asList("tracking.evolving.id", "tracking.evolving.label", expectedExpression), trinoSql);
+          Arrays.asList("tracking.titled.id", "tracking.titled.title", expectedExpression), trinoSql);
     }
   }
 
   /** The serialized Spark property cannot be split safely when a label contains a comma; it must not be scraped. */
   @Test
   public void testPropertyOnlyCommaLabelFailsClearly() throws Exception {
-    fixture.with(sparkView("reports", "mixed", "SELECT *, concat(label, label) FROM tracking.evolving",
-        struct(bigintField("id"), stringField("label"), stringField("concat(label, label)")))
-        .properties(Collections.singletonMap("spark.query-column-names", "id,label,concat(label, label)")).build());
+    fixture.with(sparkView("reports", "mixed", "SELECT *, concat(title, title) FROM tracking.titled",
+        struct(bigintField("id"), stringField("title"), stringField("concat(title, title)")))
+        .properties(Collections.singletonMap("spark.query-column-names", "id,title,concat(title, title)")).build());
 
     try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
-      assertEquals(expand(snapshot, "reports", "star_root").rel.getRowType().getFieldNames(),
-          Arrays.asList("id", "label"));
+      assertEquals(expand(snapshot, "reports", "titled_star").rel.getRowType().getFieldNames(),
+          Arrays.asList("id", "title"));
       RuntimeException failure = expectThrows(RuntimeException.class, () -> convertViewOnly(snapshot, "mixed"));
       assertBindingFailure(failure, "reports.mixed");
     }

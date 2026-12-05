@@ -152,7 +152,7 @@ final class OpenHouseViewFixtures {
   }
 
   /**
-   * Evolves {@code tracking.evolving} in place from {@code [id, label]} to {@code [id, inserted, label, appended]}.
+   * Evolves a live {@code [id, x]} table in place to {@code [id, inserted, x, appended]}.
    * The new columns use types no stored column has, so binding a stored column to them changes the output type.
    */
   static void evolveInsertAndAppend(org.apache.iceberg.Table table) {
@@ -208,6 +208,8 @@ final class OpenHouseViewFixtures {
   static final class StandardFixture {
     final FixtureCatalog provider;
     final org.apache.iceberg.Table evolving;
+    /** Live base for the wildcard label-binding tests; no column name contains "label", the binding-reason keyword. */
+    final org.apache.iceberg.Table titled;
 
     StandardFixture() {
       this(null);
@@ -226,6 +228,11 @@ final class OpenHouseViewFixtures {
               Types.NestedField.optional(2, "label", Types.StringType.get())),
           evolvingProperties);
       provider.put(new IcebergTable(evolving));
+      titled = liveIcebergTable("tracking", "titled",
+          new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
+              Types.NestedField.optional(2, "title", Types.StringType.get())),
+          Collections.emptyMap());
+      provider.put(new IcebergTable(titled));
 
       // Decoys: same shapes as the real inputs.
       provider.put(icebergTable("reports", "events", eventsSchema()));
@@ -258,6 +265,8 @@ final class OpenHouseViewFixtures {
 
       provider.put(sparkView("reports", "star_root", "SELECT * FROM tracking.evolving",
           struct(bigintField("id"), stringField("label"))).queryColumnNames(Arrays.asList("id", "label")).build());
+      provider.put(sparkView("reports", "titled_star", "SELECT * FROM tracking.titled",
+          struct(bigintField("id"), stringField("title"))).queryColumnNames(Arrays.asList("id", "title")).build());
     }
 
     StandardFixture with(CoralTable table) {
