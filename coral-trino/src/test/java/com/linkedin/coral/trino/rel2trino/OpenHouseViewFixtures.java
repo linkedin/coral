@@ -636,6 +636,11 @@ final class OpenHouseViewFixtures {
    * canonically with physical {@code db.table.column} references, for example
    * {@code concat(coalesce(tracking.events.label, 'none'), cast(tracking.events.id as varchar(65535)))}. Wildcards are
    * expanded from the given physical column lists.
+   *
+   * <p>This is intentionally limited to the shapes Coral emits for these fixtures. It fails, rather than guessing, on
+   * an unresolved or ambiguous column, an unknown or ambiguous relation alias, a column alias list whose arity differs
+   * from its relation, and any unsupported expression node. A quoted dotted identifier such as
+   * {@code "tracking.events.id"} is one identifier and therefore does not resolve.
    */
   static final class TrinoLineage {
     private final Map<String, List<String>> physicalColumns;
@@ -660,14 +665,6 @@ final class OpenHouseViewFixtures {
       return outputs((Query) statement);
     }
 
-    List<String> outputNames(Statement statement) {
-      return new ArrayList<>(outputs(statement).keySet());
-    }
-
-    List<String> outputExpressions(Statement statement) {
-      return new ArrayList<>(outputs(statement).values());
-    }
-
     private LinkedHashMap<String, String> outputs(Query query) {
       assertFalse(query.getWith().isPresent(), "Unexpected WITH in emitted SQL");
       Node body = query.getQueryBody();
@@ -678,13 +675,17 @@ final class OpenHouseViewFixtures {
       for (SelectItem item : spec.getSelect().getSelectItems()) {
         if (item instanceof AllColumns) {
           AllColumns all = (AllColumns) item;
-          String target = all.getTarget().isPresent() ? render(all.getTarget().get(), new ArrayList<>()) : null;
-          for (Source source : scope) {
-            if (target == null || source.alias.equalsIgnoreCase(target)) {
-              for (Map.Entry<String, String> column : source.columns.entrySet()) {
-                assertFalse(outputs.containsKey(column.getKey()), "Duplicate output " + column.getKey());
-                outputs.put(column.getKey(), column.getValue());
-              }
+          List<Source> selected = scope;
+          if (all.getTarget().isPresent()) {
+            // A qualified wildcard names a relation, not a column.
+            assertTrue(all.getTarget().get() instanceof Identifier, "Unsupported wildcard target " + all);
+            selected = Collections.singletonList(relation(scope, ((Identifier) all.getTarget().get()).getValue(), all));
+          }
+          assertTrue(all.getAliases() == null || all.getAliases().isEmpty(), "Unsupported wildcard aliases " + all);
+          for (Source source : selected) {
+            for (Map.Entry<String, String> column : source.columns.entrySet()) {
+              assertFalse(outputs.containsKey(column.getKey()), "Duplicate output " + column.getKey());
+              outputs.put(column.getKey(), column.getValue());
             }
           }
         } else {
@@ -709,10 +710,13 @@ final class OpenHouseViewFixtures {
         assertEquals(inner.size(), 1, "Aliased relation must have one source: " + relation);
         LinkedHashMap<String, String> columns = inner.get(0).columns;
         if (aliased.getColumnNames() != null && !aliased.getColumnNames().isEmpty()) {
-          LinkedHashMap<String, String> renamed = new LinkedHashMap<>();
           List<String> values = new ArrayList<>(columns.values());
-          for (int i = 0; i < aliased.getColumnNames().size(); i++) {
-            renamed.put(aliased.getColumnNames().get(i).getValue(), i < values.size() ? values.get(i) : "?");
+          assertEquals(aliased.getColumnNames().size(), values.size(),
+              "Column alias list arity differs from its relation: " + relation);
+          LinkedHashMap<String, String> renamed = new LinkedHashMap<>();
+          for (int i = 0; i < values.size(); i++) {
+            assertNull(renamed.put(aliased.getColumnNames().get(i).getValue(), values.get(i)),
+                "Duplicate column alias in " + relation);
           }
           columns = renamed;
         }
@@ -730,8 +734,7 @@ final class OpenHouseViewFixtures {
       } else if (relation instanceof TableSubquery) {
         sources.add(new Source("", outputs(((TableSubquery) relation).getQuery())));
       } else {
-        // For example VALUES; nothing to resolve.
-        sources.add(new Source("", new LinkedHashMap<>()));
+        fail("Unsupported relation in emitted SQL: " + relation);
       }
       return sources;
     }
@@ -770,22 +773,22 @@ final class OpenHouseViewFixtures {
           && ((DereferenceExpression) expression).getBase() instanceof Identifier) {
         String alias = ((Identifier) ((DereferenceExpression) expression).getBase()).getValue();
         String field = ((DereferenceExpression) expression).getField().getValue();
-        for (Source source : scope) {
-          if (source.alias.equalsIgnoreCase(alias)) {
-            return column(source, field, expression);
-          }
-        }
-        fail("Unknown relation alias " + alias + " in " + expression);
+        String resolved = lookup(relation(scope, alias, expression), field, expression);
+        assertNotNull(resolved, "Unknown column " + field + " of " + alias + " in " + expression);
+        return resolved;
       }
       if (expression instanceof Identifier) {
+        // An unqualified column must match exactly one column of exactly one relation in scope.
         String name = ((Identifier) expression).getValue();
+        List<String> matches = new ArrayList<>();
         for (Source source : scope) {
-          String resolved = lookup(source, name);
+          String resolved = lookup(source, name, expression);
           if (resolved != null) {
-            return resolved;
+            matches.add(resolved);
           }
         }
-        return name.toLowerCase(Locale.ROOT);
+        assertEquals(matches.size(), 1, "Column " + name + " must resolve to exactly one column in " + expression);
+        return matches.get(0);
       }
       if (expression instanceof FunctionCall) {
         FunctionCall call = (FunctionCall) expression;
@@ -816,7 +819,8 @@ final class OpenHouseViewFixtures {
       if (expression instanceof LongLiteral) {
         return String.valueOf(((LongLiteral) expression).getValue());
       }
-      return expression.toString().toLowerCase(Locale.ROOT);
+      fail("Unsupported expression in emitted SQL: " + expression.getClass().getSimpleName() + " " + expression);
+      return null;
     }
 
     private String renderAll(List<Expression> expressions, List<Source> scope) {
@@ -827,18 +831,27 @@ final class OpenHouseViewFixtures {
       return String.join(", ", rendered);
     }
 
-    private static String lookup(Source source, String name) {
-      for (Map.Entry<String, String> column : source.columns.entrySet()) {
-        if (column.getKey().equalsIgnoreCase(name)) {
-          return column.getValue();
+    /** The single relation in scope with this alias. */
+    private static Source relation(List<Source> scope, String alias, Node context) {
+      List<Source> matches = new ArrayList<>();
+      for (Source source : scope) {
+        if (source.alias.equalsIgnoreCase(alias)) {
+          matches.add(source);
         }
       }
-      return null;
+      assertEquals(matches.size(), 1, "Relation " + alias + " must match exactly one relation in " + context);
+      return matches.get(0);
     }
 
-    private static String column(Source source, String name, Expression expression) {
-      String resolved = lookup(source, name);
-      assertNotNull(resolved, "Unknown column " + name + " of " + source.alias + " in " + expression);
+    /** The relation's single column with this name, or null when it has none; more than one match fails. */
+    private static String lookup(Source source, String name, Node context) {
+      String resolved = null;
+      for (Map.Entry<String, String> column : source.columns.entrySet()) {
+        if (column.getKey().equalsIgnoreCase(name)) {
+          assertNull(resolved, "Column " + name + " is ambiguous in relation " + source.alias + " for " + context);
+          resolved = column.getValue();
+        }
+      }
       return resolved;
     }
   }

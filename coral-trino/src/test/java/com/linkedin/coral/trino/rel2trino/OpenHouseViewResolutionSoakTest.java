@@ -31,6 +31,7 @@ import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralCatalogSnapshot;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
+import com.linkedin.coral.hive.hive2rel.parsetree.parser.ParseException;
 import com.linkedin.coral.schema.avro.RelToAvroSchemaConverter;
 import com.linkedin.coral.schema.avro.exceptions.SchemaNotFoundException;
 
@@ -43,7 +44,8 @@ import static org.testng.Assert.*;
  * only in the dedicated single-fork {@code :coral-trino:openHouseViewSoakTest} JVM.
  *
  * <p>Thread ids are recorded after fixture setup and before any request. After 3 warm-up batches and 5 idle samples it
- * runs 8 measured batches of 40 successful and 40 mixed failing requests. Every sample is taken only after both the
+ * runs 8 measured batches of 40 successful and 40 mixed failing requests; a final good request runs after the last
+ * batch's failures and before its sample. Every sample is taken only after both the
  * provider's shared executor and the JVM common pool are quiescent (bounded poll) and a garbage collection was observed.
  * Samples record used heap, one thread observation (count, ids and threads not present before the first request),
  * provider executor queued/active/outstanding work and pool size, common-pool queued/active work, open file
@@ -137,13 +139,14 @@ public class OpenHouseViewResolutionSoakTest {
       }
       for (int batch = 1; batch <= MEASURED_BATCHES; batch++) {
         runBatch(fixture, batch);
+        if (batch == MEASURED_BATCHES) {
+          // A final good request after all failure paths, before the last sample so anything it leaks is measured.
+          try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(fixture.provider)) {
+            assertEquals(resolve(snapshot, "reports", "root").rel.getRowType().getFieldNames(),
+                Arrays.asList("id", "tag", "label_name"));
+          }
+        }
         samples.add(sample("batch", batch, fixture, providerPool, preRequestThreadIds));
-      }
-
-      // A final good request after all failure paths.
-      try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(fixture.provider)) {
-        assertEquals(resolve(snapshot, "reports", "root").rel.getRowType().getFieldNames(),
-            Arrays.asList("id", "tag", "label_name"));
       }
 
       assertThresholds(samples, fixture, providerPool);
@@ -231,10 +234,12 @@ public class OpenHouseViewResolutionSoakTest {
     CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(fixture.provider);
     try {
       switch (failure) {
-        case PARSE:
-          assertChainMentions(expectThrows(RuntimeException.class, () -> resolve(snapshot, "reports", "broken")),
-              "reports.broken");
+        case PARSE: {
+          RuntimeException thrown = expectThrows(RuntimeException.class, () -> resolve(snapshot, "reports", "broken"));
+          assertTrue(chainHasType(thrown, ParseException.class), chainMessages(thrown));
+          assertChainMentions(thrown, "reports.broken");
           break;
+        }
         case PROVIDER_AFTER_OPEN: {
           RuntimeException thrown =
               expectThrows(RuntimeException.class, () -> resolve(snapshot, "reports", "uses_failing"));

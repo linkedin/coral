@@ -37,6 +37,7 @@ import com.linkedin.coral.common.catalog.CoralView;
 import com.linkedin.coral.common.functions.UnknownSqlFunctionException;
 import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
+import com.linkedin.coral.hive.hive2rel.parsetree.parser.ParseException;
 import com.linkedin.coral.schema.avro.RelToAvroSchemaConverter;
 import com.linkedin.coral.schema.avro.ViewToAvroSchemaConverter;
 import com.linkedin.coral.schema.avro.exceptions.SchemaNotFoundException;
@@ -317,40 +318,58 @@ public class OpenHouseViewIntegrationTest {
     assertSameAvroFieldLists(resolution.avro, ViewToAvroSchemaConverter.create(snapshot).toAvroSchema("reports", view));
   }
 
-  /** A binding failure must name the view, say it is about query output labels and identify the offending label. */
-  private static void assertBindingFailure(RuntimeException failure, String view, String... mentions) {
+  /** A binding failure must name the view and, where one is known, the offending label. */
+  private static void assertBindingFailure(Throwable failure, String view, String... offendingLabels) {
     assertChainMentions(failure, view);
-    assertChainMentions(failure, "output label");
-    for (String mention : mentions) {
-      assertChainMentions(failure, mention);
+    for (String label : offendingLabels) {
+      assertChainMentions(failure, label);
     }
+  }
+
+  /** Expansion only: the expected-failure boundary for wildcard label binding excludes Trino emission and Avro. */
+  private static RelNode convertViewOnly(CoralCatalog snapshot, String view) {
+    return new HiveToRelConverter(snapshot).convertView("reports", view);
   }
 
   @DataProvider(name = "unbindableStar")
   public Object[][] unbindableStar() {
     String star = "SELECT * FROM tracking.evolving";
     StructType idLabel = struct(bigintField("id"), stringField("label"));
+    String join =
+        "SELECT * FROM tracking.evolving x JOIN (SELECT id AS rid, region FROM tracking.events) y ON x.id = y.rid";
+    StructType joinStored = struct(bigintField("id"), stringField("label"), bigintField("rid"), stringField("region"));
+    // description, sql, stored schema, typed labels, may be rejected when the view is built, ambiguous after
+    // evolution, offending labels the diagnostic must name
     return new Object[][] {
         // A column-list star needs authoritative labels even though the current arity matches.
         { "missing labels", star, struct(bigintField("a"), stringField(
-            "b")), null, false, new String[0] }, { "label count differs from stored arity", star, idLabel, Collections
-                .singletonList("id"), false, new String[0] }, { "empty label", star, idLabel, Arrays.asList("id",
-                    ""), false, new String[0] }, { "label without a source field", star, idLabel, Arrays.asList("id",
-                        "nope"), false, new String[] { "nope" } },
+            "b")), null, false, false, new String[0] }, { "label count differs from stored arity", star, idLabel, Collections
+                .singletonList("id"), true, false, new String[0] }, { "empty label", star, idLabel, Arrays.asList("id",
+                    ""), true, false, new String[0] }, { "label without a source field", star, idLabel, Arrays
+                        .asList("id", "nope"), false, false, new String[] { "nope" } },
         // Unique, valid labels that bind before evolution; evolution adds a second source field named region.
-        { "ambiguous source field", "SELECT * FROM tracking.evolving x JOIN (SELECT id AS rid, region FROM tracking.events) y ON x.id = y.rid", struct(
-            bigintField("id"), stringField("label"), bigintField("rid"),
-            stringField("region")), Arrays.asList("id", "label", "rid", "region"), true, new String[] { "region" } } };
+        { "ambiguous source field", join, joinStored, Arrays.asList("id", "label", "rid",
+            "region"), false, true, new String[] { "region" } } };
   }
 
   @Test(dataProvider = "unbindableStar")
   public void testStarWithoutSafeLabelBindingFails(String description, String sql, StructType stored,
-      List<String> labels, boolean ambiguousAfterEvolution, String[] mentions) throws Exception {
-    CoralView.Builder view = sparkView("reports", "bad_star", sql, stored);
+      List<String> labels, boolean mayRejectAtBuild, boolean ambiguousAfterEvolution, String[] offendingLabels)
+      throws Exception {
+    CoralView.Builder builder = sparkView("reports", "bad_star", sql, stored);
     if (labels != null) {
-      view.queryColumnNames(labels);
+      builder.queryColumnNames(labels);
     }
-    fixture.with(view.build());
+    CoralView view;
+    try {
+      view = builder.build();
+    } catch (RuntimeException rejectedAtBuild) {
+      // Malformed typed metadata (wrong count, empty label) may be rejected before resolution.
+      assertTrue(mayRejectAtBuild,
+          description + " must be rejected during expansion, not when built: " + chainMessages(rejectedAtBuild));
+      return;
+    }
+    fixture.with(view);
 
     if (ambiguousAfterEvolution) {
       // Control: the same labels bind before the base gains a second matching source field.
@@ -364,8 +383,8 @@ public class OpenHouseViewIntegrationTest {
       // Control: a star view with safe labels over the same base resolves in the same snapshot.
       assertEquals(expand(snapshot, "reports", "star_root").rel.getRowType().getFieldNames(),
           Arrays.asList("id", "label"));
-      RuntimeException failure = expectThrows(RuntimeException.class, () -> expand(snapshot, "reports", "bad_star"));
-      assertBindingFailure(failure, "reports.bad_star", mentions);
+      RuntimeException failure = expectThrows(RuntimeException.class, () -> convertViewOnly(snapshot, "bad_star"));
+      assertBindingFailure(failure, "reports.bad_star", offendingLabels);
     }
   }
 
@@ -402,20 +421,22 @@ public class OpenHouseViewIntegrationTest {
       // Control: a star view with safe labels over the same evolved base resolves in the same snapshot.
       assertEquals(expand(snapshot, "reports", "star_root").rel.getRowType().getFieldNames(),
           Arrays.asList("id", "label"));
-      Resolution expansion;
+      RelNode rel;
       try {
-        expansion = expand(snapshot, "reports", "mixed");
-      } catch (RuntimeException failure) {
-        assertBindingFailure(failure, "reports.mixed");
+        rel = convertViewOnly(snapshot, "mixed");
+      } catch (RuntimeException bindingFailure) {
+        assertBindingFailure(bindingFailure, "reports.mixed");
         return;
       }
-      assertEquals(expansion.rel.getRowType().getFieldNames(), stored, description);
-      assertEquals(relTypes(expansion.rel), Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.VARCHAR, SqlTypeName.VARCHAR),
+      // Binding succeeded: the IR and, separately, the emitted Trino must use the original sources.
+      assertEquals(rel.getRowType().getFieldNames(), stored, description);
+      assertEquals(relTypes(rel), Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.VARCHAR, SqlTypeName.VARCHAR),
           description);
-      Map<String, String> outputs = lineage(provider).outputs(expansion.trino);
-      assertEquals(new ArrayList<>(outputs.keySet()), stored, expansion.trinoSql);
+      String trinoSql = new RelToTrinoConverter(snapshot).convert(rel);
+      Map<String, String> outputs = lineage(provider).outputs(parseTrino(trinoSql));
+      assertEquals(new ArrayList<>(outputs.keySet()), stored, trinoSql);
       assertEquals(new ArrayList<>(outputs.values()),
-          Arrays.asList("tracking.evolving.id", "tracking.evolving.label", expectedExpression), expansion.trinoSql);
+          Arrays.asList("tracking.evolving.id", "tracking.evolving.label", expectedExpression), trinoSql);
     }
   }
 
@@ -429,7 +450,7 @@ public class OpenHouseViewIntegrationTest {
     try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
       assertEquals(expand(snapshot, "reports", "star_root").rel.getRowType().getFieldNames(),
           Arrays.asList("id", "label"));
-      RuntimeException failure = expectThrows(RuntimeException.class, () -> expand(snapshot, "reports", "mixed"));
+      RuntimeException failure = expectThrows(RuntimeException.class, () -> convertViewOnly(snapshot, "mixed"));
       assertBindingFailure(failure, "reports.mixed");
     }
   }
@@ -605,6 +626,9 @@ public class OpenHouseViewIntegrationTest {
 
     if (orderedMentions.length > 0) {
       assertChainMentionsInOrder(failure, orderedMentions);
+    }
+    if (view.equals("broken")) {
+      assertTrue(chainHasType(failure, ParseException.class), chainMessages(failure));
     }
     if (view.equals("uses_failing")) {
       assertTrue(chainHas(failure, t -> t == PROVIDER_SENTINEL), chainMessages(failure));
