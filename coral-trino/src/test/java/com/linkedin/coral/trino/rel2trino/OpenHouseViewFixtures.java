@@ -66,7 +66,6 @@ import coral.shading.io.trino.sql.tree.ComparisonExpression;
 import coral.shading.io.trino.sql.tree.DereferenceExpression;
 import coral.shading.io.trino.sql.tree.Expression;
 import coral.shading.io.trino.sql.tree.FunctionCall;
-import coral.shading.io.trino.sql.tree.GroupingElement;
 import coral.shading.io.trino.sql.tree.Identifier;
 import coral.shading.io.trino.sql.tree.Join;
 import coral.shading.io.trino.sql.tree.JoinOn;
@@ -79,14 +78,12 @@ import coral.shading.io.trino.sql.tree.Query;
 import coral.shading.io.trino.sql.tree.QuerySpecification;
 import coral.shading.io.trino.sql.tree.Relation;
 import coral.shading.io.trino.sql.tree.SelectItem;
-import coral.shading.io.trino.sql.tree.SimpleGroupBy;
 import coral.shading.io.trino.sql.tree.SingleColumn;
 import coral.shading.io.trino.sql.tree.SortItem;
 import coral.shading.io.trino.sql.tree.Statement;
 import coral.shading.io.trino.sql.tree.StringLiteral;
 import coral.shading.io.trino.sql.tree.Table;
 import coral.shading.io.trino.sql.tree.TableSubquery;
-import coral.shading.io.trino.sql.tree.Union;
 
 
 /**
@@ -400,17 +397,6 @@ final class OpenHouseViewFixtures {
     return new HiveTable(view);
   }
 
-  /** The text of every message in the cause chain, without exception class names. */
-  static String messagesOnly(Throwable throwable) {
-    StringBuilder messages = new StringBuilder();
-    for (Throwable t : causeChain(throwable)) {
-      if (t.getMessage() != null) {
-        messages.append(t.getMessage()).append('\n');
-      }
-    }
-    return messages.toString();
-  }
-
   /** Whether a single message in the cause chain matches; class names and other messages cannot combine. */
   static boolean anyMessageMatches(Throwable throwable, String regex) {
     java.util.regex.Pattern pattern = java.util.regex.Pattern.compile(regex);
@@ -492,40 +478,6 @@ final class OpenHouseViewFixtures {
     return names;
   }
 
-  /** Origins of every output field, in order. */
-  static List<java.util.SortedSet<String>> outputOrigins(RelNode rel) {
-    List<java.util.SortedSet<String>> origins = new ArrayList<>();
-    for (int i = 0; i < rel.getRowType().getFieldCount(); i++) {
-      origins.add(columnOrigins(rel, i));
-    }
-    return origins;
-  }
-
-  /** For every {@code Aggregate} in the plan, the origins of each of its group keys. */
-  static List<List<java.util.SortedSet<String>>> aggregateGroupOrigins(RelNode rel) {
-    List<List<java.util.SortedSet<String>>> groupings = new ArrayList<>();
-    rel.accept(new RelShuttleImpl() {
-      @Override
-      public RelNode visit(RelNode other) {
-        if (other instanceof org.apache.calcite.rel.core.Aggregate) {
-          org.apache.calcite.rel.core.Aggregate aggregate = (org.apache.calcite.rel.core.Aggregate) other;
-          List<java.util.SortedSet<String>> keys = new ArrayList<>();
-          for (int key : aggregate.getGroupSet()) {
-            keys.add(columnOrigins(aggregate.getInput(), key));
-          }
-          groupings.add(keys);
-        }
-        return super.visit(other);
-      }
-
-      @Override
-      public RelNode visit(org.apache.calcite.rel.logical.LogicalAggregate aggregate) {
-        return visit((RelNode) aggregate);
-      }
-    });
-    return groupings;
-  }
-
   /**
    * For every {@code Sort} in the plan: the origins, direction and null direction of each key, its offset and fetch,
    * for example {@code keys=[[tracking.titled.title] ASCENDING FIRST] offset=null fetch=1}.
@@ -545,27 +497,6 @@ final class OpenHouseViewFixtures {
       }
     });
     return sorts;
-  }
-
-  /** Every set operation in the plan, for example {@code UNION ALL} or {@code UNION}. */
-  static List<String> setOperations(RelNode rel) {
-    List<String> operations = new ArrayList<>();
-    rel.accept(new RelShuttleImpl() {
-      @Override
-      public RelNode visit(RelNode other) {
-        if (other instanceof org.apache.calcite.rel.core.SetOp) {
-          org.apache.calcite.rel.core.SetOp setOp = (org.apache.calcite.rel.core.SetOp) other;
-          operations.add(setOp.kind + (setOp.all ? " ALL" : "") + "/" + setOp.getInputs().size());
-        }
-        return super.visit(other);
-      }
-
-      @Override
-      public RelNode visit(org.apache.calcite.rel.logical.LogicalUnion union) {
-        return visit((RelNode) union);
-      }
-    });
-    return operations;
   }
 
   static List<SqlTypeName> relTypes(RelNode rel) {
@@ -936,29 +867,9 @@ final class OpenHouseViewFixtures {
     static final String ANONYMOUS = "<anonymous #%d>";
 
     private final Map<String, List<String>> physicalColumns;
-    /** When set, each physical table node is a distinct occurrence rendered as {@code db.table#n}. */
-    private final java.util.IdentityHashMap<Table, Integer> occurrences;
 
     TrinoLineage(Map<String, List<String>> physicalColumns) {
-      this(physicalColumns, null);
-    }
-
-    private TrinoLineage(Map<String, List<String>> physicalColumns,
-        java.util.IdentityHashMap<Table, Integer> occurrences) {
       this.physicalColumns = physicalColumns;
-      this.occurrences = occurrences;
-    }
-
-    /**
-     * The same oracle for one statement, but each physical table node of that statement is a distinct occurrence
-     * {@code db.table#n} (1-based, in syntax order), so the two sides of a self-join stay distinguishable.
-     */
-    TrinoLineage withOccurrences(Statement statement) {
-      java.util.IdentityHashMap<Table, Integer> numbered = new java.util.IdentityHashMap<>();
-      for (Table table : nodesOfType(statement, Table.class)) {
-        numbered.put(table, numbered.size() + 1);
-      }
-      return new TrinoLineage(physicalColumns, numbered);
     }
 
     /** Ordered output columns; a {@code null} name is an anonymous output reachable only by position. */
@@ -1003,7 +914,7 @@ final class OpenHouseViewFixtures {
 
     /**
      * Ordered output name to canonical expression of the statement's top-level query. Anonymous outputs are shown as
-     * {@link #ANONYMOUS}; set operations render each column as {@code UNION ALL[arm1 | arm2]} or {@code UNION[...]}.
+     * {@link #ANONYMOUS}.
      */
     LinkedHashMap<String, String> outputs(Statement statement) {
       assertTrue(statement instanceof Query, "Expected a query: " + statement);
@@ -1015,29 +926,10 @@ final class OpenHouseViewFixtures {
       return bodyOutputs(query.getQueryBody());
     }
 
-    /** Outputs of a query body. {@code UNION} arms are aligned by position and names come from the first arm. */
+    /** Outputs of a query body: a plain query specification, possibly parenthesized. */
     private Columns bodyOutputs(Node body) {
       if (body instanceof TableSubquery) {
         return outputs(((TableSubquery) body).getQuery());
-      }
-      if (body instanceof Union) {
-        Union union = (Union) body;
-        String operator = union.isDistinct() ? "UNION" : "UNION ALL";
-        List<Columns> arms = new ArrayList<>();
-        for (Relation arm : union.getRelations()) {
-          arms.add(bodyOutputs(arm));
-        }
-        assertTrue(arms.size() >= 2, "UNION needs two arms: " + body);
-        Columns merged = new Columns();
-        for (int i = 0; i < arms.get(0).size(); i++) {
-          List<String> values = new ArrayList<>();
-          for (Columns arm : arms) {
-            assertEquals(arm.size(), arms.get(0).size(), "UNION arms differ in arity: " + body);
-            values.add(arm.values.get(i));
-          }
-          merged.add(arms.get(0).names.get(i), operator + "[" + String.join(" | ", values) + "]", body);
-        }
-        return merged;
       }
       assertTrue(body instanceof QuerySpecification, "Unsupported query body " + body);
       return specOutputs((QuerySpecification) body);
@@ -1112,15 +1004,9 @@ final class OpenHouseViewFixtures {
         String physical =
             (displayComponent(parts.get(0)) + "." + displayComponent(parts.get(1))).toLowerCase(Locale.ROOT);
         assertNotNull(names, "Unknown physical table " + physical);
-        String occurrence = physical;
-        if (occurrences != null) {
-          Integer number = occurrences.get(relation);
-          assertNotNull(number, "Table node outside the tagged statement: " + relation);
-          occurrence = physical + "#" + number;
-        }
         Columns columns = new Columns();
         for (String name : names) {
-          columns.add(name, occurrence + "." + name.toLowerCase(Locale.ROOT), relation);
+          columns.add(name, physical + "." + name.toLowerCase(Locale.ROOT), relation);
         }
         sources.add(new Source(parts.get(parts.size() - 1), columns));
       } else if (relation instanceof TableSubquery) {
@@ -1199,49 +1085,6 @@ final class OpenHouseViewFixtures {
         }
       }
       return render(key, fromScope(spec));
-    }
-
-    /**
-     * Canonical de-duplication keys of every specification that groups or selects {@code DISTINCT}: its {@code GROUP
-     * BY} expressions, or its outputs for {@code SELECT DISTINCT}.
-     */
-    List<List<String>> groupingKeys(Statement statement) {
-      List<List<String>> groupings = new ArrayList<>();
-      for (QuerySpecification spec : nodesOfType(statement, QuerySpecification.class)) {
-        if (spec.getSelect().isDistinct()) {
-          groupings.add(new ArrayList<>(specOutputs(spec).values));
-        }
-        if (spec.getGroupBy().isPresent()) {
-          List<String> keys = new ArrayList<>();
-          for (GroupingElement element : spec.getGroupBy().get().getGroupingElements()) {
-            assertTrue(element instanceof SimpleGroupBy, "Unsupported grouping " + element);
-            for (Expression expression : ((SimpleGroupBy) element).getExpressions()) {
-              keys.add(render(expression, fromScope(spec)));
-            }
-          }
-          groupings.add(keys);
-        }
-      }
-      return groupings;
-    }
-
-    /**
-     * Outputs, with their exact (case-sensitive) names, of the one query specification that reads the given
-     * two-part physical table directly, such as one {@code UNION ALL} arm.
-     */
-    LinkedHashMap<String, String> outputsOver(Statement statement, String table) {
-      List<QuerySpecification> matches = new ArrayList<>();
-      for (QuerySpecification spec : nodesOfType(statement, QuerySpecification.class)) {
-        Relation from = spec.getFrom().orElse(null);
-        if (from instanceof AliasedRelation) {
-          from = ((AliasedRelation) from).getRelation();
-        }
-        if (from instanceof Table && String.join(".", ((Table) from).getName().getParts()).equalsIgnoreCase(table)) {
-          matches.add(spec);
-        }
-      }
-      assertEquals(matches.size(), 1, "Expected one query specification reading " + table + " in " + statement);
-      return specOutputs(matches.get(0)).display();
     }
 
     private static String displayComponent(String component) {

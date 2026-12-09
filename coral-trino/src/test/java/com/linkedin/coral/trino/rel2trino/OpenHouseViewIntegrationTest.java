@@ -295,10 +295,6 @@ public class OpenHouseViewIntegrationTest {
     return new ArrayList<>(lineage(provider).outputs(resolution.trino).values());
   }
 
-  private static java.util.SortedSet<String> origins(String... columns) {
-    return new java.util.TreeSet<>(Arrays.asList(columns));
-  }
-
   /** Full-width physical scans: each scan row is the relation's complete current schema. */
   private static void assertFullWidthScans(RelNode rel, String... expected) {
     List<String> sortedExpected = new ArrayList<>(Arrays.asList(expected));
@@ -308,18 +304,44 @@ public class OpenHouseViewIntegrationTest {
 
   /**
    * The ordinary publication diagnostic when the visible output cannot produce the stored output: one message names
-   * the view and both counts. It is not a parse or validation error, and it echoes no SQL or properties. The views and
-   * tables in these tests contain no digits, so the counts cannot match a name.
+   * the view and both counts and gives the visible-output versus stored-schema arity reason. A partition, drift,
+   * evolution or wildcard-specific reason does not qualify, nor does a parse or validation error, and the diagnostic
+   * echoes no SQL or properties. The views and tables in these tests contain no digits, so the counts cannot match a
+   * name.
    */
-  private static void assertOrdinaryArityMismatch(Throwable failure, String view, int visible, int stored) {
-    String counts =
-        "(?s)^(?=.*" + java.util.regex.Pattern.quote(view) + ")(?=.*\\b" + visible + "\\b)(?=.*\\b" + stored + "\\b)";
-    assertTrue(anyMessageMatches(failure, counts), "Expected the view's ordinary arity diagnostic (" + visible + " vs "
-        + stored + "):\n" + chainMessages(failure));
+  static void assertOrdinaryArityMismatch(Throwable failure, String view, int visible, int stored) {
+    assertTrue(anyMessageMatches(failure, ordinaryArityReason(view, visible, stored)),
+        "Expected the view's ordinary output/stored-schema arity diagnostic (" + visible + " vs " + stored + "):\n"
+            + chainMessages(failure));
     assertFalse(chainHasType(failure, ParseException.class), chainMessages(failure));
     assertFalse(chainHasType(failure, org.apache.calcite.sql.validate.SqlValidatorException.class),
         chainMessages(failure));
     assertNoEcho(failure);
+  }
+
+  private static String ordinaryArityReason(String view, int visible, int stored) {
+    return "(?is)^(?!.*(partition|drift|evolution|evolved|wildcard|\\bstar\\b))(?=.*"
+        + java.util.regex.Pattern.quote(view) + ")(?=.*\\b" + visible + "\\b)(?=.*\\b" + stored
+        + "\\b)(?=.*\\b(outputs?|columns?|fields?)\\b)(?=.*\\bstored\\b)(?=.*\\bschema\\b)";
+  }
+
+  /**
+   * The same matcher on a genuine explicit-projection mismatch, and its rejection of a partition-specific reason with
+   * the same view and counts.
+   */
+  @Test
+  public void testExplicitArityMismatchIsTheOrdinaryDiagnostic() throws Exception {
+    fixture.with(sparkView("reports", "wider", "SELECT id, title, upper(title) AS shout FROM tracking.titled",
+        struct(bigintField("id"), stringField("title"))).properties(SECRET_PROPERTIES).build());
+    try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
+      assertOrdinaryArityMismatch(expectThrows(RuntimeException.class, () -> convertViewOnly(snapshot, "wider")),
+          "reports.wider", 3, 2);
+    }
+    RuntimeException partitionSpecific = new IllegalStateException("Unsupported partition drift for the view "
+        + "reports.wider: its output has 3 columns but its stored schema has 2");
+    expectThrows(AssertionError.class, () -> assertOrdinaryArityMismatch(partitionSpecific, "reports.wider", 3, 2));
+    RuntimeException countsOnly = new IllegalStateException("reports.wider failed: 3 / 2");
+    expectThrows(AssertionError.class, () -> assertOrdinaryArityMismatch(countsOnly, "reports.wider", 3, 2));
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -329,9 +351,10 @@ public class OpenHouseViewIntegrationTest {
   private static final Map<String, String> SECRET_PROPERTIES = Collections.singletonMap("oh.credential", "propsecret");
 
   /**
-   * {@code tracking.parted(id, event_time, region_key)} partitioned by {@code day(event_time)},
-   * {@code bucket(region_key, 8)} and {@code truncate(region_key, 4)}: two distinct sources (repeated transforms on
+   * {@code tracking.parted(id, event_time, region_key)} partitioned by {@code bucket(region_key, 8)},
+   * {@code truncate(region_key, 4)} and {@code day(event_time)}: two distinct sources (repeated transforms on
    * {@code region_key} count once), whose partition field names ({@code event_time_day}, ...) differ from the sources.
+   * The spec lists the sources in the reverse of their schema order, which is the order the suffix keeps.
    */
   private org.apache.iceberg.Table addPartedTable(String name) {
     org.apache.iceberg.Schema schema =
@@ -339,7 +362,12 @@ public class OpenHouseViewIntegrationTest {
             Types.NestedField.optional(2, "event_time", Types.TimestampType.withZone()),
             Types.NestedField.optional(3, "region_key", Types.StringType.get()));
     PartitionSpec spec =
-        PartitionSpec.builderFor(schema).day("event_time").bucket("region_key", 8).truncate("region_key", 4).build();
+        PartitionSpec.builderFor(schema).bucket("region_key", 8).truncate("region_key", 4).day("event_time").build();
+    List<Integer> specSources = new ArrayList<>();
+    for (org.apache.iceberg.PartitionField partitionField : spec.fields()) {
+      specSources.add(partitionField.sourceId());
+    }
+    assertEquals(specSources, Arrays.asList(3, 3, 2), "Fixture: spec sources in reverse schema order");
     org.apache.iceberg.Table table = liveIcebergTable("tracking", name, schema, spec, Collections.emptyMap());
     provider.put("tracking", name, new IcebergTable(table));
     return table;
@@ -358,31 +386,37 @@ public class OpenHouseViewIntegrationTest {
    * A sole {@code *} or {@code t.*} (with an ordinary alias, a case-different qualifier and a filter) over one
    * physical partitioned table keeps its stored output after a nonpartition field is added before the partition
    * suffix: the stored aliases bind to the original physical fields by position ({@code [0, 2, 3]} of the current
-   * row), never to {@code new_data}, a partition field name or the Spark label property. The scan stays full width and
-   * the emitted Trino reads only the original fields. A named child publishes before its parent reads it; an explicit
-   * projection is positional. Avro from the same plan is non-null with current types and matches the named schema.
-   * Within one snapshot the captured schema and partition sources stay paired; a fresh snapshot sees the evolution.
+   * row), never to {@code new_data}, a partition field name or the Spark label property, whether that property is
+   * junk or a valid reordered label list. The scan stays full width, the filter stays, and the emitted Trino reads only
+   * the original fields. Published types are the current types even where the stored types differ. A named child
+   * publishes before its parent reads it; an explicit projection is positional. Avro from the same plan is non-null
+   * with current types (the timestamp as {@code timestamp-micros}) and matches the named schema. Within one snapshot
+   * the captured schema and partition sources stay paired; a fresh snapshot sees the evolution.
    */
   @Test
   public void testDirectStarKeepsStoredColumnsOverPartitionSuffixAfterEvolution() throws Exception {
     org.apache.iceberg.Table parted = addPartedTable("parted");
     Map<String, String> junkLabels = new HashMap<>(SECRET_PROPERTIES);
     junkLabels.put("spark.query-column-names", "junk,new_data,event_time_day");
+    // Valid, arity-matching and naming every source, but in another order: still never used for binding.
+    Map<String, String> reorderedLabels = new HashMap<>(SECRET_PROPERTIES);
+    reorderedLabels.put("spark.query-column-names", "region_key,id,event_time");
     fixture
         .with(sparkView("reports", "parted_star", "SELECT * FROM tracking.parted /* sqlsecret */", storedKeyDayRegion())
-            .properties(SECRET_PROPERTIES).build())
+            .properties(reorderedLabels).build())
         .with(sparkView("reports", "parted_tstar", "SELECT t.* FROM tracking.parted t WHERE t.id > 0",
             struct(bigintField("id"), field("event_time", TimestampType.of(6, true)), stringField("region_key")))
             .properties(junkLabels).build())
-        .with(
-            sparkView("reports", "parted_qualifier", "SELECT T.* FROM tracking.parted t", storedKeyDayRegion()).build())
+        // Stored types that differ from the current ones: the current types are published, with no cast.
+        .with(sparkView("reports", "parted_qualifier", "SELECT T.* FROM tracking.parted t",
+            struct(stringField("key"), bigintField("day"), bigintField("region"))).build())
         .with(sparkView("reports", "parted_explicit", "SELECT id, event_time, region_key FROM tracking.parted",
             storedKeyDayRegion()).build())
         .with(sparkView("reports", "parted_parent", "SELECT region, key FROM reports.parted_star",
             struct(stringField("region"), bigintField("key"))).build());
     List<String> original =
         Arrays.asList("tracking.parted.id", "tracking.parted.event_time", "tracking.parted.region_key");
-    List<String> storedTypes = Arrays.asList("LONG:nullable", "LONG:nullable", "STRING:nullable");
+    List<String> storedTypes = Arrays.asList("LONG:nullable", "TIMESTAMP_MICROS:nullable", "STRING:nullable");
     Map<String, List<String>> names = new LinkedHashMap<>();
     names.put("parted_star", Arrays.asList("key", "day", "region"));
     names.put("parted_tstar", Arrays.asList("id", "event_time", "region_key"));
@@ -419,16 +453,32 @@ public class OpenHouseViewIntegrationTest {
       TrinoLineage captured = capturedLineage(snapshot, "tracking", "parted");
       assertEquals(new ArrayList<>(captured.outputs(resolution.trino).keySet()), view.getValue(), context);
       assertEquals(new ArrayList<>(captured.outputs(resolution.trino).values()), original, context);
+      assertEquals(captured.whereConjuncts(resolution.trino), view.getKey().equals("parted_tstar")
+          ? Collections.singletonList("tracking.parted.id > 0") : Collections.emptyList(), context);
       assertEquals(trinoTableNames(resolution.trino), Collections.singletonList("tracking.parted"), context);
       assertFullWidthScans(resolution.rel, scanRow);
       List<String> signatures = new ArrayList<>();
       for (int i = 0; i < storedTypes.size(); i++) {
         signatures.add(view.getValue().get(i) + ":" + storedTypes.get(i));
       }
-      assertEquals(avroFieldSignatures(resolution.avro), signatures, context);
+      assertEquals(avroTypeSignatures(resolution.avro), signatures, context);
       assertSameAvroFieldLists(resolution.avro,
           ViewToAvroSchemaConverter.create(snapshot).toAvroSchema("reports", view.getKey()));
     }
+  }
+
+  /** Like {@code avroFieldSignatures}, but a {@code timestamp-micros} long reads as {@code TIMESTAMP_MICROS}. */
+  private static List<String> avroTypeSignatures(Schema record) {
+    List<String> signatures = avroFieldSignatures(record);
+    for (int i = 0; i < signatures.size(); i++) {
+      Schema.Field avroField = record.getFields().get(i);
+      for (Schema branch : avroField.schema().getTypes()) {
+        if (branch.getLogicalType() != null && branch.getLogicalType().getName().equals("timestamp-micros")) {
+          signatures.set(i, signatures.get(i).replace(":LONG:", ":TIMESTAMP_MICROS:"));
+        }
+      }
+    }
+    return signatures;
   }
 
   /**
@@ -524,72 +574,77 @@ public class OpenHouseViewIntegrationTest {
 
   @DataProvider(name = "unavailablePartitionFacts")
   public Object[][] unavailablePartitionFacts() {
-    return new Object[][] { { "void transform" }, { "void transform over a dropped source" }, { "nested source" }, { "wrapper without table operations" }, { "field added after the partition suffix" } };
+    return new Object[][] { { "void transform" }, { "nested source" }, { "wrapper without table operations" }, { "field added after the partition suffix" }, { "fewer stored columns than partition sources" } };
   }
 
   /**
-   * Partition facts that are unavailable (a {@code void} transform, a spec source missing from the schema, a nested
-   * source, or a table wrapper without one metadata generation for schema and spec) or a current layout without the
-   * partition-source suffix never count as an unpartitioned table and never prove a mapping: the widened direct star
-   * gets the ordinary arity diagnostic. Before widening, the same view publishes positionally.
+   * Partition facts that are unavailable (a {@code void} transform, a nested source, or a table wrapper without one
+   * metadata generation for schema and spec), a current layout without the partition-source suffix, or a stored width
+   * below the number of partition sources never count as an unpartitioned table and never prove a mapping: the direct
+   * star gets the ordinary arity diagnostic. Where the stored width once matched, the same view first publishes
+   * positionally. (A non-void spec source missing from the schema cannot be produced through Iceberg's public update
+   * APIs; it remains a structural review obligation.)
    */
   @Test(dataProvider = "unavailablePartitionFacts")
   public void testUnavailablePartitionFactsKeepOrdinaryPublication(String description) throws Exception {
     org.apache.iceberg.Schema idP = schemaOf("id", "p");
     org.apache.iceberg.Table table;
-    String widen;
+    StructType stored = struct(bigintField("id"), stringField("p"));
+    boolean equalWidthControl = true;
     if (description.equals("void transform")) {
       table = liveIcebergTable("tracking", "facts", idP, PartitionSpec.builderFor(idP).identity("p").build(),
           Collections.emptyMap());
       table.updateSpec().removeField("p").commit();
-      widen = "before p";
-    } else if (description.equals("void transform over a dropped source")) {
-      org.apache.iceberg.Schema withOld = schemaOf("id", "old", "p");
-      table = liveIcebergTable("tracking", "facts", withOld, PartitionSpec.builderFor(withOld).identity("old").build(),
-          Collections.emptyMap());
-      table.updateSpec().removeField("old").commit();
-      table.updateSchema().deleteColumn("old").commit();
-      widen = "append";
+      assertFalse(table.spec().fields().isEmpty(), "Fixture: format v1 keeps the removed field");
+      assertTrue(table.spec().fields().get(0).transform().isVoid(), "Fixture: the remaining field is void");
     } else if (description.equals("nested source")) {
       org.apache.iceberg.Schema nested =
           new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()), Types.NestedField
               .optional(2, "p", Types.StructType.of(Types.NestedField.optional(3, "f", Types.StringType.get()))));
       table = liveIcebergTable("tracking", "facts", nested, PartitionSpec.builderFor(nested).identity("p.f").build(),
           Collections.emptyMap());
-      widen = "append";
+      int source = table.spec().fields().get(0).sourceId();
+      assertNotNull(table.schema().findField(source), "Fixture: the source exists");
+      for (Types.NestedField column : table.schema().columns()) {
+        assertNotEquals(column.fieldId(), source, "Fixture: the source is not a top-level field");
+      }
+      stored = struct(bigintField("id"),
+          field("p", com.linkedin.coral.common.types.StructType.of(Collections.singletonList(stringField("f")), true)));
     } else if (description.equals("wrapper without table operations")) {
       table = liveIcebergTable("tracking", "facts", idP, Collections.emptyMap());
-      widen = "append";
-    } else {
+    } else if (description.equals("field added after the partition suffix")) {
       table = liveIcebergTable("tracking", "facts", idP, PartitionSpec.builderFor(idP).identity("p").build(),
           Collections.emptyMap());
-      widen = "append";
+    } else {
+      // Two partition sources form the suffix, but only one column is stored (N < k).
+      org.apache.iceberg.Schema pq = schemaOf("p", "q");
+      table = liveIcebergTable("tracking", "facts", pq,
+          PartitionSpec.builderFor(pq).identity("p").identity("q").build(), Collections.emptyMap());
+      stored = struct(stringField("p"));
+      equalWidthControl = false;
     }
     provider.put("tracking", "facts", new IcebergTable(
         description.equals("wrapper without table operations") ? withoutTableOperations(table) : table));
-    List<String> storedNames = new ArrayList<>(table.schema().columns().size());
-    for (Types.NestedField column : table.schema().columns()) {
-      storedNames.add(column.name());
-    }
-    StructType stored = description.equals("nested source")
-        ? struct(bigintField("id"),
-            field("p",
-                com.linkedin.coral.common.types.StructType.of(Collections.singletonList(stringField("f")), true)))
-        : struct(bigintField("id"), stringField("p"));
     fixture.with(sparkView("reports", "facts_star", "SELECT * FROM tracking.facts", stored).build());
 
-    try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
-      assertEquals(expand(snapshot, "reports", "facts_star").rel.getRowType().getFieldNames(), storedNames,
-          description);
-    }
-    if (widen.equals("before p")) {
-      table.updateSchema().addColumn("new_data", Types.StringType.get()).moveBefore("new_data", "p").commit();
-    } else {
-      table.updateSchema().addColumn("new_data", Types.StringType.get()).commit();
+    if (equalWidthControl) {
+      List<String> storedNames = new ArrayList<>();
+      for (Types.NestedField column : table.schema().columns()) {
+        storedNames.add(column.name());
+      }
+      try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
+        assertEquals(expand(snapshot, "reports", "facts_star").rel.getRowType().getFieldNames(), storedNames,
+            description);
+      }
+      if (description.equals("void transform")) {
+        table.updateSchema().addColumn("new_data", Types.StringType.get()).moveBefore("new_data", "p").commit();
+      } else {
+        table.updateSchema().addColumn("new_data", Types.StringType.get()).commit();
+      }
     }
     try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
       assertOrdinaryArityMismatch(expectThrows(RuntimeException.class, () -> convertViewOnly(snapshot, "facts_star")),
-          "reports.facts_star", 3, 2);
+          "reports.facts_star", equalWidthControl ? 3 : 2, equalWidthControl ? 2 : 1);
     }
   }
 
