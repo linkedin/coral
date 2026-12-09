@@ -548,13 +548,14 @@ public class OpenHouseViewIntegrationTest {
         stringField(
             "name")), 5, 4 }, { "derived row", "SELECT * FROM (SELECT * FROM tracking.titled) d", idTitle, 3, 2 }, { "common table expression", "WITH c AS (SELECT * FROM tracking.titled) SELECT * FROM c", idTitle, 3, 2 }, { "mixed select items", "SELECT *, upper(title) AS shout FROM tracking.titled", struct(
                 bigintField("id"), stringField("title"), stringField(
-                    "shout")), 4, 3 }, { "distinct", "SELECT DISTINCT * FROM tracking.titled", idTitle, 3, 2 }, { "order and limit", "SELECT * FROM tracking.titled ORDER BY id LIMIT 1", idTitle, 3, 2 } };
+                    "shout")), 4, 3 }, { "distinct", "SELECT DISTINCT * FROM tracking.titled", idTitle, 3, 2 }, { "order and limit", "SELECT * FROM tracking.titled ORDER BY id LIMIT 1", idTitle, 3, 2 }, { "predicate subquery", "SELECT t.* FROM tracking.titled t WHERE t.id IN (SELECT label_id FROM lookup.labels)", idTitle, 3, 2 } };
   }
 
   /**
    * Stars that are not a sole direct star over one physical table keep the normal current-schema publication: they
    * publish positionally while the current width equals the stored width, and give the ordinary arity diagnostic once
-   * the (known unpartitioned, append-only) base widens. They are never mapped by the partition-suffix rule.
+   * the (known unpartitioned, append-only) base widens. They are never mapped by the partition-suffix rule. This
+   * includes a {@code t.*} whose filter holds a predicate subquery, which reads a second table.
    */
   @Test(dataProvider = "ineligibleStarShape")
   public void testIneligibleStarShapesKeepOrdinaryPublication(String description, String sql, StructType stored,
@@ -671,6 +672,54 @@ public class OpenHouseViewIntegrationTest {
       assertOrdinaryArityMismatch(expectThrows(RuntimeException.class, () -> convertViewOnly(snapshot, "facts_star")),
           "reports.facts_star", equalWidthControl ? 3 : 2, equalWidthControl ? 2 : 1);
     }
+  }
+
+  /**
+   * A wrapper that is not the physical table keeps the row and properties it exposes: Iceberg's snapshots metadata
+   * table forwards its table operations to the partitioned base, but its own row is the snapshots row with no
+   * properties. The snapshot captures that row (as the raw provider presents it), not the base's schema, {@code owner}
+   * property or partition sources, and a view selecting {@code snapshot_id} from it resolves to the two-part physical
+   * reference.
+   */
+  @Test
+  public void testMetadataTableWrapperKeepsItsOwnRowAndProperties() throws Exception {
+    org.apache.iceberg.Schema schema = schemaOf("id", "new_data", "p");
+    org.apache.iceberg.Table base = liveIcebergTable("tracking", "timeline_base", schema,
+        PartitionSpec.builderFor(schema).identity("p").build(), Collections.singletonMap("owner", "physical"));
+    org.apache.iceberg.Table snapshots = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(base,
+        org.apache.iceberg.MetadataTableType.SNAPSHOTS);
+    assertTrue(snapshots instanceof org.apache.iceberg.HasTableOperations,
+        "Fixture: the metadata table exposes the base's table operations");
+    provider.put("tracking", "timeline", new IcebergTable(snapshots));
+    fixture.with(sparkView("reports", "timeline_ids", "SELECT snapshot_id FROM tracking.timeline",
+        struct(bigintField("snapshot_id"))).build());
+    CoralTable raw = provider.getTable("tracking", "timeline");
+    List<String> wrapperRow = fieldNames((StructType) raw.getSchema());
+    assertEquals(wrapperRow,
+        Arrays.asList("committed_at", "snapshot_id", "parent_id", "operation", "manifest_list", "summary"),
+        "Fixture: the wrapper's own row");
+
+    try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
+      CoralTable captured = snapshot.getTable("tracking", "timeline");
+      assertEquals(fieldNames((StructType) captured.getSchema()), wrapperRow);
+      assertEquals(captured.properties(), raw.properties());
+      assertFalse(captured.properties().containsKey("owner"), "The base table's properties are not the wrapper's");
+
+      Resolution resolution = expand(snapshot, "reports", "timeline_ids");
+      assertEquals(resolution.rel.getRowType().getFieldNames(), Collections.singletonList("snapshot_id"));
+      assertEquals(trinoTableNames(resolution.trino), Collections.singletonList("tracking.timeline"),
+          resolution.trinoSql);
+      assertEquals(new ArrayList<>(lineage(provider).outputs(resolution.trino).entrySet()).toString(),
+          "[snapshot_id=tracking.timeline.snapshot_id]", resolution.trinoSql);
+    }
+  }
+
+  private static List<String> fieldNames(StructType struct) {
+    List<String> names = new ArrayList<>();
+    for (com.linkedin.coral.common.types.StructField structField : struct.getFields()) {
+      names.add(structField.getName());
+    }
+    return names;
   }
 
   /**
