@@ -6,6 +6,7 @@
 package com.linkedin.coral.trino.rel2trino;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -29,6 +30,7 @@ import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.PartitionSpec;
@@ -53,10 +55,14 @@ import com.linkedin.coral.trino.trino2rel.parsetree.TrinoParserDriver;
 
 import static org.testng.Assert.*;
 
+import coral.shading.io.trino.sql.tree.AliasedRelation;
+import coral.shading.io.trino.sql.tree.Cast;
 import coral.shading.io.trino.sql.tree.CoalesceExpression;
+import coral.shading.io.trino.sql.tree.ComparisonExpression;
 import coral.shading.io.trino.sql.tree.DereferenceExpression;
 import coral.shading.io.trino.sql.tree.FunctionCall;
 import coral.shading.io.trino.sql.tree.Identifier;
+import coral.shading.io.trino.sql.tree.JoinOn;
 import coral.shading.io.trino.sql.tree.Node;
 import coral.shading.io.trino.sql.tree.Query;
 import coral.shading.io.trino.sql.tree.QuerySpecification;
@@ -200,8 +206,8 @@ final class OpenHouseViewFixtures {
 
   /**
    * Physical tables {@code tracking.events(id, label, region)} and {@code lookup.labels(label_id, name)}. Decoys with
-   * the same shapes are {@code reports.events}, {@code default.events} and {@code default.child}; reading any of them
-   * from {@code reports.root} is a scoping bug.
+   * the same shapes are {@code reports.events}, {@code default.events}, {@code sub.events} and {@code default.child};
+   * reading any of them from {@code reports.root} is a scoping bug.
    *
    * <p>Views: {@code reports.root} (default database {@code reports}) reads unqualified {@code child} through a CTE
    * named {@code events}; {@code reports.child} records default database {@code tracking}, reads unqualified
@@ -216,6 +222,7 @@ final class OpenHouseViewFixtures {
                 Types.NestedField.optional(2, "name", Types.StringType.get()))));
     provider.put("reports", "events", icebergTable("reports", "events", eventsSchema()));
     provider.put("default", "events", icebergTable("default", "events", eventsSchema()));
+    provider.put("sub", "events", icebergTable("sub", "events", eventsSchema()));
     provider.put("default", "child",
         icebergTable("default", "child",
             new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
@@ -312,17 +319,25 @@ final class OpenHouseViewFixtures {
     return rels;
   }
 
-  /** Every join in the plan as {@code TYPE: origins of its condition's input references}. */
+  /**
+   * Every join in the plan as {@code TYPE origins = origins}: its condition must be one binary equality of two column
+   * references (operands sorted), so a different comparison or a constant condition cannot match.
+   */
   static List<String> joins(RelNode rel) {
     List<String> joins = new ArrayList<>();
     for (RelNode node : allRels(rel)) {
       if (node instanceof Join) {
         Join join = (Join) node;
-        Set<String> keys = new TreeSet<>();
-        for (RexInputRef ref : inputRefs(join.getCondition())) {
-          keys.addAll(columnOrigins(join, ref.getIndex()));
+        RexNode condition = join.getCondition();
+        assertTrue(condition.getKind() == SqlKind.EQUALS && ((RexCall) condition).getOperands().size() == 2,
+            "Expected one equality join condition: " + condition);
+        List<String> keys = new ArrayList<>();
+        for (RexNode operand : ((RexCall) condition).getOperands()) {
+          assertTrue(operand instanceof RexInputRef, "Expected a column reference: " + condition);
+          keys.add(columnOrigins(join, ((RexInputRef) operand).getIndex()).toString());
         }
-        joins.add(join.getJoinType() + ": " + keys);
+        Collections.sort(keys);
+        joins.add(join.getJoinType() + " " + keys.get(0) + " = " + keys.get(1));
       }
     }
     return joins;
@@ -351,18 +366,6 @@ final class OpenHouseViewFixtures {
     }
     Collections.sort(conjuncts);
     return conjuncts;
-  }
-
-  private static List<RexInputRef> inputRefs(RexNode node) {
-    List<RexInputRef> refs = new ArrayList<>();
-    if (node instanceof RexInputRef) {
-      refs.add((RexInputRef) node);
-    } else if (node instanceof RexCall) {
-      for (RexNode operand : ((RexCall) node).getOperands()) {
-        refs.addAll(inputRefs(operand));
-      }
-    }
-    return refs;
   }
 
   static List<SqlTypeName> relTypes(RelNode rel) {
@@ -432,13 +435,77 @@ final class OpenHouseViewFixtures {
     return names;
   }
 
-  /** The join type of the single Trino join and the tables on its left and right. */
+  /**
+   * The single Trino join as {@code TYPE left right ON a = b}: each side must be one aliased physical table, and the
+   * criterion one {@code =} of two {@code alias.column} references, rendered as {@code db.table.column} (sorted).
+   */
   static String trinoJoin(Statement statement) {
     List<coral.shading.io.trino.sql.tree.Join> joins =
         nodesOfType(statement, coral.shading.io.trino.sql.tree.Join.class);
     assertEquals(joins.size(), 1, statement.toString());
     coral.shading.io.trino.sql.tree.Join join = joins.get(0);
-    return join.getType() + " " + trinoTableNames(join.getLeft()) + " " + trinoTableNames(join.getRight());
+    Map<String, String> aliases = new HashMap<>();
+    aliases.putAll(aliasedTable(join.getLeft()));
+    aliases.putAll(aliasedTable(join.getRight()));
+    assertTrue(join.getCriteria().isPresent() && join.getCriteria().get() instanceof JoinOn, "Expected JOIN ON");
+    Node criterion = ((JoinOn) join.getCriteria().get()).getExpression();
+    assertTrue(
+        criterion instanceof ComparisonExpression
+            && ((ComparisonExpression) criterion).getOperator() == ComparisonExpression.Operator.EQUAL,
+        "Expected one equality: " + criterion);
+    List<String> keys = new ArrayList<>();
+    for (Node operand : Arrays.asList(((ComparisonExpression) criterion).getLeft(),
+        ((ComparisonExpression) criterion).getRight())) {
+      assertTrue(
+          operand instanceof DereferenceExpression && ((DereferenceExpression) operand).getBase() instanceof Identifier,
+          "Expected alias.column: " + operand);
+      DereferenceExpression reference = (DereferenceExpression) operand;
+      String table = aliases.get(((Identifier) reference.getBase()).getValue());
+      assertNotNull(table, "Unknown join alias in " + criterion);
+      keys.add(table + "." + reference.getField().getValue());
+    }
+    Collections.sort(keys);
+    return join.getType() + " " + trinoTableNames(join.getLeft()) + " " + trinoTableNames(join.getRight()) + " ON "
+        + keys.get(0) + " = " + keys.get(1);
+  }
+
+  private static Map<String, String> aliasedTable(Node relation) {
+    assertTrue(relation instanceof AliasedRelation && ((AliasedRelation) relation).getRelation() instanceof Table,
+        "Expected an aliased physical table: " + relation);
+    AliasedRelation aliased = (AliasedRelation) relation;
+    return Collections.singletonMap(aliased.getAlias().getValue(),
+        String.join(".", ((Table) aliased.getRelation()).getName().getParts()));
+  }
+
+  /**
+   * Every {@code concat} call of the Trino SQL with its arguments: a column as its name and a cast as
+   * {@code cast(column as type)} with the type's length dropped, for example {@code concat(label, cast(id as varchar))}.
+   */
+  static List<String> trinoConcatCalls(Statement statement) {
+    List<String> calls = new ArrayList<>();
+    for (FunctionCall call : nodesOfType(statement, FunctionCall.class)) {
+      if (call.getName().toString().equalsIgnoreCase("concat")) {
+        List<String> arguments = new ArrayList<>();
+        for (Node argument : call.getArguments()) {
+          arguments.add(columnOrCast(argument));
+        }
+        calls.add("concat(" + String.join(", ", arguments) + ")");
+      }
+    }
+    return calls;
+  }
+
+  private static String columnOrCast(Node expression) {
+    if (expression instanceof DereferenceExpression) {
+      return ((DereferenceExpression) expression).getField().getValue();
+    }
+    if (expression instanceof Identifier) {
+      return ((Identifier) expression).getValue();
+    }
+    assertTrue(expression instanceof Cast, "Unsupported concat argument " + expression);
+    Cast cast = (Cast) expression;
+    return "cast(" + columnOrCast(cast.getExpression()) + " as "
+        + cast.getType().toString().toLowerCase(Locale.ROOT).replaceAll("\\(.*\\)", "") + ")";
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -460,18 +527,6 @@ final class OpenHouseViewFixtures {
       fields.put(field.name(), field.schema());
     }
     return fields;
-  }
-
-  static Schema.Type avroNonNullType(Schema.Field field) {
-    Schema schema = field.schema();
-    if (schema.getType() == Schema.Type.UNION) {
-      for (Schema branch : schema.getTypes()) {
-        if (branch.getType() != Schema.Type.NULL) {
-          return branch.getType();
-        }
-      }
-    }
-    return schema.getType();
   }
 
   /** Names, order, types and nullability of the top-level fields; not record name or namespace. */
@@ -516,18 +571,14 @@ final class OpenHouseViewFixtures {
     return messages.toString();
   }
 
-  /** Some single message of the cause chain contains every given text, case-insensitively. */
-  static void assertOneMessageMentions(Throwable throwable, String... texts) {
+  /** Whether one message of the cause chain matches {@code regex} (class names never count). */
+  static boolean anyMessageMatches(Throwable throwable, String regex) {
+    java.util.regex.Pattern pattern = java.util.regex.Pattern.compile(regex);
     for (Throwable t : causeChain(throwable)) {
-      String message = String.valueOf(t.getMessage()).toLowerCase(Locale.ROOT);
-      boolean all = true;
-      for (String text : texts) {
-        all &= message.contains(text.toLowerCase(Locale.ROOT));
-      }
-      if (all) {
-        return;
+      if (t.getMessage() != null && pattern.matcher(t.getMessage()).find()) {
+        return true;
       }
     }
-    fail("Expected one message naming " + java.util.Arrays.toString(texts) + " but was:\n" + chainMessages(throwable));
+    return false;
   }
 }

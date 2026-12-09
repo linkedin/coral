@@ -7,7 +7,9 @@ package com.linkedin.coral.trino.rel2trino;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -43,6 +45,10 @@ public class OpenHouseViewIntegrationTest {
     provider = standardProvider();
   }
 
+  private static Schema optional(Schema.Type type) {
+    return Schema.createUnion(Schema.create(Schema.Type.NULL), Schema.create(type));
+  }
+
   private static Set<String> origins(String... columns) {
     return new TreeSet<>(Arrays.asList(columns));
   }
@@ -61,19 +67,22 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(outputOrigins(resolution.rel), Arrays.asList(origins("tracking.events.id"),
         origins("tracking.events.id", "tracking.events.label"), origins("lookup.labels.name")));
     assertEquals(joins(resolution.rel),
-        Collections.singletonList("LEFT: [lookup.labels.label_id, tracking.events.id]"));
+        Collections.singletonList("LEFT [lookup.labels.label_id] = [tracking.events.id]"));
     assertEquals(filterConjuncts(resolution.rel),
         Arrays.asList("[tracking.events.id] > 10", "[tracking.events.region] = us"));
 
     // Trino: exact two-part physical names only, the left join, and the published output names.
     assertEquals(trinoTableNames(resolution.trino), Arrays.asList("lookup.labels", "tracking.events"),
         resolution.trinoSql);
-    assertEquals(trinoJoin(resolution.trino), "LEFT [tracking.events] [lookup.labels]", resolution.trinoSql);
+    assertEquals(trinoJoin(resolution.trino),
+        "LEFT [tracking.events] [lookup.labels] ON lookup.labels.label_id = tracking.events.id", resolution.trinoSql);
     assertEquals(topLevelOutputNames(resolution.trino), Arrays.asList("id", "tag", "label_name"), resolution.trinoSql);
-    // Existing functions without per-view registration: nvl lowers to coalesce and concat stays.
+    // Existing functions without per-view registration: nvl lowers to coalesce, and concat keeps the existing cast of
+    // its numeric operand to varchar.
     Set<String> functions = trinoFunctionNames(resolution.trino);
-    assertTrue(functions.contains("concat") && functions.contains("coalesce") && !functions.contains("nvl"),
-        functions + "\n" + resolution.trinoSql);
+    assertTrue(functions.contains("coalesce") && !functions.contains("nvl"), functions + "\n" + resolution.trinoSql);
+    assertEquals(trinoConcatCalls(resolution.trino), Collections.singletonList("concat(label, cast(id as varchar))"),
+        resolution.trinoSql);
   }
 
   @Test
@@ -81,18 +90,22 @@ public class OpenHouseViewIntegrationTest {
     Resolution resolution = resolve(provider, "reports", "root");
     Schema named = ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", "root");
 
-    assertEquals(avroFieldNames(resolution.avro), Arrays.asList("id", "tag", "label_name"));
-    assertEquals(avroNonNullType(resolution.avro.getField("id")), Schema.Type.LONG);
-    assertEquals(avroNonNullType(resolution.avro.getField("tag")), Schema.Type.STRING);
-    assertEquals(avroNonNullType(resolution.avro.getField("label_name")), Schema.Type.STRING);
+    // Each field is exactly an optional (null-first) union of its type: not required, no extra branches.
+    Map<String, Schema> expected = new LinkedHashMap<>();
+    expected.put("id", optional(Schema.Type.LONG));
+    expected.put("tag", optional(Schema.Type.STRING));
+    expected.put("label_name", optional(Schema.Type.STRING));
+    assertEquals(avroFieldSchemas(resolution.avro), expected);
     assertSameAvroFieldLists(resolution.avro, named);
   }
 
   /**
-   * Each definition uses its own recorded database, and leaving a definition restores the previous scope. The parent
-   * {@code reports.after_child} lists its child (recorded database {@code tracking}) before its own unqualified
-   * {@code events}, which is {@code reports.events}. On the same converter instance, ordinary SQL outside any view still
-   * resolves unqualified names in {@code default}, after both a successful and a failed native expansion.
+   * Each definition uses its own recorded database: the parent {@code reports.after_child} reads its own unqualified
+   * {@code events} as {@code reports.events} while its child (recorded database {@code tracking}) reads
+   * {@code tracking.events}. On the same converter instance, ordinary SQL outside any view still resolves unqualified
+   * names in {@code default} after both a successful and a failed native expansion (outer cleanup). Calcite validates
+   * the whole parent before converting the child, so this does not observe restoring the parent's scope after an inner
+   * definition; that is reviewed structurally.
    */
   @Test
   public void testDefaultDatabaseScopeIsPerViewAndRestored() throws Exception {
@@ -126,8 +139,11 @@ public class OpenHouseViewIntegrationTest {
   }
 
   /**
-   * An unqualified reference needs a usable recorded default database: it must not fall back to the containing
-   * view's database ({@code reports.events}), Hive's {@code default.events}, or a flattened multi-level namespace.
+   * An unqualified reference needs a usable recorded default database: it must not fall back to the containing view's
+   * database ({@code reports.events}), Hive's {@code default.events}, or either level of the multi-level namespace
+   * {@code [reports, sub]} ({@code reports.events}, {@code sub.events}); all of them exist. The failure is the ordinary
+   * missing-relation error for {@code events}. A fully qualified view with the same namespace resolves on the same
+   * provider ({@link #testFullyQualifiedReferencesNeedNoDefaultDatabase}).
    */
   @Test(dataProvider = "unusableDefaultDatabase")
   public void testUnqualifiedReferenceWithoutUsableDefaultDatabaseFails(String description,
@@ -143,7 +159,8 @@ public class OpenHouseViewIntegrationTest {
     resolve(provider, "reports", "root");
     RuntimeException failure = expectThrows(RuntimeException.class,
         () -> new HiveToRelConverter(provider).convertView("reports", "no_default"));
-    assertOneMessageMentions(failure, "events");
+    assertTrue(anyMessageMatches(failure, "(?i)^(?!.*\\bselect\\b).*'events'.*\\bnot found\\b"),
+        "Expected the missing-relation reason for 'events':\n" + chainMessages(failure));
   }
 
   @Test
@@ -204,10 +221,31 @@ public class OpenHouseViewIntegrationTest {
 
     RuntimeException arity =
         expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "too_wide"));
-    assertOneMessageMentions(arity, "reports.too_wide", "2", "1");
+    assertArityReason(arity, "reports.too_wide", 2, 1);
+    // Self-check: the same numbers in reversed roles are not the reason.
+    expectThrows(AssertionError.class,
+        () -> assertArityReason(
+            new IllegalStateException("The view reports.too_wide outputs 1 columns but its stored schema has 2"),
+            "reports.too_wide", 2, 1));
   }
 
-  /** Only Spark-authored SQL is parsed; another recorded dialect fails clearly, naming the view and its dialect. */
+  /**
+   * One message names the view and ties the visible count to the query output and the stored count to the stored
+   * schema.
+   */
+  private static void assertArityReason(Throwable failure, String view, int visible, int stored) {
+    String storedRole = "(?:\\bstored\\s+(?:schema|columns?|fields?)\\D{0,20}?\\b" + stored + "\\b|\\b" + stored
+        + "\\s+stored\\s+(?:columns?|fields?)\\b)";
+    String visibleRole = "(?:\\b(?:outputs?|has|produces?|returns?)\\D{0,12}?\\b" + visible
+        + "\\s+(?:visible\\s+|output\\s+|query\\s+)?(?:columns?|fields?)\\b|\\b(?:visible|output)\\s+"
+        + "(?:width|arity|count|columns?)\\D{0,12}?\\b" + visible + "\\b)";
+    String quotedView = java.util.regex.Pattern.quote(view);
+    assertTrue(
+        anyMessageMatches(failure, "(?is)^(?=.*" + quotedView + ")(?=.*" + storedRole + ")(?=.*" + visibleRole + ")"),
+        "Expected the arity reason (" + visible + " visible, " + stored + " stored):\n" + chainMessages(failure));
+  }
+
+  /** Only Spark-authored SQL is parsed; another recorded dialect fails with an unsupported-dialect reason. */
   @Test
   public void testNonSparkDialectFailsClearly() throws Exception {
     provider.put("reports", "other_dialect",
@@ -216,6 +254,10 @@ public class OpenHouseViewIntegrationTest {
 
     RuntimeException failure = expectThrows(RuntimeException.class,
         () -> new HiveToRelConverter(provider).convertView("reports", "other_dialect"));
-    assertOneMessageMentions(failure, "reports.other_dialect", "trino");
+    assertTrue(
+        anyMessageMatches(failure,
+            "(?is)^(?=.*reports\\.other_dialect)(?=.*\\btrino\\b)(?=.*\\bdialect\\b)"
+                + "(?=.*\\b(?:unsupported|not supported|only|cannot)\\b)"),
+        "Expected an unsupported-dialect reason naming the view and dialect:\n" + chainMessages(failure));
   }
 }
