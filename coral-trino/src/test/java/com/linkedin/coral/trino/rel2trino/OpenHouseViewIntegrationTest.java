@@ -714,6 +714,55 @@ public class OpenHouseViewIntegrationTest {
     }
   }
 
+  /**
+   * A Coral-side {@link IcebergTable} subclass that exposes its own row and properties and declines to hand out its raw
+   * Iceberg table is captured from what it exposes, without asking for the raw handle, exactly as the raw provider
+   * resolves it: a view selecting its column resolves to the two-part physical reference.
+   */
+  @Test
+  public void testNonStockIcebergWrapperIsCapturedFromItsExposedRow() throws Exception {
+    java.util.concurrent.atomic.AtomicInteger rawAccess = new java.util.concurrent.atomic.AtomicInteger();
+    org.apache.iceberg.Table hidden = liveIcebergTable("tracking", "opaque_hidden", schemaOf("id", "other"),
+        Collections.singletonMap("owner", "hidden"));
+    StructType exposed = struct(stringField("p"));
+    provider.put("tracking", "opaque", new IcebergTable(hidden) {
+      @Override
+      public String name() {
+        return "tracking.opaque";
+      }
+
+      @Override
+      public Map<String, String> properties() {
+        return Collections.singletonMap("owner", "wrapper");
+      }
+
+      @Override
+      public com.linkedin.coral.common.types.CoralDataType getSchema() {
+        return exposed;
+      }
+
+      @Override
+      @SuppressWarnings("deprecation")
+      public org.apache.iceberg.Table getIcebergTable() {
+        rawAccess.incrementAndGet();
+        throw new UnsupportedOperationException("wrapper does not expose its raw table handle");
+      }
+    });
+    fixture.with(sparkView("reports", "opaque_p", "SELECT p FROM tracking.opaque", struct(stringField("p"))).build());
+
+    try (CoralCatalogSnapshot snapshot = CoralCatalogSnapshot.open(provider)) {
+      CoralTable captured = snapshot.getTable("tracking", "opaque");
+      assertEquals(fieldNames((StructType) captured.getSchema()), Collections.singletonList("p"));
+      assertEquals(captured.properties(), Collections.singletonMap("owner", "wrapper"));
+      Resolution resolution = expand(snapshot, "reports", "opaque_p");
+      assertEquals(trinoTableNames(resolution.trino), Collections.singletonList("tracking.opaque"),
+          resolution.trinoSql);
+      assertEquals(new ArrayList<>(lineage(provider).outputs(resolution.trino).entrySet()).toString(),
+          "[p=tracking.opaque.p]", resolution.trinoSql);
+    }
+    assertEquals(rawAccess.get(), 0, "The raw table handle must not be requested");
+  }
+
   private static List<String> fieldNames(StructType struct) {
     List<String> names = new ArrayList<>();
     for (com.linkedin.coral.common.types.StructField structField : struct.getFields()) {
