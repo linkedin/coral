@@ -13,7 +13,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.TreeSet;
 
-import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.types.Types;
@@ -32,9 +32,11 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * live Iceberg {@link org.apache.iceberg.Table}, so later in-place changes to the live table (or to its property map)
  * are never observable through it.
  *
- * <p>On the supported wrapped {@link HasTableOperations} path (an Iceberg {@code BaseTable}) all three come from one
- * immutable {@link TableMetadata} generation, read once, so a commit that lands during capture cannot mix
- * generations. Other table wrappers keep the ordinary schema and property capture and have no partition facts.
+ * <p>On the supported path, a plain Iceberg {@link BaseTable} wrapped by an unmodified {@link IcebergTable}, all three
+ * come from one immutable {@link TableMetadata} generation, read once, so a commit that lands during capture cannot
+ * mix generations. Every other wrapper (a subclass, or a metadata table that merely implements
+ * {@code HasTableOperations}) keeps the ordinary capture of the schema and properties it exposes and has no
+ * partition facts.
  */
 public final class CapturedIcebergTable implements CoralTable {
 
@@ -56,9 +58,12 @@ public final class CapturedIcebergTable implements CoralTable {
   static CapturedIcebergTable capture(IcebergTable table) {
     checkNotNull(table, "table cannot be null");
     org.apache.iceberg.Table iceberg = table.getIcebergTable();
-    if (iceberg instanceof HasTableOperations) {
+    // Only the stock physical table, loaded as a plain BaseTable and wrapped without overriding the Coral schema or
+    // property contract, exposes its unmodified metadata row. Other wrappers (including metadata tables, which also
+    // implement HasTableOperations over their base table's operations) present their own row and properties.
+    if (table.getClass() == IcebergTable.class && iceberg != null && iceberg.getClass() == BaseTable.class) {
       // One metadata object supplies the schema, the properties and the partition sources.
-      TableMetadata metadata = ((HasTableOperations) iceberg).operations().current();
+      TableMetadata metadata = ((BaseTable) iceberg).operations().current();
       return new CapturedIcebergTable(table.name(), detachedProperties(metadata.properties()),
           DetachedTypes.copy(IcebergToCoralTypeConverter.convert(metadata.schema())), partitionSources(metadata));
     }

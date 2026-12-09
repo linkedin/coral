@@ -18,6 +18,9 @@ import org.apache.calcite.rel.RelCollation;
 import org.apache.calcite.rel.RelCollations;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelRoot;
+import org.apache.calcite.rel.core.Filter;
+import org.apache.calcite.rel.core.Project;
+import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.core.Uncollect;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.logical.LogicalValues;
@@ -26,6 +29,7 @@ import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.schema.Table;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlExplainFormat;
@@ -199,8 +203,8 @@ class HiveSqlToRelConverter extends SqlToRelConverter {
    *
    * <p>It relies on a stable partition-source suffix: the stored output is the first {@code N - k} nonpartition
    * fields of the current row followed by the {@code k} partition-source fields, which must be the last {@code k}
-   * fields of the current schema in schema order. The facts must be known (never inferred from absence), the visible
-   * star must be the identity over the full row of the bound physical table, and {@code N >= k}. The partition
+   * fields of the current schema in schema order. The facts must be known (never inferred from absence), the converted
+   * plan must be the full row of the bound physical table (see {@link #isFullWidthScanPath}), and {@code N >= k}. The partition
    * sources are located by their captured schema ordinals, never by name.
    */
   private int[] directStarOrdinals(DirectStar candidate, SqlNode validated, RelRoot converted, int stored) {
@@ -228,11 +232,10 @@ class HiveSqlToRelConverter extends SqlToRelConverter {
     if (partitionSources == null || converted.fields.size() != width || stored < k) {
       return null;
     }
-    // The visible star is the identity over the full bound row.
-    for (int i = 0; i < width; i++) {
-      if (converted.fields.get(i).left != i) {
-        return null;
-      }
+    // The converted plan itself must be the full bound row: an identity projection over at most one plain filter
+    // over one scan of the same resolved relation. RelRoot.fields only restates the validated width.
+    if (!isFullWidthScanPath(converted.rel, validatorTable.getQualifiedName(), width)) {
+      return null;
     }
     // The partition sources are exactly the last k columns of the current schema, in schema order.
     for (int i = 0; i < k; i++) {
@@ -249,6 +252,34 @@ class HiveSqlToRelConverter extends SqlToRelConverter {
       sources[nonPartition + i] = converted.fields.get(partitionSources.get(i)).left;
     }
     return sources;
+  }
+
+  /**
+   * Whether {@code rel} is at most one {@code Project} that is the identity over its input, over at most one
+   * row-preserving {@code Filter} without a sub-query, over a {@code TableScan} of the relation with the given
+   * qualified path and width. The scan and the validated namespace may hold different adapter instances of the same
+   * captured relation, so the path, not object identity, is compared.
+   */
+  private static boolean isFullWidthScanPath(RelNode rel, List<String> qualifiedName, int width) {
+    RelNode node = rel;
+    if (node instanceof Project) {
+      Project project = (Project) node;
+      if (!project.getVariablesSet().isEmpty()
+          || !RexUtil.isIdentity(project.getProjects(), project.getInput().getRowType())) {
+        return false;
+      }
+      node = project.getInput();
+    }
+    if (node instanceof Filter) {
+      Filter filter = (Filter) node;
+      if (!filter.getVariablesSet().isEmpty() || RexUtil.SubQueryFinder.containsSubQuery(filter)) {
+        return false;
+      }
+      node = filter.getInput();
+    }
+    return node instanceof TableScan && node.getRowType().getFieldCount() == width
+        && rel.getRowType().getFieldCount() == width
+        && ((TableScan) node).getTable().getQualifiedName().equals(qualifiedName);
   }
 
   /** Projects {@code sources} of the converted query under the stored names; no projection if it is already that. */
