@@ -1,0 +1,221 @@
+/**
+ * Copyright 2026 LinkedIn Corporation. All rights reserved.
+ * Licensed under the BSD-2 Clause license.
+ * See LICENSE in the project root for license information.
+ */
+package com.linkedin.coral.trino.rel2trino;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
+
+import org.apache.avro.Schema;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.sql.type.SqlTypeName;
+import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
+import org.testng.annotations.Test;
+
+import com.linkedin.coral.common.catalog.CoralView;
+import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
+import com.linkedin.coral.schema.avro.ViewToAvroSchemaConverter;
+
+import static com.linkedin.coral.trino.rel2trino.OpenHouseViewFixtures.*;
+import static org.testng.Assert.*;
+
+
+/**
+ * Resolving OpenHouse (OH) Spark-authored native views ({@link CoralView}) supplied by an ordinary
+ * {@link com.linkedin.coral.common.catalog.CoralCatalog} through Coral's existing Hive/Spark-to-Rel, Rel-to-Trino and
+ * Rel-to-Avro pipeline. Every case uses public seams only: {@link HiveToRelConverter#convertView},
+ * {@link HiveToRelConverter#convertSql}, {@link RelToTrinoConverter#convert},
+ * {@link com.linkedin.coral.schema.avro.RelToAvroSchemaConverter#convert} and
+ * {@link ViewToAvroSchemaConverter#toAvroSchema(String, String)}; emitted Trino SQL is parsed, not string-matched.
+ */
+public class OpenHouseViewIntegrationTest {
+
+  private FixtureCatalog provider;
+
+  @BeforeMethod
+  public void setUp() {
+    provider = standardProvider();
+  }
+
+  private static Set<String> origins(String... columns) {
+    return new TreeSet<>(Arrays.asList(columns));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Root and nested native views, each in its own recorded default database
+  // ---------------------------------------------------------------------------------------------
+
+  @Test
+  public void testNestedViewsResolveToBaseTablesWithPerViewDatabaseScope() throws Exception {
+    Resolution resolution = resolve(provider, "reports", "root");
+
+    // Plan: only the real physical inputs, no views and no decoys from the owner's or the default database.
+    assertEquals(scannedTables(resolution.rel), Arrays.asList("lookup.labels", "tracking.events"));
+    assertEquals(resolution.rel.getRowType().getFieldNames(), Arrays.asList("id", "tag", "label_name"));
+    assertEquals(outputOrigins(resolution.rel), Arrays.asList(origins("tracking.events.id"),
+        origins("tracking.events.id", "tracking.events.label"), origins("lookup.labels.name")));
+    assertEquals(joins(resolution.rel),
+        Collections.singletonList("LEFT: [lookup.labels.label_id, tracking.events.id]"));
+    assertEquals(filterConjuncts(resolution.rel),
+        Arrays.asList("[tracking.events.id] > 10", "[tracking.events.region] = us"));
+
+    // Trino: exact two-part physical names only, the left join, and the published output names.
+    assertEquals(trinoTableNames(resolution.trino), Arrays.asList("lookup.labels", "tracking.events"),
+        resolution.trinoSql);
+    assertEquals(trinoJoin(resolution.trino), "LEFT [tracking.events] [lookup.labels]", resolution.trinoSql);
+    assertEquals(topLevelOutputNames(resolution.trino), Arrays.asList("id", "tag", "label_name"), resolution.trinoSql);
+    // Existing functions without per-view registration: nvl lowers to coalesce and concat stays.
+    Set<String> functions = trinoFunctionNames(resolution.trino);
+    assertTrue(functions.contains("concat") && functions.contains("coalesce") && !functions.contains("nvl"),
+        functions + "\n" + resolution.trinoSql);
+  }
+
+  @Test
+  public void testAvroFromExpandedPlanMatchesNamedViewSchema() throws Exception {
+    Resolution resolution = resolve(provider, "reports", "root");
+    Schema named = ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", "root");
+
+    assertEquals(avroFieldNames(resolution.avro), Arrays.asList("id", "tag", "label_name"));
+    assertEquals(avroNonNullType(resolution.avro.getField("id")), Schema.Type.LONG);
+    assertEquals(avroNonNullType(resolution.avro.getField("tag")), Schema.Type.STRING);
+    assertEquals(avroNonNullType(resolution.avro.getField("label_name")), Schema.Type.STRING);
+    assertSameAvroFieldLists(resolution.avro, named);
+  }
+
+  /**
+   * Each definition uses its own recorded database, and leaving a definition restores the previous scope. The parent
+   * {@code reports.after_child} lists its child (recorded database {@code tracking}) before its own unqualified
+   * {@code events}, which is {@code reports.events}. On the same converter instance, ordinary SQL outside any view still
+   * resolves unqualified names in {@code default}, after both a successful and a failed native expansion.
+   */
+  @Test
+  public void testDefaultDatabaseScopeIsPerViewAndRestored() throws Exception {
+    provider.put("reports", "after_child",
+        sparkView("reports", "after_child",
+            "SELECT c.id, c.label_name, e.region FROM child c JOIN events e ON c.id = e.id",
+            struct(bigintField("id"), stringField("label_name"), stringField("region"))).build());
+    provider.put("reports", "no_default", CoralView.builder("reports", "no_default").sql("SELECT id FROM events")
+        .dialect("spark").schema(struct(bigintField("id"))).build());
+    HiveToRelConverter converter = new HiveToRelConverter(provider);
+
+    RelNode parent = converter.convertView("reports", "after_child");
+    assertEquals(scannedTables(parent), Arrays.asList("lookup.labels", "reports.events", "tracking.events"));
+    assertEquals(outputOrigins(parent),
+        Arrays.asList(origins("tracking.events.id"), origins("lookup.labels.name"), origins("reports.events.region")));
+    assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
+        Collections.singletonList("default.events"));
+
+    expectThrows(RuntimeException.class, () -> converter.convertView("reports", "no_default"));
+    assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
+        Collections.singletonList("default.events"));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Recorded default databases
+  // ---------------------------------------------------------------------------------------------
+
+  @DataProvider(name = "unusableDefaultDatabase")
+  public Object[][] unusableDefaultDatabase() {
+    return new Object[][] { { "absent", null }, { "multi-level", Arrays.asList("reports", "sub") } };
+  }
+
+  /**
+   * An unqualified reference needs a usable recorded default database: it must not fall back to the containing
+   * view's database ({@code reports.events}), Hive's {@code default.events}, or a flattened multi-level namespace.
+   */
+  @Test(dataProvider = "unusableDefaultDatabase")
+  public void testUnqualifiedReferenceWithoutUsableDefaultDatabaseFails(String description,
+      List<String> defaultNamespace) throws Exception {
+    CoralView.Builder view = CoralView.builder("reports", "no_default").sql("SELECT id FROM events").dialect("spark")
+        .schema(struct(bigintField("id")));
+    if (defaultNamespace != null) {
+      view.defaultNamespace(defaultNamespace);
+    }
+    provider.put("reports", "no_default", view.build());
+
+    // Control: views with usable defaults resolve with the same provider.
+    resolve(provider, "reports", "root");
+    RuntimeException failure = expectThrows(RuntimeException.class,
+        () -> new HiveToRelConverter(provider).convertView("reports", "no_default"));
+    assertOneMessageMentions(failure, "events");
+  }
+
+  @Test
+  public void testFullyQualifiedReferencesNeedNoDefaultDatabase() throws Exception {
+    provider.put("reports", "qualified",
+        CoralView.builder("reports", "qualified").sql("SELECT id, label FROM tracking.events").dialect("spark")
+            .schema(struct(bigintField("id"), stringField("label"))).defaultNamespace(Arrays.asList("reports", "sub"))
+            .build());
+
+    Resolution resolution = resolve(provider, "reports", "qualified");
+    assertEquals(scannedTables(resolution.rel), Collections.singletonList("tracking.events"));
+    assertEquals(trinoTableNames(resolution.trino), Collections.singletonList("tracking.events"));
+    assertEquals(avroFieldNames(resolution.avro), Arrays.asList("id", "label"));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Published column names and supported dialect
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * The stored (DDL alias) names are published by position over the computed outputs, at the root and when a named
+   * parent reads the child by those stored names; the plan, Trino and same-plan Avro agree. A query whose visible
+   * output count differs from the stored schema fails with the ordinary arity error naming the view and both counts.
+   */
+  @Test
+  public void testNonStarViewPublishesStoredNamesByPosition() throws Exception {
+    // Mixed-case stored names differ from the Spark label and Calcite's generated alias of upper(label).
+    provider
+        .put("reports", "renamed",
+            sparkView("reports", "renamed", "SELECT id, upper(label) FROM tracking.events",
+                struct(bigintField("userId"), stringField("Label_Upper"))).build())
+        .put("reports", "renamed_parent",
+            sparkView("reports", "renamed_parent", "SELECT Label_Upper, userId FROM renamed",
+                struct(stringField("Label_Upper"), bigintField("userId"))).build())
+        .put("reports", "too_wide",
+            sparkView("reports", "too_wide", "SELECT id, label FROM tracking.events", struct(bigintField("id")))
+                .build());
+
+    Resolution renamed = resolve(provider, "reports", "renamed");
+    assertEquals(renamed.rel.getRowType().getFieldNames(), Arrays.asList("userId", "Label_Upper"));
+    assertEquals(relTypes(renamed.rel), Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.VARCHAR));
+    assertEquals(outputOrigins(renamed.rel),
+        Arrays.asList(origins("tracking.events.id"), origins("tracking.events.label")));
+    assertEquals(topLevelOutputNames(renamed.trino), Arrays.asList("userId", "Label_Upper"), renamed.trinoSql);
+    assertEquals(avroFieldNames(renamed.avro), Arrays.asList("userId", "Label_Upper"));
+    assertSameAvroFieldLists(renamed.avro,
+        ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", "renamed"));
+
+    Resolution parent = resolve(provider, "reports", "renamed_parent");
+    assertEquals(parent.rel.getRowType().getFieldNames(), Arrays.asList("Label_Upper", "userId"));
+    assertEquals(relTypes(parent.rel), Arrays.asList(SqlTypeName.VARCHAR, SqlTypeName.BIGINT));
+    assertEquals(outputOrigins(parent.rel),
+        Arrays.asList(origins("tracking.events.label"), origins("tracking.events.id")));
+    assertEquals(topLevelOutputNames(parent.trino), Arrays.asList("Label_Upper", "userId"), parent.trinoSql);
+    assertEquals(avroFieldNames(parent.avro), Arrays.asList("Label_Upper", "userId"));
+    assertSameAvroFieldLists(parent.avro,
+        ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", "renamed_parent"));
+
+    RuntimeException arity =
+        expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "too_wide"));
+    assertOneMessageMentions(arity, "reports.too_wide", "2", "1");
+  }
+
+  /** Only Spark-authored SQL is parsed; another recorded dialect fails clearly, naming the view and its dialect. */
+  @Test
+  public void testNonSparkDialectFailsClearly() throws Exception {
+    provider.put("reports", "other_dialect",
+        CoralView.builder("reports", "other_dialect").sql("SELECT id FROM tracking.events").dialect("trino")
+            .schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("reports")).build());
+
+    RuntimeException failure = expectThrows(RuntimeException.class,
+        () -> new HiveToRelConverter(provider).convertView("reports", "other_dialect"));
+    assertOneMessageMentions(failure, "reports.other_dialect", "trino");
+  }
+}
