@@ -14,4 +14,36 @@ dependencies {
   testImplementation deps.'hadoop'.'hadoop-mapreduce-client-common'
   testImplementation deps.'kryo'
   testImplementation deps.'jetbrains'
+  // OpenHouse view integration tests infer Avro schemas from the same expanded plan
+  testImplementation project(':coral-schema')
+}
+
+// Coral-Schema uses Avro 1.11.4; enforce it on the test classpaths only, as Coral-Spark does globally
+configurations.matching { it.name.startsWith('test') }.all {
+  resolutionStrategy {
+    force 'org.apache.avro:avro:1.11.4'
+  }
+}
+
+def openHouseViewSoakTestClass = '**/OpenHouseViewResolutionSoakTest.class'
+
+test {
+  // The soak test runs only through the dedicated, isolated openHouseViewSoakTest task
+  exclude openHouseViewSoakTestClass
+}
+
+tasks.register('openHouseViewSoakTest', Test) {
+  description = 'Opt-in OpenHouse view resolution soak test in a fresh, single-fork TestNG JVM.'
+  group = 'verification'
+  testClassesDirs = sourceSets.test.output.classesDirs
+  classpath = sourceSets.test.runtimeClasspath
+  useTestNG()
+  include openHouseViewSoakTestClass
+  maxParallelForks = 1
+  forkEvery = 0
+  jvmArgs = tasks.named('test').get().jvmArgs
+  systemProperties tasks.named('test').get().systemProperties
+  systemProperty 'coral.openhouse.soak.reportDir', "${buildDir}/reports/openhouse-view-soak"
+  outputs.upToDateWhen { false }
+  shouldRunAfter tasks.named('test')
 }

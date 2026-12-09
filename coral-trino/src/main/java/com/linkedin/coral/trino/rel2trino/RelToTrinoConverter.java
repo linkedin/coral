@@ -76,6 +76,24 @@ public class RelToTrinoConverter extends RelToSqlConverter {
     _hiveMetastoreClient = mscClient;
   }
 
+  /**
+   * Creates a RelToTrinoConverter whose type-derived rewrites look tables up in {@code coralCatalog}.
+   *
+   * <p>For a plan expanded from catalog-native views, pass the same
+   * {@link com.linkedin.coral.common.catalog.CoralCatalogSnapshot} that expanded it, so the rewrites see the captured
+   * table metadata the plan was built from.
+   * {@link #convert(RelNode)} returns the SQL only: the supported native-view functions (standard SQL functions and
+   * static-registry functions such as {@code nvl}, lowered to {@code coalesce}, and type-sensitive {@code concat})
+   * need no per-view UDF registrations or artifacts, so the caller's requirements for them are empty. A function
+   * that cannot be resolved fails the expansion instead. Native view UDF metadata is not supported yet.
+   *
+   * <p>The result is a per-resolution output: resolve again after the base tables evolve rather than persisting or
+   * caching the SQL, because an identity projection may be emitted as {@code *}, which widens with the base table.
+   * Translated SQL refers to physical tables as {@code database.table}; Trino's execution context selects the
+   * catalog.
+   *
+   * @param coralCatalog catalog providing the table metadata
+   */
   public RelToTrinoConverter(CoralCatalog coralCatalog) {
     super(CoralRelToSqlNodeConverter.INSTANCE);
     _coralCatalog = coralCatalog;
