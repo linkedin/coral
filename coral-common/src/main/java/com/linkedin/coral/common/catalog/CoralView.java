@@ -36,6 +36,13 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * physical Iceberg {@code BaseTable} path of {@link CapturedIcebergTable}; any other shape, including ORDER BY and
  * LIMIT, keeps the ordinary arity mismatch.
  *
+ * <p>The widened-star mapping relies on assumptions about the table over its lifetime that the captured current
+ * facts cannot verify: the view reads the same physical table it was created over, columns added since are nonpartition
+ * columns that were appended or placed just before the partition-source suffix, and the set of partition source
+ * columns is stable, remaining the last columns of the schema in schema order, with no column renamed, removed or
+ * reordered. Coral cannot detect a table that has left this supported cohort; for example, changing a partition
+ * source column can publish the new source under the stored alias.
+ *
  * <p>Recorded defaults: unqualified relation references resolve in the single recorded default database. The default
  * catalog is never a lookup or output qualifier: absent means the provider the snapshot is bound to, and an explicit
  * value must be one of the aliases the caller verified when opening the {@link CoralCatalogSnapshot}. A default
