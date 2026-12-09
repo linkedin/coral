@@ -7,6 +7,7 @@ package com.linkedin.coral.common;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
@@ -424,7 +425,7 @@ public abstract class ToRelConverter {
    * frame is restored when the expansion returns or throws.
    */
   protected final <T> T withNativeViewFrame(CoralView view, Supplier<T> expansion) {
-    String key = canonicalViewName(view);
+    List<String> key = canonicalViewName(view);
     List<String> cycle = null;
     for (Iterator<NativeViewFrame> outerFirst = nativeViewFrames.descendingIterator(); outerFirst.hasNext();) {
       NativeViewFrame frame = outerFirst.next();
@@ -460,16 +461,17 @@ public abstract class ToRelConverter {
     return paths.add(ImmutableList.of(root)).add(ImmutableList.<String> of()).build();
   }
 
-  private static String canonicalViewName(CoralView view) {
-    return view.getDatabaseName().toLowerCase(Locale.ROOT) + "." + view.getViewName().toLowerCase(Locale.ROOT);
+  // Structured (database, name), so views whose components flatten to the same dotted text stay different.
+  private static List<String> canonicalViewName(CoralView view) {
+    return Arrays.asList(view.getDatabaseName().toLowerCase(Locale.ROOT), view.getViewName().toLowerCase(Locale.ROOT));
   }
 
   private static final class NativeViewFrame {
-    private final String key;
+    private final List<String> key;
     private final String displayName;
     private final List<List<String>> schemaPaths;
 
-    private NativeViewFrame(String key, String displayName, List<List<String>> schemaPaths) {
+    private NativeViewFrame(List<String> key, String displayName, List<List<String>> schemaPaths) {
       this.key = key;
       this.displayName = displayName;
       this.schemaPaths = schemaPaths;

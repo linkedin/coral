@@ -28,12 +28,18 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * <p>A {@code CoralView} is resolved only through a {@link CoralCatalogSnapshot}; a catalog that is not a snapshot
  * rejects it.
  *
- * <p>Stored schema: the top-level column names and order are the names and order the view publishes. Computed
- * expression types are kept as inferred; they are not cast to the stored types.
+ * <p>Stored schema: the view is resolved against the current schemas of its inputs, and its output is published by
+ * position under the stored top-level column names and order. The visible output must have the stored column count.
+ * The published types are the current computed types: stored and current types are not compared, and no casts are
+ * added (as for a Hive view). The only mapping of a widened output is a sole {@code *} or {@code t.*} directly over one
+ * physical table (optionally filtered) whose partition sources are known from the supported capture, the stock
+ * physical Iceberg {@code BaseTable} path of {@link CapturedIcebergTable}; any other shape, including ORDER BY and
+ * LIMIT, keeps the ordinary arity mismatch.
  *
  * <p>Recorded defaults: unqualified relation references resolve in the single recorded default database. The default
- * catalog is preserved as metadata only; it is never used as a lookup or output qualifier. A default namespace that
- * is absent or has more than one level gives no usable default database.
+ * catalog is never a lookup or output qualifier: absent means the provider the snapshot is bound to, and an explicit
+ * value must be one of the aliases the caller verified when opening the {@link CoralCatalogSnapshot}. A default
+ * namespace that is absent or has more than one level gives no usable default database.
  */
 public final class CoralView implements CoralTable {
 

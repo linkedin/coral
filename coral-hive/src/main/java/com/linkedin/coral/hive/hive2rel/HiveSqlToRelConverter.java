@@ -104,11 +104,13 @@ class HiveSqlToRelConverter extends SqlToRelConverter {
    * column names and order by position.
    *
    * <p>The visible outputs of the validated query ({@code RelRoot.fields}, not the width of the converted rel, which
-   * may carry hidden sort keys) are projected under the stored names, keeping their current types. When their count
+   * may carry hidden sort keys) are projected under the stored names, keeping their current types; stored and current
+   * types are not compared. When their count
    * differs from the stored count, the view cannot publish and fails with the ordinary arity diagnostic; there is no
    * truncation or name-based rebinding. The one exception is a sole {@code *} or {@code t.*} directly over one
    * physical partitioned (or unpartitioned) table that has widened: see
-   * {@link #directStarOrdinals(DirectStar, SqlNode, RelRoot, int)}.
+   * {@link #directStarOrdinals(DirectStar, SqlNode, RelRoot, int)}; ORDER BY, LIMIT, joins, derived rows and the other
+   * shapes keep the ordinary mismatch.
    */
   RelRoot convertNativeView(SqlNode query, CoralView view) {
     // Eligibility is read from the authored query: validation replaces its select list and FROM item.
