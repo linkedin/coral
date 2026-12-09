@@ -39,6 +39,7 @@ import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.types.Types;
 
 import com.linkedin.coral.common.catalog.CoralCatalog;
+import com.linkedin.coral.common.catalog.CoralCatalogSnapshot;
 import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.CoralView;
 import com.linkedin.coral.common.catalog.HiveTable;
@@ -58,27 +59,34 @@ import static org.testng.Assert.*;
 
 import coral.shading.io.trino.sql.tree.AliasedRelation;
 import coral.shading.io.trino.sql.tree.AllColumns;
+import coral.shading.io.trino.sql.tree.ArithmeticBinaryExpression;
 import coral.shading.io.trino.sql.tree.Cast;
 import coral.shading.io.trino.sql.tree.CoalesceExpression;
 import coral.shading.io.trino.sql.tree.ComparisonExpression;
 import coral.shading.io.trino.sql.tree.DereferenceExpression;
 import coral.shading.io.trino.sql.tree.Expression;
 import coral.shading.io.trino.sql.tree.FunctionCall;
+import coral.shading.io.trino.sql.tree.GroupingElement;
 import coral.shading.io.trino.sql.tree.Identifier;
 import coral.shading.io.trino.sql.tree.Join;
 import coral.shading.io.trino.sql.tree.JoinOn;
+import coral.shading.io.trino.sql.tree.Limit;
 import coral.shading.io.trino.sql.tree.LogicalBinaryExpression;
 import coral.shading.io.trino.sql.tree.LongLiteral;
 import coral.shading.io.trino.sql.tree.Node;
+import coral.shading.io.trino.sql.tree.OrderBy;
 import coral.shading.io.trino.sql.tree.Query;
 import coral.shading.io.trino.sql.tree.QuerySpecification;
 import coral.shading.io.trino.sql.tree.Relation;
 import coral.shading.io.trino.sql.tree.SelectItem;
+import coral.shading.io.trino.sql.tree.SimpleGroupBy;
 import coral.shading.io.trino.sql.tree.SingleColumn;
+import coral.shading.io.trino.sql.tree.SortItem;
 import coral.shading.io.trino.sql.tree.Statement;
 import coral.shading.io.trino.sql.tree.StringLiteral;
 import coral.shading.io.trino.sql.tree.Table;
 import coral.shading.io.trino.sql.tree.TableSubquery;
+import coral.shading.io.trino.sql.tree.Union;
 
 
 /**
@@ -101,9 +109,58 @@ final class OpenHouseViewFixtures {
    */
   static org.apache.iceberg.Table liveIcebergTable(String db, String name, org.apache.iceberg.Schema schema,
       Map<String, String> properties) {
-    TableMetadata metadata = TableMetadata.newTableMetadata(schema, PartitionSpec.unpartitioned(),
-        "memory://" + db + "/" + name, new LinkedHashMap<>(properties));
+    return liveIcebergTable(db, name, schema, PartitionSpec.unpartitioned(), properties);
+  }
+
+  /**
+   * A live partitioned table. The spec must be built for {@code schema}; {@code properties} may set
+   * {@code format-version}, which decides whether a removed partition field stays as a {@code void} transform (v1).
+   */
+  static org.apache.iceberg.Table liveIcebergTable(String db, String name, org.apache.iceberg.Schema schema,
+      PartitionSpec spec, Map<String, String> properties) {
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(schema, spec, "memory://" + db + "/" + name, new LinkedHashMap<>(properties));
     return new org.apache.iceberg.BaseTable(new InMemoryTableOperations(metadata), db + "." + name);
+  }
+
+  /**
+   * Simulates a commit by another writer that lands while a reader is reading the live table: the next read of the
+   * table's current metadata still returns the present generation, and every later read returns {@code next}. A reader
+   * that takes schema, properties and partition spec from one metadata read sees one generation; a reader that
+   * re-reads the live table for each fact mixes two.
+   */
+  static void commitAfterNextMetadataRead(org.apache.iceberg.Table table, TableMetadata next) {
+    ((InMemoryTableOperations) ((org.apache.iceberg.HasTableOperations) table).operations()).switchAfterNextRead(next);
+  }
+
+  /** The live table's current metadata generation. */
+  static TableMetadata currentMetadata(org.apache.iceberg.Table table) {
+    return ((org.apache.iceberg.HasTableOperations) table).operations().current();
+  }
+
+  /**
+   * Restores the live table to an earlier metadata generation (fixture setup only), so a later generation can be
+   * prepared with the ordinary Iceberg update APIs and then installed by {@link #commitAfterNextMetadataRead}.
+   */
+  static void resetMetadata(org.apache.iceberg.Table table, TableMetadata metadata) {
+    ((InMemoryTableOperations) ((org.apache.iceberg.HasTableOperations) table).operations()).current = metadata;
+  }
+
+  /**
+   * An {@link org.apache.iceberg.Table} wrapper that forwards to {@code delegate} but does not expose
+   * {@link org.apache.iceberg.HasTableOperations}: its schema and spec are not known to come from one metadata
+   * generation.
+   */
+  static org.apache.iceberg.Table withoutTableOperations(org.apache.iceberg.Table delegate) {
+    return (org.apache.iceberg.Table) java.lang.reflect.Proxy.newProxyInstance(
+        OpenHouseViewFixtures.class.getClassLoader(), new Class<?>[] { org.apache.iceberg.Table.class },
+        (proxy, method, args) -> {
+          try {
+            return method.invoke(delegate, args);
+          } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause();
+          }
+        });
   }
 
   static IcebergTable icebergTable(String db, String name, org.apache.iceberg.Schema schema) {
@@ -112,14 +169,24 @@ final class OpenHouseViewFixtures {
 
   private static final class InMemoryTableOperations implements TableOperations {
     private volatile TableMetadata current;
+    private volatile TableMetadata afterNextRead;
 
     InMemoryTableOperations(TableMetadata metadata) {
       this.current = metadata;
     }
 
+    synchronized void switchAfterNextRead(TableMetadata next) {
+      afterNextRead = next;
+    }
+
     @Override
-    public TableMetadata current() {
-      return current;
+    public synchronized TableMetadata current() {
+      TableMetadata read = current;
+      if (afterNextRead != null) {
+        current = afterNextRead;
+        afterNextRead = null;
+      }
+      return read;
     }
 
     @Override
@@ -178,11 +245,15 @@ final class OpenHouseViewFixtures {
   // Native views and the standard provider
   // ---------------------------------------------------------------------------------------------
 
+  /** A token that must never appear as a catalog qualifier in emitted SQL. */
   static final String OWNING_CATALOG = "openhouse";
 
-  /** A captured Spark-authored view whose recorded default database is its own database. */
+  /**
+   * A captured Spark-authored view whose recorded default database is its own database. It records no Iceberg
+   * default catalog, which means the catalog the provider is bound to.
+   */
   static CoralView.Builder sparkView(String db, String name, String sql, StructType storedSchema) {
-    return CoralView.builder(db, name).sql(sql).dialect("spark").schema(storedSchema).defaultCatalog(OWNING_CATALOG)
+    return CoralView.builder(db, name).sql(sql).dialect("spark").schema(storedSchema)
         .defaultNamespace(Collections.singletonList(db));
   }
 
@@ -208,7 +279,7 @@ final class OpenHouseViewFixtures {
   static final class StandardFixture {
     final FixtureCatalog provider;
     final org.apache.iceberg.Table evolving;
-    /** Live base for the wildcard label-binding tests; no column name contains "label", the binding-reason keyword. */
+    /** Live unpartitioned base {@code tracking.titled(id, title)}. */
     final org.apache.iceberg.Table titled;
 
     StandardFixture() {
@@ -250,7 +321,7 @@ final class OpenHouseViewFixtures {
           .sql("SELECT e.id, nvl(e.label, 'none') AS label, l.name AS label_name "
               + "FROM events e LEFT JOIN lookup.labels l ON e.id = l.label_id WHERE e.region = 'us'")
           .dialect("spark").schema(struct(bigintField("id"), stringField("label"), stringField("label_name")))
-          .defaultCatalog(OWNING_CATALOG).defaultNamespace(Collections.singletonList("tracking")).build());
+          .defaultNamespace(Collections.singletonList("tracking")).build());
 
       provider.put(sparkView("reports", "diamond",
           "SELECT l.id, concat(l.label, r.rid) AS tag FROM left_v l JOIN right_v r ON l.id = r.rid",
@@ -264,15 +335,117 @@ final class OpenHouseViewFixtures {
           struct(bigintField("id"), stringField("label"))).build());
 
       provider.put(sparkView("reports", "star_root", "SELECT * FROM tracking.evolving",
-          struct(bigintField("id"), stringField("label"))).queryColumnNames(Arrays.asList("id", "label")).build());
-      provider.put(sparkView("reports", "titled_star", "SELECT * FROM tracking.titled",
-          struct(bigintField("id"), stringField("title"))).queryColumnNames(Arrays.asList("id", "title")).build());
+          struct(bigintField("id"), stringField("label"))).build());
     }
 
     StandardFixture with(CoralTable table) {
       provider.put(table);
       return this;
     }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Snapshots and live tables
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Opens a snapshot with the existing factories when {@code aliases} is null, otherwise with the caller-attested
+   * same-provider aliases for recorded catalogs.
+   */
+  static CoralCatalogSnapshot openSnapshot(CoralCatalog delegate, CoralView seededRoot, java.util.Set<String> aliases) {
+    if (aliases == null) {
+      return seededRoot == null ? CoralCatalogSnapshot.open(delegate) : CoralCatalogSnapshot.open(delegate, seededRoot);
+    }
+    return CoralCatalogSnapshot.open(delegate, seededRoot, aliases);
+  }
+
+  /**
+   * Adds a live unpartitioned Iceberg table. Columns named {@code id} or ending in {@code _id} are BIGINT, all others
+   * STRING.
+   */
+  static org.apache.iceberg.Table addLiveTable(StandardFixture fixture, String db, String name, String... columns) {
+    org.apache.iceberg.Table table = liveIcebergTable(db, name, schemaOf(columns), Collections.emptyMap());
+    fixture.provider.put(db, name, new IcebergTable(table));
+    return table;
+  }
+
+  static org.apache.iceberg.Schema schemaOf(String... columns) {
+    List<Types.NestedField> fields = new ArrayList<>();
+    int id = 1;
+    for (String column : columns) {
+      boolean bigint = column.equals("id") || column.endsWith("_id");
+      fields.add(Types.NestedField.optional(id++, column, bigint ? Types.LongType.get() : Types.StringType.get()));
+    }
+    return new org.apache.iceberg.Schema(fields);
+  }
+
+  /** A legacy metastore view (stored columns from {@code cols}, name to Hive type) for the Hive parity oracle. */
+  static HiveTable legacyHiveView(String db, String name, String expandedSql, Map<String, String> cols) {
+    org.apache.hadoop.hive.metastore.api.Table view = new org.apache.hadoop.hive.metastore.api.Table();
+    view.setDbName(db);
+    view.setTableName(name);
+    view.setTableType("VIRTUAL_VIEW");
+    view.setViewOriginalText(expandedSql);
+    view.setViewExpandedText(expandedSql);
+    StorageDescriptor sd = new StorageDescriptor();
+    List<FieldSchema> fieldSchemas = new ArrayList<>();
+    for (Map.Entry<String, String> col : cols.entrySet()) {
+      fieldSchemas.add(new FieldSchema(col.getKey(), col.getValue(), null));
+    }
+    sd.setCols(fieldSchemas);
+    sd.setSerdeInfo(new SerDeInfo());
+    view.setSd(sd);
+    view.setPartitionKeys(Collections.emptyList());
+    view.setParameters(new HashMap<>());
+    return new HiveTable(view);
+  }
+
+  /** The text of every message in the cause chain, without exception class names. */
+  static String messagesOnly(Throwable throwable) {
+    StringBuilder messages = new StringBuilder();
+    for (Throwable t : causeChain(throwable)) {
+      if (t.getMessage() != null) {
+        messages.append(t.getMessage()).append('\n');
+      }
+    }
+    return messages.toString();
+  }
+
+  /** Whether a single message in the cause chain matches; class names and other messages cannot combine. */
+  static boolean anyMessageMatches(Throwable throwable, String regex) {
+    java.util.regex.Pattern pattern = java.util.regex.Pattern.compile(regex);
+    for (Throwable t : causeChain(throwable)) {
+      if (t.getMessage() != null && pattern.matcher(t.getMessage()).find()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Tokens planted in authored SQL comments and properties; diagnostics must not echo them. */
+  static final List<String> PLANTED_SECRETS = Arrays.asList("sqlsecret", "propsecret");
+
+  static void assertNoEcho(Throwable failure) {
+    String text = chainMessages(failure).toLowerCase(Locale.ROOT);
+    for (String secret : PLANTED_SECRETS) {
+      assertFalse(text.contains(secret), "Diagnostic echoes authored SQL or properties:\n" + text);
+    }
+  }
+
+  /** For every scan in the plan, {@code db.table} and the scan's full row field names. */
+  static List<String> scanRows(RelNode rel) {
+    List<String> scans = new ArrayList<>();
+    rel.accept(new RelShuttleImpl() {
+      @Override
+      public RelNode visit(TableScan scan) {
+        List<String> name = scan.getTable().getQualifiedName();
+        scans.add(String.join(".", name.subList(name.size() - 2, name.size())).toLowerCase(Locale.ROOT)
+            + scan.getRowType().getFieldNames());
+        return scan;
+      }
+    });
+    java.util.Collections.sort(scans);
+    return scans;
   }
 
   /** The outputs of one resolution request: the expanded plan, its Trino SQL and the Avro inferred from the plan. */
@@ -302,6 +475,97 @@ final class OpenHouseViewFixtures {
     RelNode rel = new HiveToRelConverter(catalog).convertView(db, view);
     String trinoSql = new RelToTrinoConverter(catalog).convert(rel);
     return new Resolution(rel, trinoSql, null);
+  }
+
+  /** Physical {@code db.table.column} origins of one output field, through any projections, sorts or set ops. */
+  static java.util.SortedSet<String> columnOrigins(RelNode rel, int field) {
+    java.util.Set<org.apache.calcite.rel.metadata.RelColumnOrigin> origins =
+        org.apache.calcite.rel.metadata.RelMetadataQuery.instance().getColumnOrigins(rel, field);
+    assertNotNull(origins,
+        "Unknown origin of field " + field + " in\n" + org.apache.calcite.plan.RelOptUtil.toString(rel));
+    java.util.SortedSet<String> names = new java.util.TreeSet<>();
+    for (org.apache.calcite.rel.metadata.RelColumnOrigin origin : origins) {
+      List<String> table = origin.getOriginTable().getQualifiedName();
+      names.add(String.join(".", table.subList(table.size() - 2, table.size())).toLowerCase(Locale.ROOT) + "." + origin
+          .getOriginTable().getRowType().getFieldNames().get(origin.getOriginColumnOrdinal()).toLowerCase(Locale.ROOT));
+    }
+    return names;
+  }
+
+  /** Origins of every output field, in order. */
+  static List<java.util.SortedSet<String>> outputOrigins(RelNode rel) {
+    List<java.util.SortedSet<String>> origins = new ArrayList<>();
+    for (int i = 0; i < rel.getRowType().getFieldCount(); i++) {
+      origins.add(columnOrigins(rel, i));
+    }
+    return origins;
+  }
+
+  /** For every {@code Aggregate} in the plan, the origins of each of its group keys. */
+  static List<List<java.util.SortedSet<String>>> aggregateGroupOrigins(RelNode rel) {
+    List<List<java.util.SortedSet<String>>> groupings = new ArrayList<>();
+    rel.accept(new RelShuttleImpl() {
+      @Override
+      public RelNode visit(RelNode other) {
+        if (other instanceof org.apache.calcite.rel.core.Aggregate) {
+          org.apache.calcite.rel.core.Aggregate aggregate = (org.apache.calcite.rel.core.Aggregate) other;
+          List<java.util.SortedSet<String>> keys = new ArrayList<>();
+          for (int key : aggregate.getGroupSet()) {
+            keys.add(columnOrigins(aggregate.getInput(), key));
+          }
+          groupings.add(keys);
+        }
+        return super.visit(other);
+      }
+
+      @Override
+      public RelNode visit(org.apache.calcite.rel.logical.LogicalAggregate aggregate) {
+        return visit((RelNode) aggregate);
+      }
+    });
+    return groupings;
+  }
+
+  /**
+   * For every {@code Sort} in the plan: the origins, direction and null direction of each key, its offset and fetch,
+   * for example {@code keys=[[tracking.titled.title] ASCENDING FIRST] offset=null fetch=1}.
+   */
+  static List<String> sortKeyOrigins(RelNode rel) {
+    List<String> sorts = new ArrayList<>();
+    rel.accept(new RelShuttleImpl() {
+      @Override
+      public RelNode visit(org.apache.calcite.rel.logical.LogicalSort sort) {
+        List<String> keys = new ArrayList<>();
+        for (org.apache.calcite.rel.RelFieldCollation collation : sort.getCollation().getFieldCollations()) {
+          keys.add(columnOrigins(sort.getInput(), collation.getFieldIndex()) + " " + collation.direction + " "
+              + collation.nullDirection);
+        }
+        sorts.add("keys=" + keys + " offset=" + sort.offset + " fetch=" + sort.fetch);
+        return super.visit(sort);
+      }
+    });
+    return sorts;
+  }
+
+  /** Every set operation in the plan, for example {@code UNION ALL} or {@code UNION}. */
+  static List<String> setOperations(RelNode rel) {
+    List<String> operations = new ArrayList<>();
+    rel.accept(new RelShuttleImpl() {
+      @Override
+      public RelNode visit(RelNode other) {
+        if (other instanceof org.apache.calcite.rel.core.SetOp) {
+          org.apache.calcite.rel.core.SetOp setOp = (org.apache.calcite.rel.core.SetOp) other;
+          operations.add(setOp.kind + (setOp.all ? " ALL" : "") + "/" + setOp.getInputs().size());
+        }
+        return super.visit(other);
+      }
+
+      @Override
+      public RelNode visit(org.apache.calcite.rel.logical.LogicalUnion union) {
+        return visit((RelNode) union);
+      }
+    });
+    return operations;
   }
 
   static List<SqlTypeName> relTypes(RelNode rel) {
@@ -365,33 +629,38 @@ final class OpenHouseViewFixtures {
       this.lookupExecutor = lookupExecutor;
     }
 
+    /**
+     * Registers a table under its own components: a view's database and view names, otherwise its {@code db.table}
+     * name split at the first dot.
+     */
     FixtureCatalog put(CoralTable table) {
-      String key = canonical(table.name());
-      tables.put(key, table);
-      namespaces.add(key.substring(0, key.indexOf('.')));
-      return this;
+      if (table instanceof CoralView) {
+        return put(((CoralView) table).getDatabaseName(), ((CoralView) table).getViewName(), table);
+      }
+      String name = table.name();
+      int dot = name.indexOf('.');
+      return put(name.substring(0, dot), name.substring(dot + 1), table);
     }
 
     FixtureCatalog put(String db, String name, CoralTable table) {
-      String key = canonical(db + "." + name);
-      tables.put(key, table);
+      tables.put(key(db, name), table);
       namespaces.add(canonical(db));
       return this;
     }
 
     FixtureCatalog failOn(String db, String name, LookupFailure failure) {
-      failures.put(canonical(db + "." + name), failure);
+      failures.put(key(db, name), failure);
       namespaces.add(canonical(db));
       return this;
     }
 
     FixtureCatalog clearFailure(String db, String name) {
-      failures.remove(canonical(db + "." + name));
+      failures.remove(key(db, name));
       return this;
     }
 
     int lookups(String db, String name) {
-      AtomicInteger count = lookups.get(canonical(db + "." + name));
+      AtomicInteger count = lookups.get(key(db, name));
       return count == null ? 0 : count.get();
     }
 
@@ -407,7 +676,7 @@ final class OpenHouseViewFixtures {
       return closeCalls.get();
     }
 
-    /** Current top-level column names of every physical table, keyed by lower-case {@code db.table}. */
+    /** Current top-level column names of every physical table, keyed by {@link #key} (database, table). */
     Map<String, List<String>> physicalColumns() {
       Map<String, List<String>> columns = new HashMap<>();
       for (Map.Entry<String, CoralTable> table : tables.entrySet()) {
@@ -424,7 +693,7 @@ final class OpenHouseViewFixtures {
 
     @Override
     public CoralTable getTable(String namespace, String tableName) {
-      String key = canonical(namespace + "." + tableName);
+      String key = key(namespace, tableName);
       lookups.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet();
       openHandles.incrementAndGet();
       try {
@@ -457,7 +726,7 @@ final class OpenHouseViewFixtures {
 
     @Override
     public List<String> getAllTables(String namespace) {
-      String prefix = canonical(namespace) + ".";
+      String prefix = canonical(namespace) + KEY_SEPARATOR;
       List<String> names = new ArrayList<>();
       for (String key : new TreeSet<>(tables.keySet())) {
         if (key.startsWith(prefix)) {
@@ -480,6 +749,16 @@ final class OpenHouseViewFixtures {
     private static String canonical(String name) {
       return name.toLowerCase(Locale.ROOT);
     }
+
+    /**
+     * A structured (database, table) key: components may contain dots, so {@code ("tracking", "titled.dot")} and
+     * {@code ("tracking.titled", "dot")} are different tables, as in the two-component provider API.
+     */
+    static String key(String db, String name) {
+      return canonical(db) + KEY_SEPARATOR + canonical(name);
+    }
+
+    static final String KEY_SEPARATOR = "\u0000";
   }
 
   /**
@@ -597,6 +876,7 @@ final class OpenHouseViewFixtures {
   static List<String> trinoTableNames(Node statement) {
     List<String> names = new ArrayList<>();
     for (Table table : nodesOfType(statement, Table.class)) {
+      assertEquals(table.getName().getParts().size(), 2, "Expected a two-part db.table name: " + table);
       names.add(String.join(".", table.getName().getParts()));
     }
     return names;
@@ -652,35 +932,124 @@ final class OpenHouseViewFixtures {
    * {@code "tracking.events.id"} is one identifier and therefore does not resolve.
    */
   static final class TrinoLineage {
+    /** Display key for an unaliased computed output; it is never bindable by name. */
+    static final String ANONYMOUS = "<anonymous #%d>";
+
     private final Map<String, List<String>> physicalColumns;
+    /** When set, each physical table node is a distinct occurrence rendered as {@code db.table#n}. */
+    private final java.util.IdentityHashMap<Table, Integer> occurrences;
 
     TrinoLineage(Map<String, List<String>> physicalColumns) {
-      this.physicalColumns = physicalColumns;
+      this(physicalColumns, null);
     }
 
+    private TrinoLineage(Map<String, List<String>> physicalColumns,
+        java.util.IdentityHashMap<Table, Integer> occurrences) {
+      this.physicalColumns = physicalColumns;
+      this.occurrences = occurrences;
+    }
+
+    /**
+     * The same oracle for one statement, but each physical table node of that statement is a distinct occurrence
+     * {@code db.table#n} (1-based, in syntax order), so the two sides of a self-join stay distinguishable.
+     */
+    TrinoLineage withOccurrences(Statement statement) {
+      java.util.IdentityHashMap<Table, Integer> numbered = new java.util.IdentityHashMap<>();
+      for (Table table : nodesOfType(statement, Table.class)) {
+        numbered.put(table, numbered.size() + 1);
+      }
+      return new TrinoLineage(physicalColumns, numbered);
+    }
+
+    /** Ordered output columns; a {@code null} name is an anonymous output reachable only by position. */
+    private static final class Columns {
+      final List<String> names = new ArrayList<>();
+      final List<String> values = new ArrayList<>();
+
+      void add(String name, String value, Node context) {
+        if (name != null) {
+          for (String existing : names) {
+            assertFalse(name.equalsIgnoreCase(existing == null ? "" : existing) && existing != null,
+                "Duplicate output " + name + " in " + context);
+          }
+        }
+        names.add(name);
+        values.add(value);
+      }
+
+      int size() {
+        return values.size();
+      }
+
+      LinkedHashMap<String, String> display() {
+        LinkedHashMap<String, String> display = new LinkedHashMap<>();
+        for (int i = 0; i < size(); i++) {
+          display.put(names.get(i) != null ? names.get(i) : String.format(ANONYMOUS, i + 1), values.get(i));
+        }
+        return display;
+      }
+    }
+
+    /** A relation in scope; a {@code null} alias (an unaliased subquery) cannot be referenced by name. */
     private static final class Source {
       final String alias;
-      final LinkedHashMap<String, String> columns;
+      final Columns columns;
 
-      Source(String alias, LinkedHashMap<String, String> columns) {
+      Source(String alias, Columns columns) {
         this.alias = alias;
         this.columns = columns;
       }
     }
 
-    /** Ordered output name to canonical expression of the statement's top-level query. */
+    /**
+     * Ordered output name to canonical expression of the statement's top-level query. Anonymous outputs are shown as
+     * {@link #ANONYMOUS}; set operations render each column as {@code UNION ALL[arm1 | arm2]} or {@code UNION[...]}.
+     */
     LinkedHashMap<String, String> outputs(Statement statement) {
       assertTrue(statement instanceof Query, "Expected a query: " + statement);
-      return outputs((Query) statement);
+      return outputs((Query) statement).display();
     }
 
-    private LinkedHashMap<String, String> outputs(Query query) {
+    private Columns outputs(Query query) {
       assertFalse(query.getWith().isPresent(), "Unexpected WITH in emitted SQL");
-      Node body = query.getQueryBody();
+      return bodyOutputs(query.getQueryBody());
+    }
+
+    /** Outputs of a query body. {@code UNION} arms are aligned by position and names come from the first arm. */
+    private Columns bodyOutputs(Node body) {
+      if (body instanceof TableSubquery) {
+        return outputs(((TableSubquery) body).getQuery());
+      }
+      if (body instanceof Union) {
+        Union union = (Union) body;
+        String operator = union.isDistinct() ? "UNION" : "UNION ALL";
+        List<Columns> arms = new ArrayList<>();
+        for (Relation arm : union.getRelations()) {
+          arms.add(bodyOutputs(arm));
+        }
+        assertTrue(arms.size() >= 2, "UNION needs two arms: " + body);
+        Columns merged = new Columns();
+        for (int i = 0; i < arms.get(0).size(); i++) {
+          List<String> values = new ArrayList<>();
+          for (Columns arm : arms) {
+            assertEquals(arm.size(), arms.get(0).size(), "UNION arms differ in arity: " + body);
+            values.add(arm.values.get(i));
+          }
+          merged.add(arms.get(0).names.get(i), operator + "[" + String.join(" | ", values) + "]", body);
+        }
+        return merged;
+      }
       assertTrue(body instanceof QuerySpecification, "Unsupported query body " + body);
-      QuerySpecification spec = (QuerySpecification) body;
-      List<Source> scope = spec.getFrom().isPresent() ? sources(spec.getFrom().get()) : new ArrayList<>();
-      LinkedHashMap<String, String> outputs = new LinkedHashMap<>();
+      return specOutputs((QuerySpecification) body);
+    }
+
+    private List<Source> fromScope(QuerySpecification spec) {
+      return spec.getFrom().isPresent() ? sources(spec.getFrom().get()) : new ArrayList<>();
+    }
+
+    private Columns specOutputs(QuerySpecification spec) {
+      List<Source> scope = fromScope(spec);
+      Columns outputs = new Columns();
       for (SelectItem item : spec.getSelect().getSelectItems()) {
         if (item instanceof AllColumns) {
           AllColumns all = (AllColumns) item;
@@ -692,17 +1061,23 @@ final class OpenHouseViewFixtures {
           }
           assertTrue(all.getAliases() == null || all.getAliases().isEmpty(), "Unsupported wildcard aliases " + all);
           for (Source source : selected) {
-            for (Map.Entry<String, String> column : source.columns.entrySet()) {
-              assertFalse(outputs.containsKey(column.getKey()), "Duplicate output " + column.getKey());
-              outputs.put(column.getKey(), column.getValue());
+            for (int i = 0; i < source.columns.size(); i++) {
+              outputs.add(source.columns.names.get(i), source.columns.values.get(i), all);
             }
           }
         } else {
           SingleColumn column = (SingleColumn) item;
-          String name =
-              column.getAlias().isPresent() ? column.getAlias().get().getValue() : implicitName(column.getExpression());
-          assertFalse(outputs.containsKey(name), "Duplicate output " + name);
-          outputs.put(name, render(column.getExpression(), scope));
+          String name;
+          if (column.getAlias().isPresent()) {
+            name = column.getAlias().get().getValue();
+          } else if (column.getExpression() instanceof Identifier
+              || column.getExpression() instanceof DereferenceExpression) {
+            name = implicitName(column.getExpression());
+          } else {
+            // An unaliased computed output has no name; it can only be referenced by position.
+            name = null;
+          }
+          outputs.add(name, render(column.getExpression(), scope), column);
         }
       }
       return outputs;
@@ -717,35 +1092,160 @@ final class OpenHouseViewFixtures {
         AliasedRelation aliased = (AliasedRelation) relation;
         List<Source> inner = sources(aliased.getRelation());
         assertEquals(inner.size(), 1, "Aliased relation must have one source: " + relation);
-        LinkedHashMap<String, String> columns = inner.get(0).columns;
+        Columns columns = inner.get(0).columns;
         if (aliased.getColumnNames() != null && !aliased.getColumnNames().isEmpty()) {
-          List<String> values = new ArrayList<>(columns.values());
-          assertEquals(aliased.getColumnNames().size(), values.size(),
+          assertEquals(aliased.getColumnNames().size(), columns.size(),
               "Column alias list arity differs from its relation: " + relation);
-          LinkedHashMap<String, String> renamed = new LinkedHashMap<>();
-          for (int i = 0; i < values.size(); i++) {
-            assertNull(renamed.put(aliased.getColumnNames().get(i).getValue(), values.get(i)),
-                "Duplicate column alias in " + relation);
+          Columns renamed = new Columns();
+          for (int i = 0; i < columns.size(); i++) {
+            renamed.add(aliased.getColumnNames().get(i).getValue(), columns.values.get(i), relation);
           }
           columns = renamed;
         }
         sources.add(new Source(aliased.getAlias().getValue(), columns));
       } else if (relation instanceof Table) {
         List<String> parts = ((Table) relation).getName().getParts();
-        String physical = String.join(".", parts).toLowerCase(Locale.ROOT);
-        List<String> names = physicalColumns.get(physical);
+        // Two actual identifier parts; a single quoted "db.table" identifier is not a two-part name.
+        assertEquals(parts.size(), 2, "Expected a two-part db.table name: " + relation);
+        List<String> names = physicalColumns.get(FixtureCatalog.key(parts.get(0), parts.get(1)));
+        // Rendered db.table; a component that itself contains a dot is quoted with backticks so the tuple is visible.
+        String physical =
+            (displayComponent(parts.get(0)) + "." + displayComponent(parts.get(1))).toLowerCase(Locale.ROOT);
         assertNotNull(names, "Unknown physical table " + physical);
-        LinkedHashMap<String, String> columns = new LinkedHashMap<>();
+        String occurrence = physical;
+        if (occurrences != null) {
+          Integer number = occurrences.get(relation);
+          assertNotNull(number, "Table node outside the tagged statement: " + relation);
+          occurrence = physical + "#" + number;
+        }
+        Columns columns = new Columns();
         for (String name : names) {
-          columns.put(name, physical + "." + name.toLowerCase(Locale.ROOT));
+          columns.add(name, occurrence + "." + name.toLowerCase(Locale.ROOT), relation);
         }
         sources.add(new Source(parts.get(parts.size() - 1), columns));
       } else if (relation instanceof TableSubquery) {
-        sources.add(new Source("", outputs(((TableSubquery) relation).getQuery())));
+        sources.add(new Source(null, outputs(((TableSubquery) relation).getQuery())));
       } else {
         fail("Unsupported relation in emitted SQL: " + relation);
       }
       return sources;
+    }
+
+    /**
+     * Every top-N site of the statement: each {@code ORDER BY} (query or specification level) rendered together with
+     * the {@code OFFSET}/{@code LIMIT} of that same query or specification, for example
+     * {@code order=[tracking.titled.title ASCENDING FIRST] limit=1}. A bare name or ordinal refers to the
+     * specification's named outputs first, as in Trino; anonymous outputs are reachable only by ordinal.
+     */
+    List<String> topN(Statement statement) {
+      List<String> sites = new ArrayList<>();
+      for (Query query : nodesOfType(statement, Query.class)) {
+        if (query.getOrderBy().isPresent()) {
+          assertTrue(query.getQueryBody() instanceof QuerySpecification, "Unsupported ORDER BY over " + query);
+          sites.add(site(query.getOrderBy().get(), (QuerySpecification) query.getQueryBody(), query.getOffset(),
+              query.getLimit()));
+        } else {
+          assertFalse(query.getLimit().isPresent(), "LIMIT without ORDER BY: " + query);
+          assertFalse(query.getOffset().isPresent(), "OFFSET without ORDER BY: " + query);
+        }
+      }
+      for (QuerySpecification spec : nodesOfType(statement, QuerySpecification.class)) {
+        if (spec.getOrderBy().isPresent()) {
+          sites.add(site(spec.getOrderBy().get(), spec, spec.getOffset(), spec.getLimit()));
+        } else {
+          assertFalse(spec.getLimit().isPresent(), "LIMIT without ORDER BY: " + spec);
+          assertFalse(spec.getOffset().isPresent(), "OFFSET without ORDER BY: " + spec);
+        }
+      }
+      return sites;
+    }
+
+    private String site(OrderBy orderBy, QuerySpecification spec, java.util.Optional<? extends Node> offset,
+        java.util.Optional<Node> limit) {
+      Columns outputs = specOutputs(spec);
+      List<String> keys = new ArrayList<>();
+      for (SortItem item : orderBy.getSortItems()) {
+        keys.add(orderKey(item.getSortKey(), outputs, spec) + " " + item.getOrdering() + " " + item.getNullOrdering());
+      }
+      String rendered = "order=" + keys;
+      if (offset.isPresent()) {
+        rendered += " offset=" + offset.get();
+      }
+      if (limit.isPresent()) {
+        assertTrue(limit.get() instanceof Limit, "Unsupported row limit " + limit.get());
+        rendered += " limit=" + render(((Limit) limit.get()).getRowCount(), new ArrayList<>());
+      }
+      return rendered;
+    }
+
+    private String orderKey(Expression key, Columns outputs, QuerySpecification spec) {
+      if (key instanceof LongLiteral) {
+        long ordinal = ((LongLiteral) key).getValue();
+        assertTrue(ordinal >= 1 && ordinal <= outputs.size(),
+            "ORDER BY ordinal " + ordinal + " is outside 1.." + outputs.size() + " in " + spec);
+        return outputs.values.get((int) (ordinal - 1));
+      }
+      if (key instanceof Identifier) {
+        String byOutput = null;
+        for (int i = 0; i < outputs.size(); i++) {
+          String name = outputs.names.get(i);
+          if (name != null && name.equalsIgnoreCase(((Identifier) key).getValue())) {
+            assertNull(byOutput, "Ambiguous ORDER BY output " + key);
+            byOutput = outputs.values.get(i);
+          }
+        }
+        if (byOutput != null) {
+          return byOutput;
+        }
+      }
+      return render(key, fromScope(spec));
+    }
+
+    /**
+     * Canonical de-duplication keys of every specification that groups or selects {@code DISTINCT}: its {@code GROUP
+     * BY} expressions, or its outputs for {@code SELECT DISTINCT}.
+     */
+    List<List<String>> groupingKeys(Statement statement) {
+      List<List<String>> groupings = new ArrayList<>();
+      for (QuerySpecification spec : nodesOfType(statement, QuerySpecification.class)) {
+        if (spec.getSelect().isDistinct()) {
+          groupings.add(new ArrayList<>(specOutputs(spec).values));
+        }
+        if (spec.getGroupBy().isPresent()) {
+          List<String> keys = new ArrayList<>();
+          for (GroupingElement element : spec.getGroupBy().get().getGroupingElements()) {
+            assertTrue(element instanceof SimpleGroupBy, "Unsupported grouping " + element);
+            for (Expression expression : ((SimpleGroupBy) element).getExpressions()) {
+              keys.add(render(expression, fromScope(spec)));
+            }
+          }
+          groupings.add(keys);
+        }
+      }
+      return groupings;
+    }
+
+    /**
+     * Outputs, with their exact (case-sensitive) names, of the one query specification that reads the given
+     * two-part physical table directly, such as one {@code UNION ALL} arm.
+     */
+    LinkedHashMap<String, String> outputsOver(Statement statement, String table) {
+      List<QuerySpecification> matches = new ArrayList<>();
+      for (QuerySpecification spec : nodesOfType(statement, QuerySpecification.class)) {
+        Relation from = spec.getFrom().orElse(null);
+        if (from instanceof AliasedRelation) {
+          from = ((AliasedRelation) from).getRelation();
+        }
+        if (from instanceof Table && String.join(".", ((Table) from).getName().getParts()).equalsIgnoreCase(table)) {
+          matches.add(spec);
+        }
+      }
+      assertEquals(matches.size(), 1, "Expected one query specification reading " + table + " in " + statement);
+      return specOutputs(matches.get(0)).display();
+    }
+
+    private static String displayComponent(String component) {
+      return component.contains(".") ? "`" + component + "`" : component;
     }
 
     /** Canonical join condition for a join, rendered in the join's own scope. */
@@ -760,8 +1260,7 @@ final class OpenHouseViewFixtures {
       List<String> conjuncts = new ArrayList<>();
       for (QuerySpecification spec : nodesOfType(statement, QuerySpecification.class)) {
         if (spec.getWhere().isPresent()) {
-          List<Source> scope = spec.getFrom().isPresent() ? sources(spec.getFrom().get()) : new ArrayList<>();
-          addConjuncts(spec.getWhere().get(), scope, conjuncts);
+          addConjuncts(spec.getWhere().get(), fromScope(spec), conjuncts);
         }
       }
       return conjuncts;
@@ -828,6 +1327,11 @@ final class OpenHouseViewFixtures {
       if (expression instanceof LongLiteral) {
         return String.valueOf(((LongLiteral) expression).getValue());
       }
+      if (expression instanceof ArithmeticBinaryExpression) {
+        ArithmeticBinaryExpression arithmetic = (ArithmeticBinaryExpression) expression;
+        return render(arithmetic.getLeft(), scope) + " " + arithmetic.getOperator().getValue() + " "
+            + render(arithmetic.getRight(), scope);
+      }
       fail("Unsupported expression in emitted SQL: " + expression.getClass().getSimpleName() + " " + expression);
       return null;
     }
@@ -844,7 +1348,7 @@ final class OpenHouseViewFixtures {
     private static Source relation(List<Source> scope, String alias, Node context) {
       List<Source> matches = new ArrayList<>();
       for (Source source : scope) {
-        if (source.alias.equalsIgnoreCase(alias)) {
+        if (source.alias != null && source.alias.equalsIgnoreCase(alias)) {
           matches.add(source);
         }
       }
@@ -855,10 +1359,11 @@ final class OpenHouseViewFixtures {
     /** The relation's single column with this name, or null when it has none; more than one match fails. */
     private static String lookup(Source source, String name, Node context) {
       String resolved = null;
-      for (Map.Entry<String, String> column : source.columns.entrySet()) {
-        if (column.getKey().equalsIgnoreCase(name)) {
+      for (int i = 0; i < source.columns.size(); i++) {
+        String column = source.columns.names.get(i);
+        if (column != null && column.equalsIgnoreCase(name)) {
           assertNull(resolved, "Column " + name + " is ambiguous in relation " + source.alias + " for " + context);
-          resolved = column.getValue();
+          resolved = source.columns.values.get(i);
         }
       }
       return resolved;
@@ -866,6 +1371,23 @@ final class OpenHouseViewFixtures {
   }
 
   /** Lineage over the provider's current physical columns. */
+  /**
+   * The lineage oracle over the physical schemas a snapshot captured for the given {@code (db, table)} pairs, so an
+   * emitted {@code *} is expanded with the columns the resolution actually saw rather than the live table's.
+   */
+  static TrinoLineage capturedLineage(CoralCatalog snapshot, String... dbTablePairs) {
+    Map<String, List<String>> columns = new HashMap<>();
+    for (int i = 0; i < dbTablePairs.length; i += 2) {
+      List<String> names = new ArrayList<>();
+      for (StructField field : ((StructType) snapshot.getTable(dbTablePairs[i], dbTablePairs[i + 1]).getSchema())
+          .getFields()) {
+        names.add(field.getName());
+      }
+      columns.put(FixtureCatalog.key(dbTablePairs[i], dbTablePairs[i + 1]), names);
+    }
+    return new TrinoLineage(columns);
+  }
+
   static TrinoLineage lineage(FixtureCatalog provider) {
     return new TrinoLineage(provider.physicalColumns());
   }
@@ -898,7 +1420,9 @@ final class OpenHouseViewFixtures {
   // Avro field lists (record identity is intentionally ignored)
   // ---------------------------------------------------------------------------------------------
 
+  /** Field names of a successful inference; a missing schema is a failure, never a vacuous match. */
   static List<String> avroFieldNames(Schema record) {
+    assertNotNull(record, "Avro inference returned no schema");
     List<String> names = new ArrayList<>();
     for (Schema.Field field : record.getFields()) {
       names.add(field.name());
@@ -914,6 +1438,29 @@ final class OpenHouseViewFixtures {
       Schema.Field a = actual.getFields().get(i);
       assertEquals(a.schema(), e.schema(), "Avro type/nullability differs for field " + e.name());
     }
+  }
+
+  /** {@code name:TYPE:nullable|required} for each top-level field of a successful (non-null) inference. */
+  static List<String> avroFieldSignatures(Schema record) {
+    assertNotNull(record, "Avro inference returned no schema");
+    List<String> signatures = new ArrayList<>();
+    for (Schema.Field field : record.getFields()) {
+      Schema schema = field.schema();
+      if (schema.getType() != Schema.Type.UNION) {
+        signatures.add(field.name() + ":" + schema.getType() + ":required");
+        continue;
+      }
+      List<Schema> nonNull = new ArrayList<>();
+      for (Schema branch : schema.getTypes()) {
+        if (branch.getType() != Schema.Type.NULL) {
+          nonNull.add(branch);
+        }
+      }
+      // Only [null, T] is "T:nullable"; any other union renders in full so it cannot match a simple expectation.
+      signatures.add(nonNull.size() == 1 && schema.getTypes().size() == 2
+          ? field.name() + ":" + nonNull.get(0).getType() + ":nullable" : field.name() + ":" + schema);
+    }
+    return signatures;
   }
 
   static Schema.Type avroNonNullType(Schema.Field field) {
