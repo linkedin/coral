@@ -304,30 +304,52 @@ public class OpenHouseViewIntegrationTest {
 
   /**
    * The ordinary publication diagnostic when the visible output cannot produce the stored output: one message names
-   * the view and both counts and gives the visible-output versus stored-schema arity reason. A partition, drift,
-   * evolution or wildcard-specific reason does not qualify, nor does a parse or validation error, and the diagnostic
-   * echoes no SQL or properties. The views and tables in these tests contain no digits, so the counts cannot match a
-   * name.
+   * the view, associates the visible count with the query output and the stored count with the stored schema (not the
+   * reverse), and does not give an unsupported partition, drift or evolution reason. Incidental words elsewhere in the
+   * message (for example an input table name containing "partition") are allowed. It is not a parse or validation
+   * error and echoes no SQL or properties. The views and tables in these tests contain no digits.
    */
   static void assertOrdinaryArityMismatch(Throwable failure, String view, int visible, int stored) {
-    assertTrue(anyMessageMatches(failure, ordinaryArityReason(view, visible, stored)),
-        "Expected the view's ordinary output/stored-schema arity diagnostic (" + visible + " vs " + stored + "):\n"
-            + chainMessages(failure));
+    boolean found = false;
+    for (Throwable t : causeChain(failure)) {
+      found |= t.getMessage() != null && isOrdinaryArityReason(t.getMessage(), view, visible, stored);
+    }
+    assertTrue(found, "Expected the view's ordinary arity diagnostic (" + visible + " output vs " + stored
+        + " stored):\n" + chainMessages(failure));
     assertFalse(chainHasType(failure, ParseException.class), chainMessages(failure));
     assertFalse(chainHasType(failure, org.apache.calcite.sql.validate.SqlValidatorException.class),
         chainMessages(failure));
     assertNoEcho(failure);
   }
 
-  private static String ordinaryArityReason(String view, int visible, int stored) {
-    return "(?is)^(?!.*(partition|drift|evolution|evolved|wildcard|\\bstar\\b))(?=.*"
-        + java.util.regex.Pattern.quote(view) + ")(?=.*\\b" + visible + "\\b)(?=.*\\b" + stored
-        + "\\b)(?=.*\\b(outputs?|columns?|fields?)\\b)(?=.*\\bstored\\b)(?=.*\\bschema\\b)";
+  /** An unsupported partition/drift/evolution reason, as opposed to an incidental word such as a table name. */
+  private static final java.util.regex.Pattern DRIFT_REASON = java.util.regex.Pattern.compile(
+      "(?i)\\b(unsupported|unproven|unprovable|unavailable|unknown|unmappable|cannot|unable)\\b\\W+(\\w+\\W+){0,3}?"
+          + "(partition|drift|evolution|evolved|suffix)\\b|\\b(partition|schema|table|column)\\s+(drift|evolution)\\b");
+
+  private static boolean isOrdinaryArityReason(String message, String view, int visible, int stored) {
+    if (!message.contains(view) || DRIFT_REASON.matcher(message).find()) {
+      return false;
+    }
+    // The stored count belongs to the stored schema ...
+    java.util.regex.Matcher storedRole =
+        java.util.regex.Pattern.compile("(?i)\\bstored\\s+(schema|columns?|fields?|width|arity)\\b\\D{0,20}?\\b"
+            + stored + "\\b|\\b" + stored + "\\s+stored\\s+(columns?|fields?)\\b").matcher(message);
+    if (!storedRole.find()) {
+      return false;
+    }
+    // ... and the visible count to the query output, outside the stored-schema clause.
+    String rest = message.substring(0, storedRole.start()) + " | " + message.substring(storedRole.end());
+    return java.util.regex.Pattern
+        .compile("(?i)\\b(outputs?|has|produces?|returns?|publishes?)\\b\\D{0,12}?\\b" + visible
+            + "\\s+(visible\\s+|output\\s+|query\\s+)?(columns?|fields?)\\b|\\b(visible|query\\s+output|output)\\s+"
+            + "(width|arity|count|columns?)\\D{0,12}?\\b" + visible + "\\b")
+        .matcher(rest).find();
   }
 
   /**
-   * The same matcher on a genuine explicit-projection mismatch, and its rejection of a partition-specific reason with
-   * the same view and counts.
+   * The same matcher on a genuine explicit-projection mismatch, plus minimal self-checks: reversed counts, a
+   * partition/drift reason and bare counts are rejected; incidental context around a correct diagnostic is accepted.
    */
   @Test
   public void testExplicitArityMismatchIsTheOrdinaryDiagnostic() throws Exception {
@@ -337,11 +359,14 @@ public class OpenHouseViewIntegrationTest {
       assertOrdinaryArityMismatch(expectThrows(RuntimeException.class, () -> convertViewOnly(snapshot, "wider")),
           "reports.wider", 3, 2);
     }
-    RuntimeException partitionSpecific = new IllegalStateException("Unsupported partition drift for the view "
-        + "reports.wider: its output has 3 columns but its stored schema has 2");
-    expectThrows(AssertionError.class, () -> assertOrdinaryArityMismatch(partitionSpecific, "reports.wider", 3, 2));
-    RuntimeException countsOnly = new IllegalStateException("reports.wider failed: 3 / 2");
-    expectThrows(AssertionError.class, () -> assertOrdinaryArityMismatch(countsOnly, "reports.wider", 3, 2));
+    assertOrdinaryArityMismatch(new IllegalStateException("The view reports.wider (input: tracking.partitioned_events) "
+        + "has 3 output columns from its wildcard, but its stored schema has 2"), "reports.wider", 3, 2);
+    for (String rejected : Arrays.asList("The view reports.wider outputs 2 columns but its stored schema has 3",
+        "Unsupported partition drift for the view reports.wider: its output has 3 columns but its stored schema has 2",
+        "reports.wider failed: 3 / 2")) {
+      expectThrows(AssertionError.class,
+          () -> assertOrdinaryArityMismatch(new IllegalStateException(rejected), "reports.wider", 3, 2));
+    }
   }
 
   // ---------------------------------------------------------------------------------------------
