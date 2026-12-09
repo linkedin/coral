@@ -7,7 +7,6 @@ package com.linkedin.coral.hive.hive2rel;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 import org.apache.calcite.linq4j.Ord;
 import org.apache.calcite.plan.Convention;
@@ -27,6 +26,7 @@ import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.schema.Table;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlExplainFormat;
 import org.apache.calcite.sql.SqlExplainLevel;
@@ -34,17 +34,17 @@ import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
-import org.apache.calcite.sql.SqlOrderBy;
 import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlUnnestOperator;
-import org.apache.calcite.sql.SqlWith;
-import org.apache.calcite.sql.validate.SelectScope;
 import org.apache.calcite.sql.validate.SqlValidator;
-import org.apache.calcite.sql.validate.SqlValidatorScope;
+import org.apache.calcite.sql.validate.SqlValidatorNamespace;
+import org.apache.calcite.sql.validate.SqlValidatorTable;
+import org.apache.calcite.sql.validate.SqlValidatorUtil;
 import org.apache.calcite.sql2rel.SqlRexConvertletTable;
 import org.apache.calcite.sql2rel.SqlToRelConverter;
 
 import com.linkedin.coral.common.HiveUncollect;
+import com.linkedin.coral.common.IcebergCalciteTableAdapter;
 import com.linkedin.coral.common.catalog.CoralView;
 import com.linkedin.coral.common.functions.CoralSqlUnnestOperator;
 import com.linkedin.coral.common.types.StructField;
@@ -96,168 +96,159 @@ class HiveSqlToRelConverter extends SqlToRelConverter {
   }
 
   /**
-   * Converts the authored query of a catalog-native view and publishes its stored column names and order.
+   * Converts the authored query of a catalog-native view against the current captured inputs and publishes the stored
+   * column names and order by position.
    *
-   * <p>Without a top-level wildcard the stored names are assigned by position, which needs the same arity. With a
-   * wildcard, each stored column the wildcard published is bound to the current source column that has its original
-   * query output label, so columns later added to or removed from the base tables neither widen nor shift the
-   * output. Explicit select items around the wildcard keep their position relative to it. The binding uses the
-   * validated select list that Calcite expanded and fails rather than guess when a label is missing, unknown or
-   * ambiguous. The plan stays an ordinary projection over the converted query.
+   * <p>The visible outputs of the validated query ({@code RelRoot.fields}, not the width of the converted rel, which
+   * may carry hidden sort keys) are projected under the stored names, keeping their current types. When their count
+   * differs from the stored count, the view cannot publish and fails with the ordinary arity diagnostic; there is no
+   * truncation or name-based rebinding. The one exception is a sole {@code *} or {@code t.*} directly over one
+   * physical partitioned (or unpartitioned) table that has widened: see
+   * {@link #directStarOrdinals(DirectStar, SqlNode, RelRoot, int)}.
    */
   RelRoot convertNativeView(SqlNode query, CoralView view) {
-    SqlNodeList authoredItems = outputSelectList(query);
-    int starCount = 0;
-    int starIndex = -1;
-    if (authoredItems != null) {
-      for (int i = 0; i < authoredItems.size(); i++) {
-        if (isStar(authoredItems.get(i))) {
-          starCount++;
-          starIndex = i;
-        }
-      }
-    }
-    int authoredCount = authoredItems == null ? 0 : authoredItems.size();
-
+    // Eligibility is read from the authored query: validation replaces its select list and FROM item.
+    DirectStar candidate = DirectStar.of(query);
     SqlNode validated = validator.validate(query);
     RelRoot converted = convertValidated(validated, true, false);
-    RelNode result = converted.rel;
 
     List<StructField> stored = ((StructType) view.getSchema()).getFields();
     List<String> storedNames = new ArrayList<>(stored.size());
     for (StructField field : stored) {
       storedNames.add(field.getName());
     }
-    int outputs = result.getRowType().getFieldCount();
-
+    int visible = converted.fields.size();
     int[] sources;
-    if (starCount == 0) {
-      if (outputs != stored.size()) {
-        throw new IllegalStateException(
-            "The view " + view.name() + " outputs " + outputs + " columns but its stored schema has " + stored.size());
+    if (visible == stored.size()) {
+      sources = new int[visible];
+      for (int i = 0; i < visible; i++) {
+        sources[i] = converted.fields.get(i).left;
       }
-      sources = identity(outputs);
-    } else if (starCount == 1) {
-      sources = bindWildcard(view, validated, authoredCount, starIndex, outputs, stored.size());
     } else {
-      throw new IllegalStateException("The view " + view.name() + " has " + starCount
-          + " wildcards in its output, so its stored columns cannot be bound safely to query output labels");
+      sources = candidate == null || visible < stored.size() ? null
+          : directStarOrdinals(candidate, validated, converted, stored.size());
+      if (sources == null) {
+        throw new IllegalStateException(
+            "The view " + view.name() + " outputs " + visible + " columns but its stored schema has " + stored.size());
+      }
     }
     return publish(converted, sources, storedNames, validated.getKind());
   }
 
-  private int[] bindWildcard(CoralView view, SqlNode validated, int authoredCount, int starIndex, int outputs,
-      int storedCount) {
-    List<String> labels = view.getQueryColumnNames()
-        .orElseThrow(() -> new IllegalStateException(
-            "The view " + view.name() + " outputs a wildcard, so its query output labels (query column names) are "
-                + "needed to bind its stored columns, but none were supplied"));
+  /**
+   * The authored shape of a sole wildcard in a plain select over one table: {@code SELECT *} or {@code SELECT t.*},
+   * with at most a filter, directly over a plain table name or a table with an alias (and no column list).
+   * Joins, derived and CTE rows, mixed select items, DISTINCT, grouping, windows, ordering, limits and struct-field
+   * stars are not candidates.
+   */
+  private static final class DirectStar {
+    // Null for an unqualified star.
+    private final String qualifier;
+    private final String alias;
 
-    // The wildcard published storedRun columns originally and expands to currentRun columns now; the other select
-    // items are explicit and keep their count.
-    int explicitItems = authoredCount - 1;
-    int storedRun = storedCount - explicitItems;
-    int currentRun = outputs - explicitItems;
-    if (storedRun < 0 || currentRun < 0) {
-      throw new IllegalStateException("The view " + view.name() + " has " + storedCount + " stored columns and outputs "
-          + outputs + " columns now, which cannot be matched to its query output labels");
+    private DirectStar(String qualifier, String alias) {
+      this.qualifier = qualifier;
+      this.alias = alias;
     }
 
-    SqlNode outputSelect = outputSelect(validated);
-    List<SqlNode> expanded = null;
-    if (outputSelect instanceof SqlSelect) {
-      SqlValidatorScope scope = validator.getSelectScope((SqlSelect) outputSelect);
-      expanded = scope instanceof SelectScope ? ((SelectScope) scope).getExpandedSelectList() : null;
-    }
-    if (expanded == null || expanded.size() != outputs) {
-      throw new IllegalStateException(
-          "The view " + view.name() + " has no validated select list to bind its query output labels against");
-    }
-
-    int[] sources = new int[storedCount];
-    for (int i = 0; i < storedCount; i++) {
-      if (i < starIndex) {
-        sources[i] = i;
-      } else if (i >= starIndex + storedRun) {
-        sources[i] = starIndex + currentRun + (i - starIndex - storedRun);
-      } else {
-        sources[i] = bindLabel(view, labels.get(i), expanded, starIndex, currentRun);
+    static DirectStar of(SqlNode query) {
+      if (!(query instanceof SqlSelect)) {
+        return null;
       }
+      SqlSelect select = (SqlSelect) query;
+      SqlNodeList selectList = select.getSelectList();
+      if (select.isDistinct() || select.getGroup() != null || select.getHaving() != null
+          || (select.getWindowList() != null && select.getWindowList().size() > 0)
+          || (select.getOrderList() != null && select.getOrderList().size() > 0) || select.getOffset() != null
+          || select.getFetch() != null || selectList == null || selectList.size() != 1) {
+        return null;
+      }
+      SqlNode item = selectList.get(0);
+      if (!(item instanceof SqlIdentifier) || !((SqlIdentifier) item).isStar()) {
+        return null;
+      }
+      List<String> names = ((SqlIdentifier) item).names;
+      if (names.size() > 2) {
+        // t.s.* expands a struct field, not a table.
+        return null;
+      }
+      SqlNode from = select.getFrom();
+      if (leafTable(from) == null) {
+        return null;
+      }
+      return new DirectStar(names.size() == 2 ? names.get(0) : null, SqlValidatorUtil.getAlias(from, -1));
     }
-    return sources;
   }
 
-  private static int bindLabel(CoralView view, String label, List<SqlNode> expanded, int runStart, int runLength) {
-    int match = -1;
-    for (int j = runStart; j < runStart + runLength; j++) {
-      String source = sourceName(expanded.get(j));
-      if (source == null) {
-        throw new IllegalStateException("The view " + view.name() + " cannot match the query output label '" + label
-            + "' because wildcard column " + j + " does not resolve to a source column");
-      }
-      if (source.toLowerCase(Locale.ROOT).equals(label.toLowerCase(Locale.ROOT))) {
-        if (match >= 0) {
-          throw new IllegalStateException("The view " + view.name() + " cannot bind the query output label '" + label
-              + "' because more than one source column has that label");
-        }
-        match = j;
-      }
+  /** The table name of a plain FROM identifier or of one under a plain {@code AS alias}, otherwise null. */
+  private static SqlIdentifier leafTable(SqlNode from) {
+    if (from instanceof SqlIdentifier && !((SqlIdentifier) from).isStar()) {
+      return (SqlIdentifier) from;
     }
-    if (match < 0) {
-      throw new IllegalStateException("The view " + view.name() + " cannot bind the query output label '" + label
-          + "' because no source column has that label");
-    }
-    return match;
-  }
-
-  /** The source column an expanded select item names, looking through an alias, or null if it is not a column. */
-  private static String sourceName(SqlNode item) {
-    SqlNode node = item;
-    if (node.getKind() == SqlKind.AS) {
-      node = ((SqlCall) node).operand(0);
-    }
-    if (node instanceof SqlIdentifier && !((SqlIdentifier) node).isStar()) {
-      SqlIdentifier identifier = (SqlIdentifier) node;
-      return identifier.names.get(identifier.names.size() - 1);
+    if (from != null && from.getKind() == SqlKind.AS && ((SqlCall) from).operandCount() == 2
+        && ((SqlCall) from).operand(0) instanceof SqlIdentifier
+        && ((SqlCall) from).operand(1) instanceof SqlIdentifier) {
+      return ((SqlCall) from).operand(0);
     }
     return null;
   }
 
-  private static boolean isStar(SqlNode item) {
-    return item instanceof SqlIdentifier && ((SqlIdentifier) item).isStar();
-  }
-
-  private static SqlNodeList outputSelectList(SqlNode query) {
-    SqlNode select = outputSelect(query);
-    return select instanceof SqlSelect ? ((SqlSelect) select).getSelectList() : null;
-  }
-
-  /** The select whose select list names the output columns: the first select of a set operation, the body of WITH. */
-  private static SqlNode outputSelect(SqlNode query) {
-    SqlNode node = query;
-    while (node != null) {
-      if (node instanceof SqlSelect) {
-        return node;
-      } else if (node instanceof SqlWith) {
-        node = ((SqlWith) node).body;
-      } else if (node instanceof SqlOrderBy) {
-        node = ((SqlOrderBy) node).query;
-      } else if (node.getKind() == SqlKind.UNION || node.getKind() == SqlKind.INTERSECT
-          || node.getKind() == SqlKind.EXCEPT) {
-        node = ((SqlCall) node).operand(0);
-      } else {
+  /**
+   * Maps the stored output of a widened direct star to the original physical fields, or returns null when the
+   * mapping cannot be proven (the caller then reports the ordinary arity diagnostic).
+   *
+   * <p>It relies on a stable partition-source suffix: the stored output is the first {@code N - k} nonpartition
+   * fields of the current row followed by the {@code k} partition-source fields, which must be the last {@code k}
+   * fields of the current schema in schema order. The facts must be known (never inferred from absence), the visible
+   * star must be the identity over the full row of the bound physical table, and {@code N >= k}. The partition
+   * sources are located by their captured schema ordinals, never by name.
+   */
+  private int[] directStarOrdinals(DirectStar candidate, SqlNode validated, RelRoot converted, int stored) {
+    if (!(validated instanceof SqlSelect)) {
+      return null;
+    }
+    SqlNode from = ((SqlSelect) validated).getFrom();
+    SqlIdentifier leaf = leafTable(from);
+    if (leaf == null) {
+      return null;
+    }
+    if (candidate.qualifier != null && !validator.getCatalogReader().nameMatcher().matches(candidate.qualifier,
+        SqlValidatorUtil.getAlias(from, -1))) {
+      return null;
+    }
+    SqlValidatorNamespace namespace = validator.getNamespace(leaf);
+    SqlValidatorTable validatorTable = namespace == null ? null : namespace.getTable();
+    Table table = validatorTable == null ? null : validatorTable.unwrap(Table.class);
+    if (!(table instanceof IcebergCalciteTableAdapter)) {
+      return null;
+    }
+    List<Integer> partitionSources = ((IcebergCalciteTableAdapter) table).getPartitionSourceOrdinals().orElse(null);
+    int width = namespace.getRowType().getFieldCount();
+    int k = partitionSources == null ? 0 : partitionSources.size();
+    if (partitionSources == null || converted.fields.size() != width || stored < k) {
+      return null;
+    }
+    // The visible star is the identity over the full bound row.
+    for (int i = 0; i < width; i++) {
+      if (converted.fields.get(i).left != i) {
         return null;
       }
     }
-    return null;
-  }
-
-  private static int[] identity(int size) {
-    int[] ordinals = new int[size];
-    for (int i = 0; i < size; i++) {
-      ordinals[i] = i;
+    // The partition sources are exactly the last k columns of the current schema, in schema order.
+    for (int i = 0; i < k; i++) {
+      if (partitionSources.get(i) != width - k + i) {
+        return null;
+      }
     }
-    return ordinals;
+    int[] sources = new int[stored];
+    int nonPartition = stored - k;
+    for (int i = 0; i < nonPartition; i++) {
+      sources[i] = converted.fields.get(i).left;
+    }
+    for (int i = 0; i < k; i++) {
+      sources[nonPartition + i] = converted.fields.get(partitionSources.get(i)).left;
+    }
+    return sources;
   }
 
   /** Projects {@code sources} of the converted query under the stored names; no projection if it is already that. */

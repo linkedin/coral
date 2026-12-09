@@ -45,7 +45,6 @@ public final class CoralView implements CoralTable {
   private final String defaultCatalog;
   private final List<String> defaultNamespace;
   private final Map<String, String> properties;
-  private final List<String> queryColumnNames;
 
   private CoralView(Builder builder) {
     this.databaseName = builder.databaseName;
@@ -57,8 +56,6 @@ public final class CoralView implements CoralTable {
     this.defaultNamespace = builder.defaultNamespace == null ? null
         : Collections.unmodifiableList(new ArrayList<>(builder.defaultNamespace));
     this.properties = Collections.unmodifiableMap(new LinkedHashMap<>(builder.properties));
-    this.queryColumnNames = builder.queryColumnNames == null ? null
-        : Collections.unmodifiableList(new ArrayList<>(builder.queryColumnNames));
   }
 
   /**
@@ -138,21 +135,13 @@ public final class CoralView implements CoralTable {
     return Optional.empty();
   }
 
-  /**
-   * Returns the authoritative output labels of the original query, in stored-column order, when the provider
-   * supplied them. They identify the source columns a wildcard published.
-   */
-  public Optional<List<String>> getQueryColumnNames() {
-    return Optional.ofNullable(queryColumnNames);
-  }
-
   @Override
   public String toString() {
     return "CoralView{" + name() + "}";
   }
 
   /**
-   * Builder for {@link CoralView}. {@link #build()} validates the supplied query output labels.
+   * Builder for {@link CoralView}. {@link #build()} requires the SQL, dialect and stored schema.
    */
   public static final class Builder {
     private final String databaseName;
@@ -163,7 +152,6 @@ public final class CoralView implements CoralTable {
     private String defaultCatalog;
     private List<String> defaultNamespace;
     private Map<String, String> properties = Collections.emptyMap();
-    private List<String> queryColumnNames;
 
     private Builder(String databaseName, String viewName) {
       this.databaseName = checkNotNull(databaseName, "databaseName cannot be null");
@@ -203,30 +191,11 @@ public final class CoralView implements CoralTable {
       return this;
     }
 
-    /**
-     * Supplies the authoritative query output labels, in stored-column order. {@code null} means absent.
-     */
-    public Builder queryColumnNames(List<String> queryColumnNames) {
-      this.queryColumnNames = queryColumnNames;
-      return this;
-    }
-
     public CoralView build() {
       String name = databaseName + "." + viewName;
       checkArgument(sql != null && !sql.trim().isEmpty(), "View %s needs its authored SQL", name);
       checkArgument(dialect != null && !dialect.trim().isEmpty(), "View %s needs its source dialect", name);
       checkArgument(schema != null, "View %s needs its stored schema", name);
-      if (queryColumnNames != null) {
-        int arity = schema.getFields().size();
-        checkArgument(queryColumnNames.size() == arity,
-            "View %s has %s query output labels but its stored schema has %s columns", name, queryColumnNames.size(),
-            arity);
-        for (int i = 0; i < queryColumnNames.size(); i++) {
-          String label = queryColumnNames.get(i);
-          checkArgument(label != null && !label.isEmpty(), "View %s has an empty query output label at position %s",
-              name, i);
-        }
-      }
       return new CoralView(this);
     }
   }

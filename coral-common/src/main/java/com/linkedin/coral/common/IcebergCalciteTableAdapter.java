@@ -5,6 +5,9 @@
  */
 package com.linkedin.coral.common;
 
+import java.util.List;
+import java.util.Optional;
+
 import com.google.common.base.Preconditions;
 
 import org.apache.calcite.DataContext;
@@ -71,6 +74,15 @@ public class IcebergCalciteTableAdapter implements ScannableTable {
   private IcebergCalciteTableAdapter(CapturedIcebergTable coralTable) {
     Preconditions.checkNotNull(coralTable);
     this.coralTable = coralTable;
+  }
+
+  /**
+   * The captured partition-source ordinals of a table captured by a snapshot: see
+   * {@link CapturedIcebergTable#partitionSourceOrdinals()}. Empty (unavailable) for a table that is not captured.
+   */
+  public Optional<List<Integer>> getPartitionSourceOrdinals() {
+    return coralTable instanceof CapturedIcebergTable ? ((CapturedIcebergTable) coralTable).partitionSourceOrdinals()
+        : Optional.empty();
   }
 
   static IcebergCalciteTableAdapter captured(CapturedIcebergTable coralTable) {

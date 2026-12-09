@@ -5,11 +5,16 @@
  */
 package com.linkedin.coral.common.catalog;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+
+import javax.annotation.Nullable;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
@@ -54,8 +59,32 @@ public final class CoralCatalogSnapshot implements CoralCatalog, AutoCloseable {
    */
   public static CoralCatalogSnapshot open(CoralCatalog delegate, CoralView preloadedRoot) {
     checkNotNull(preloadedRoot, "preloadedRoot cannot be null");
+    return open(delegate, preloadedRoot, Collections.<String> emptySet());
+  }
+
+  /**
+   * Opens a snapshot over {@code delegate}, optionally seeded with an already loaded root view, for a caller that
+   * attests the given catalog aliases name {@code delegate} in every view's authoring context.
+   *
+   * <p>The recorded default catalog admission that uses the aliases is not yet enforced by this slice; the set is
+   * validated and copied only.
+   *
+   * @param verifiedSameProviderAliases exact alias names; null or blank entries are rejected
+   */
+  public static CoralCatalogSnapshot open(CoralCatalog delegate, @Nullable CoralView preloadedRoot,
+      Set<String> verifiedSameProviderAliases) {
+    checkNotNull(verifiedSameProviderAliases, "verifiedSameProviderAliases cannot be null");
+    Set<String> aliases = new HashSet<>();
+    for (String alias : verifiedSameProviderAliases) {
+      if (alias == null || alias.trim().isEmpty()) {
+        throw new IllegalArgumentException("A verified catalog alias cannot be null or blank");
+      }
+      aliases.add(alias);
+    }
     CoralCatalogSnapshot snapshot = new CoralCatalogSnapshot(delegate);
-    snapshot.captured.put(key(preloadedRoot.getDatabaseName(), preloadedRoot.getViewName()), preloadedRoot);
+    if (preloadedRoot != null) {
+      snapshot.captured.put(key(preloadedRoot.getDatabaseName(), preloadedRoot.getViewName()), preloadedRoot);
+    }
     return snapshot;
   }
 
