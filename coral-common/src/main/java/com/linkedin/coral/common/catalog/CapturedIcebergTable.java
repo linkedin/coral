@@ -57,15 +57,18 @@ public final class CapturedIcebergTable implements CoralTable {
 
   static CapturedIcebergTable capture(IcebergTable table) {
     checkNotNull(table, "table cannot be null");
-    org.apache.iceberg.Table iceberg = table.getIcebergTable();
     // Only the stock physical table, loaded as a plain BaseTable and wrapped without overriding the Coral schema or
     // property contract, exposes its unmodified metadata row. Other wrappers (including metadata tables, which also
-    // implement HasTableOperations over their base table's operations) present their own row and properties.
-    if (table.getClass() == IcebergTable.class && iceberg != null && iceberg.getClass() == BaseTable.class) {
-      // One metadata object supplies the schema, the properties and the partition sources.
-      TableMetadata metadata = ((BaseTable) iceberg).operations().current();
-      return new CapturedIcebergTable(table.name(), detachedProperties(metadata.properties()),
-          DetachedTypes.copy(IcebergToCoralTypeConverter.convert(metadata.schema())), partitionSources(metadata));
+    // implement HasTableOperations over their base table's operations) present their own row and properties. The
+    // exact outer class is checked first so a non-stock wrapper's raw table getter is never invoked.
+    if (table.getClass() == IcebergTable.class) {
+      org.apache.iceberg.Table iceberg = table.getIcebergTable();
+      if (iceberg != null && iceberg.getClass() == BaseTable.class) {
+        // One metadata object supplies the schema, the properties and the partition sources.
+        TableMetadata metadata = ((BaseTable) iceberg).operations().current();
+        return new CapturedIcebergTable(table.name(), detachedProperties(metadata.properties()),
+            DetachedTypes.copy(IcebergToCoralTypeConverter.convert(metadata.schema())), partitionSources(metadata));
+      }
     }
     CoralDataType schema = table.getSchema();
     if (!(schema instanceof StructType)) {
