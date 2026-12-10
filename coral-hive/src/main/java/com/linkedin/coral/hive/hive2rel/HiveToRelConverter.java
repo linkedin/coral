@@ -16,8 +16,6 @@ import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelRoot;
-import org.apache.calcite.rel.logical.LogicalProject;
-import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
@@ -158,15 +156,6 @@ public class HiveToRelConverter extends ToRelConverter {
         () -> convertLegacyView(processCoralTable(dbName, tableName, coralTable), tableName));
   }
 
-  /** An explicit projection of every output of {@code rel}, in order, under its own names. */
-  private static RelNode visibleProject(RelNode rel) {
-    List<RexNode> refs = new ArrayList<>();
-    for (int i = 0; i < rel.getRowType().getFieldCount(); i++) {
-      refs.add(rel.getCluster().getRexBuilder().makeInputRef(rel, i));
-    }
-    return LogicalProject.create(rel, refs, rel.getRowType().getFieldNames());
-  }
-
   private RelRoot convertLegacyView(SqlNode viewSqlNode, String tableName) {
     SqlNode sqlNode = viewSqlNode.accept(new FuzzyUnionSqlRewriter(tableName, this));
     return getSqlToRelConverter().convertQuery(sqlNode, true, true);
@@ -193,11 +182,9 @@ public class HiveToRelConverter extends ToRelConverter {
         throw new IllegalStateException("The view " + view.name() + " outputs " + root.fields.size()
             + " columns but its stored schema has " + publishedNames.size());
       }
-      RelNode rel = root.project();
+      RelNode rel = root.project(true);
       if (!rel.getRowType().getFieldNames().equals(publishedNames)) {
-        // An explicit projection first: createRename returns an Aggregate or DISTINCT root unchanged, which would
-        // drop the published names.
-        rel = RelOptUtil.createRename(visibleProject(rel), publishedNames);
+        rel = RelOptUtil.createRename(rel, publishedNames);
       }
       return RelRoot.of(rel, root.kind);
     });
