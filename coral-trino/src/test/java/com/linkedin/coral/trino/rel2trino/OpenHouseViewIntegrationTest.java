@@ -23,7 +23,9 @@ import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralView;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
+import com.linkedin.coral.schema.avro.RelToAvroSchemaConverter;
 import com.linkedin.coral.schema.avro.ViewToAvroSchemaConverter;
+import com.linkedin.coral.trino.trino2rel.parsetree.TrinoParserDriver;
 
 import static com.linkedin.coral.trino.rel2trino.OpenHouseViewFixtures.*;
 import static org.testng.Assert.*;
@@ -251,6 +253,32 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(avroFieldSchemas(resolution.avro), expected);
     assertSameAvroFieldLists(resolution.avro,
         ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", "region_counts"));
+  }
+
+  /**
+   * A view whose visible output is already a projection with an authored alias publishes its stored name everywhere:
+   * the authored label {@code authored-label} (not a valid Avro name) never reaches the plan, the Trino SQL or the
+   * same-plan and named Avro, which carry {@code published_id} with its actual type.
+   */
+  @Test
+  public void testProjectedAuthoredAliasPublishesStoredName() throws Exception {
+    provider.put("reports", "relabelled", sparkView("reports", "relabelled",
+        "SELECT id AS `authored-label` FROM tracking.events", struct(bigintField("published_id"))).build());
+
+    RelNode rel = new HiveToRelConverter(provider).convertView("reports", "relabelled");
+    assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("published_id"));
+    assertEquals(relTypes(rel), Collections.singletonList(SqlTypeName.BIGINT));
+    assertEquals(scannedTables(rel), Collections.singletonList("tracking.events"));
+    String trinoSql = new RelToTrinoConverter(provider).convert(rel);
+    assertEquals(topLevelOutputNames(TrinoParserDriver.parse(trinoSql)), Collections.singletonList("published_id"),
+        trinoSql);
+
+    Schema sameplan = new RelToAvroSchemaConverter(provider).convert(rel, false, false);
+    Map<String, Schema> expected = new LinkedHashMap<>();
+    expected.put("published_id", optional(Schema.Type.LONG));
+    assertEquals(avroFieldSchemas(sameplan), expected);
+    assertSameAvroFieldLists(sameplan,
+        ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", "relabelled"));
   }
 
   /**
