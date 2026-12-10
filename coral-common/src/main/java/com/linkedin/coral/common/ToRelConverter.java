@@ -7,7 +7,9 @@ package com.linkedin.coral.common;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
+import java.util.function.Supplier;
 
 import javax.annotation.Nonnull;
 
@@ -195,11 +197,26 @@ public abstract class ToRelConverter {
    * Processes a table/view using CoralCatalog (supports Hive and Iceberg tables).
    */
   private SqlNode processViewWithCoralCatalog(String dbName, String tableName) {
+    return processCoralTable(dbName, tableName, lookupCoralTable(dbName, tableName));
+  }
+
+  /**
+   * Looks the table/view up in the {@link CoralCatalog} this converter was created with.
+   *
+   * @throws RuntimeException if the catalog does not have it
+   */
+  protected final CoralTable lookupCoralTable(String dbName, String tableName) {
     CoralTable coralTable = coralCatalog.getTable(dbName, tableName);
     if (coralTable == null) {
       throw new RuntimeException("Table/view not found: " + dbName + "." + tableName);
     }
+    return coralTable;
+  }
 
+  /**
+   * Creates the parse tree for an already looked up Hive or Iceberg table/view.
+   */
+  protected final SqlNode processCoralTable(String dbName, String tableName, CoralTable coralTable) {
     String stringViewExpandedText;
     org.apache.hadoop.hive.metastore.api.Table table;
 
@@ -283,10 +300,18 @@ public abstract class ToRelConverter {
    */
   static class MultiSchemaPathCalciteCatalogReader extends CalciteCatalogReader {
 
+    // Schema paths of the native view being expanded, or null outside one; see withViewDefaultDatabase.
+    private List<List<String>> activeSchemaPaths;
+
     public MultiSchemaPathCalciteCatalogReader(CalciteSchema rootSchema, List<List<String>> schemaPathList,
         RelDataTypeFactory typeFactory, CalciteConnectionConfig config) {
       super(rootSchema, SqlNameMatchers.withCaseSensitive(config != null && config.caseSensitive()),
           Util.immutableCopy(schemaPathList), typeFactory, config);
+    }
+
+    @Override
+    public List<List<String>> getSchemaPaths() {
+      return activeSchemaPaths != null ? activeSchemaPaths : super.getSchemaPaths();
     }
   }
 
@@ -315,5 +340,35 @@ public abstract class ToRelConverter {
           getRelBuilder().getTypeFactory(), connectionConfig);
     }
     return catalogReader;
+  }
+
+  /**
+   * Returns the catalog this converter was created with, or null when it was created without a {@link CoralCatalog}.
+   */
+  protected final CoralCatalog getCoralCatalog() {
+    return coralCatalog;
+  }
+
+  /**
+   * Runs {@code expansion} with unqualified relation names resolving in {@code defaultDatabase} ({@code [hive, db]}
+   * ahead of {@code [hive]} and the empty path) instead of the converter's {@code hive.default}. Without a default
+   * database only {@code [hive]} and the empty path remain, so an explicit {@code db.table} still resolves and an
+   * unqualified name does not fall back to another database. The paths in effect before the call are restored when
+   * the expansion returns or throws, so nested expansions restore their parent's paths. It sets state on the one
+   * cached catalog reader, so, like the rest of the converter, it is not thread-safe.
+   */
+  protected final RelRoot withViewDefaultDatabase(Optional<String> defaultDatabase, Supplier<RelRoot> expansion) {
+    MultiSchemaPathCalciteCatalogReader reader = (MultiSchemaPathCalciteCatalogReader) getCalciteCatalogReader();
+    List<List<String>> previous = reader.activeSchemaPaths;
+    String root = coralCatalog != null ? CoralRootSchema.ROOT_SCHEMA : HiveSchema.ROOT_SCHEMA;
+    reader.activeSchemaPaths = defaultDatabase
+        .map(db -> ImmutableList.<List<String>> of(ImmutableList.of(root, db), ImmutableList.of(root),
+            ImmutableList.<String> of()))
+        .orElseGet(() -> ImmutableList.<List<String>> of(ImmutableList.of(root), ImmutableList.<String> of()));
+    try {
+      return expansion.get();
+    } finally {
+      reader.activeSchemaPaths = previous;
+    }
   }
 }

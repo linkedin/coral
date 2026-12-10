@@ -5,13 +5,18 @@
  */
 package com.linkedin.coral.hive.hive2rel;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.calcite.adapter.java.JavaTypeFactory;
 import org.apache.calcite.plan.RelOptCluster;
+import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
@@ -21,11 +26,15 @@ import org.apache.calcite.sql2rel.SqlRexConvertletTable;
 import org.apache.calcite.sql2rel.SqlToRelConverter;
 import org.apache.hadoop.hive.metastore.api.Table;
 
+import com.linkedin.coral.common.CoralRootSchema;
 import com.linkedin.coral.common.FuzzyUnionSqlRewriter;
 import com.linkedin.coral.common.HiveMetastoreClient;
 import com.linkedin.coral.common.HiveRelBuilder;
 import com.linkedin.coral.common.ToRelConverter;
 import com.linkedin.coral.common.catalog.CoralCatalog;
+import com.linkedin.coral.common.catalog.CoralTable;
+import com.linkedin.coral.common.catalog.CoralView;
+import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.hive.hive2rel.functions.HiveFunctionResolver;
 import com.linkedin.coral.hive.hive2rel.functions.StaticHiveFunctionRegistry;
 import com.linkedin.coral.hive.hive2rel.parsetree.ParseTreeBuilder;
@@ -46,6 +55,8 @@ import static com.linkedin.coral.hive.hive2rel.HiveSqlConformance.HIVE_SQL;
  * conversion process. This class abstracts that out.
  */
 public class HiveToRelConverter extends ToRelConverter {
+  private static final String SPARK_DIALECT = "spark";
+
   private final ParseTreeBuilder parseTreeBuilder;
   private SqlToRelConverter sqlToRelConverter;
   private final HiveFunctionResolver functionResolver =
@@ -111,6 +122,73 @@ public class HiveToRelConverter extends ToRelConverter {
               SqlToRelConverter.configBuilder().withRelBuilderFactory(HiveRelBuilder.LOGICAL_BUILDER).build());
     }
     return sqlToRelConverter;
+  }
+
+  /**
+   * Converts a view or table. A catalog-native {@link CoralView} supplied by the {@link CoralCatalog} is expanded from
+   * its authored SQL; everything else keeps the existing conversion.
+   */
+  @Override
+  public RelNode convertView(String hiveDbName, String hiveViewName) {
+    if (getCoralCatalog() == null) {
+      return super.convertView(hiveDbName, hiveViewName);
+    }
+    CoralTable coralTable = lookupCoralTable(hiveDbName, hiveViewName);
+    if (coralTable instanceof CoralView) {
+      return expandNativeView((CoralView) coralTable).rel;
+    }
+    return toRel(processCoralTable(hiveDbName, hiveViewName, coralTable));
+  }
+
+  /**
+   * The nested expansion {@link HiveViewExpander} requests for a view referenced from a query: a native view expands
+   * exactly as a named root does; any other view or table keeps the existing expansion.
+   */
+  RelRoot expandViewRoot(String dbName, String tableName) {
+    if (getCoralCatalog() == null) {
+      return convertLegacyView(processView(dbName, tableName), tableName);
+    }
+    CoralTable coralTable = lookupCoralTable(dbName, tableName);
+    if (coralTable instanceof CoralView) {
+      return expandNativeView((CoralView) coralTable);
+    }
+    // A Hive view reached from a native view resolves under the default database, as it does anywhere else.
+    return withViewDefaultDatabase(Optional.of(CoralRootSchema.DEFAULT_DB),
+        () -> convertLegacyView(processCoralTable(dbName, tableName, coralTable), tableName));
+  }
+
+  private RelRoot convertLegacyView(SqlNode viewSqlNode, String tableName) {
+    SqlNode sqlNode = viewSqlNode.accept(new FuzzyUnionSqlRewriter(tableName, this));
+    return getSqlToRelConverter().convertQuery(sqlNode, true, true);
+  }
+
+  /**
+   * Expands a Spark-authored native view through the existing parser, validator and converter, with its unqualified
+   * names resolving in its recorded default database. The visible outputs are published under the view's published
+   * names by position: the count must match, and a rename is added only when the names differ. Computed types are
+   * kept.
+   */
+  private RelRoot expandNativeView(CoralView view) {
+    if (!SPARK_DIALECT.equalsIgnoreCase(view.getDialect())) {
+      throw new UnsupportedOperationException("The view " + view.name() + " is authored in the '" + view.getDialect()
+          + "' dialect; only the " + SPARK_DIALECT + " dialect is supported (unsupported dialect)");
+    }
+    return withViewDefaultDatabase(view.getDefaultDatabase(), () -> {
+      RelRoot root = getSqlToRelConverter().convertQuery(toSqlNode(view.getSql(), null), true, true);
+      List<String> publishedNames = new ArrayList<>();
+      for (StructField field : view.getSchema().getFields()) {
+        publishedNames.add(field.getName());
+      }
+      if (root.fields.size() != publishedNames.size()) {
+        throw new IllegalStateException("The view " + view.name() + " outputs " + root.fields.size()
+            + " columns but its stored schema has " + publishedNames.size());
+      }
+      RelNode rel = root.project();
+      if (!rel.getRowType().getFieldNames().equals(publishedNames)) {
+        rel = RelOptUtil.createRename(rel, publishedNames);
+      }
+      return RelRoot.of(rel, root.kind);
+    });
   }
 
   @Override
