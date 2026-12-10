@@ -66,6 +66,8 @@ public abstract class ToRelConverter {
   private final SqlRexConvertletTable convertletTable = getConvertletTable();
   private CalciteCatalogReader catalogReader;
   private RelBuilder relBuilder;
+  // Native view scopes currently held on the catalog reader by withViewDefaultDatabase; zero outside one.
+  private int nativeScopes;
 
   protected abstract SqlRexConvertletTable getConvertletTable();
 
@@ -358,17 +360,36 @@ public abstract class ToRelConverter {
    * cached catalog reader, so, like the rest of the converter, it is not thread-safe.
    */
   protected final RelRoot withViewDefaultDatabase(Optional<String> defaultDatabase, Supplier<RelRoot> expansion) {
+    String root = coralCatalog != null ? CoralRootSchema.ROOT_SCHEMA : HiveSchema.ROOT_SCHEMA;
+    return withActiveSchemaPaths(
+        defaultDatabase
+            .map(db -> ImmutableList.<List<String>> of(ImmutableList.of(root, db), ImmutableList.of(root),
+                ImmutableList.<String> of()))
+            .orElseGet(() -> ImmutableList.<List<String>> of(ImmutableList.of(root), ImmutableList.<String> of())),
+        expansion);
+  }
+
+  /**
+   * Runs {@code expansion} outside any native view's scope, with the converter's own paths ({@code hive.default}). It
+   * suspends only a scope that {@link #withViewDefaultDatabase} is currently holding and restores it afterwards; when
+   * no native view is being expanded it does nothing and does not touch the catalog reader, so a converter that
+   * supplies its own reader behaves as before.
+   */
+  protected final RelRoot withoutViewDefaultDatabase(Supplier<RelRoot> expansion) {
+    return nativeScopes == 0 ? expansion.get() : withActiveSchemaPaths(null, expansion);
+  }
+
+  private RelRoot withActiveSchemaPaths(List<List<String>> paths, Supplier<RelRoot> expansion) {
     MultiSchemaPathCalciteCatalogReader reader = (MultiSchemaPathCalciteCatalogReader) getCalciteCatalogReader();
     List<List<String>> previous = reader.activeSchemaPaths;
-    String root = coralCatalog != null ? CoralRootSchema.ROOT_SCHEMA : HiveSchema.ROOT_SCHEMA;
-    reader.activeSchemaPaths = defaultDatabase
-        .map(db -> ImmutableList.<List<String>> of(ImmutableList.of(root, db), ImmutableList.of(root),
-            ImmutableList.<String> of()))
-        .orElseGet(() -> ImmutableList.<List<String>> of(ImmutableList.of(root), ImmutableList.<String> of()));
+    int previousScopes = nativeScopes;
+    reader.activeSchemaPaths = paths;
+    nativeScopes = paths == null ? 0 : previousScopes + 1;
     try {
       return expansion.get();
     } finally {
       reader.activeSchemaPaths = previous;
+      nativeScopes = previousScopes;
     }
   }
 }

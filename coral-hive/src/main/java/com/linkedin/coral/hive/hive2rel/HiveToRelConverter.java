@@ -8,7 +8,6 @@ package com.linkedin.coral.hive.hive2rel;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.calcite.adapter.java.JavaTypeFactory;
@@ -17,6 +16,8 @@ import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelRoot;
+import org.apache.calcite.rel.logical.LogicalProject;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
@@ -26,7 +27,6 @@ import org.apache.calcite.sql2rel.SqlRexConvertletTable;
 import org.apache.calcite.sql2rel.SqlToRelConverter;
 import org.apache.hadoop.hive.metastore.api.Table;
 
-import com.linkedin.coral.common.CoralRootSchema;
 import com.linkedin.coral.common.FuzzyUnionSqlRewriter;
 import com.linkedin.coral.common.HiveMetastoreClient;
 import com.linkedin.coral.common.HiveRelBuilder;
@@ -152,9 +152,19 @@ public class HiveToRelConverter extends ToRelConverter {
     if (coralTable instanceof CoralView) {
       return expandNativeView((CoralView) coralTable);
     }
-    // A Hive view reached from a native view resolves under the default database, as it does anywhere else.
-    return withViewDefaultDatabase(Optional.of(CoralRootSchema.DEFAULT_DB),
+    // A Hive view reached from a native view resolves under the converter's own default database, as it does
+    // anywhere else; outside a native view this changes nothing.
+    return withoutViewDefaultDatabase(
         () -> convertLegacyView(processCoralTable(dbName, tableName, coralTable), tableName));
+  }
+
+  /** An explicit projection of every output of {@code rel}, in order, under its own names. */
+  private static RelNode visibleProject(RelNode rel) {
+    List<RexNode> refs = new ArrayList<>();
+    for (int i = 0; i < rel.getRowType().getFieldCount(); i++) {
+      refs.add(rel.getCluster().getRexBuilder().makeInputRef(rel, i));
+    }
+    return LogicalProject.create(rel, refs, rel.getRowType().getFieldNames());
   }
 
   private RelRoot convertLegacyView(SqlNode viewSqlNode, String tableName) {
@@ -185,7 +195,9 @@ public class HiveToRelConverter extends ToRelConverter {
       }
       RelNode rel = root.project();
       if (!rel.getRowType().getFieldNames().equals(publishedNames)) {
-        rel = RelOptUtil.createRename(rel, publishedNames);
+        // An explicit projection first: createRename returns an Aggregate or DISTINCT root unchanged, which would
+        // drop the published names.
+        rel = RelOptUtil.createRename(visibleProject(rel), publishedNames);
       }
       return RelRoot.of(rel, root.kind);
     });
