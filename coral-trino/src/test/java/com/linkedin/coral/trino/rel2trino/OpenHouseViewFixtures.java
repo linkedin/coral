@@ -32,6 +32,9 @@ import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.hadoop.hive.metastore.api.FieldSchema;
+import org.apache.hadoop.hive.metastore.api.SerDeInfo;
+import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.TableMetadata;
@@ -43,6 +46,7 @@ import org.apache.iceberg.types.Types;
 import com.linkedin.coral.common.catalog.CoralCatalog;
 import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.CoralView;
+import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.IcebergTable;
 import com.linkedin.coral.common.types.CoralTypeKind;
 import com.linkedin.coral.common.types.PrimitiveType;
@@ -149,6 +153,27 @@ final class OpenHouseViewFixtures {
 
   static StructField stringField(String name) {
     return StructField.of(name, VarcharType.of(Integer.MAX_VALUE, true));
+  }
+
+  /** A legacy Hive metastore view with the given expanded text and one stored BIGINT column per name. */
+  static HiveTable hiveView(String db, String name, String expandedSql, String... columns) {
+    org.apache.hadoop.hive.metastore.api.Table view = new org.apache.hadoop.hive.metastore.api.Table();
+    view.setDbName(db);
+    view.setTableName(name);
+    view.setTableType("VIRTUAL_VIEW");
+    view.setViewOriginalText(expandedSql);
+    view.setViewExpandedText(expandedSql);
+    List<FieldSchema> fieldSchemas = new ArrayList<>();
+    for (String column : columns) {
+      fieldSchemas.add(new FieldSchema(column, "bigint", null));
+    }
+    StorageDescriptor sd = new StorageDescriptor();
+    sd.setCols(fieldSchemas);
+    sd.setSerdeInfo(new SerDeInfo());
+    view.setSd(sd);
+    view.setPartitionKeys(Collections.emptyList());
+    view.setParameters(new HashMap<>());
+    return new HiveTable(view);
   }
 
   /** A Spark-authored view whose recorded default database is its own database. */

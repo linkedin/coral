@@ -14,6 +14,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import org.apache.avro.Schema;
+import org.apache.calcite.prepare.CalciteCatalogReader;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.testng.annotations.BeforeMethod;
@@ -227,6 +228,57 @@ public class OpenHouseViewIntegrationTest {
         () -> assertArityReason(
             new IllegalStateException("The view reports.too_wide outputs 1 columns but its stored schema has 2"),
             "reports.too_wide", 2, 1));
+  }
+
+  /**
+   * An aggregate root (no top-level projection to rename) still publishes its stored names: the computed
+   * {@code count(*)} is published as {@code event_count} with its actual BIGINT type in the plan, in the emitted
+   * Trino SQL and in the same-plan and named Avro.
+   */
+  @Test
+  public void testAggregateRootPublishesStoredNames() throws Exception {
+    provider.put("reports", "region_counts",
+        sparkView("reports", "region_counts", "SELECT region, count(*) FROM tracking.events GROUP BY region",
+            struct(stringField("region"), bigintField("event_count"))).build());
+
+    Resolution resolution = resolve(provider, "reports", "region_counts");
+    assertEquals(resolution.rel.getRowType().getFieldNames(), Arrays.asList("region", "event_count"));
+    assertEquals(relTypes(resolution.rel), Arrays.asList(SqlTypeName.VARCHAR, SqlTypeName.BIGINT));
+    assertEquals(topLevelOutputNames(resolution.trino), Arrays.asList("region", "event_count"), resolution.trinoSql);
+    Map<String, Schema> expected = new LinkedHashMap<>();
+    expected.put("region", optional(Schema.Type.STRING));
+    expected.put("event_count", optional(Schema.Type.LONG));
+    assertEquals(avroFieldSchemas(resolution.avro), expected);
+    assertSameAvroFieldLists(resolution.avro,
+        ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", "region_counts"));
+  }
+
+  /**
+   * Legacy-only conversion keeps working with a converter subclass that supplies an ordinary Calcite catalog reader
+   * through the existing protected override: an ordinary query over a legacy Hive view resolves the view's unqualified
+   * name in {@code default}, as before. (Native views are not required to work with such readers.)
+   */
+  @Test
+  public void testLegacyHiveViewWorksWithCustomCatalogReader() throws Exception {
+    provider.put("legacy", "hv", hiveView("legacy", "hv", "SELECT id FROM events", "id"));
+    HiveToRelConverter converter = new HiveToRelConverter(provider) {
+      private CalciteCatalogReader plain;
+
+      @Override
+      protected CalciteCatalogReader getCalciteCatalogReader() {
+        if (plain == null) {
+          CalciteCatalogReader stock = super.getCalciteCatalogReader();
+          plain = new CalciteCatalogReader(stock.getRootSchema(), stock.nameMatcher(), stock.getSchemaPaths(),
+              stock.getTypeFactory(), stock.getConfig()) {
+          };
+        }
+        return plain;
+      }
+    };
+
+    RelNode rel = converter.convertSql("SELECT id FROM legacy.hv");
+    assertEquals(scannedTables(rel), Collections.singletonList("default.events"));
+    assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
   }
 
   /**
