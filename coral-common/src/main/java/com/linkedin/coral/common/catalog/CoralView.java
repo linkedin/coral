@@ -32,9 +32,19 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * ({@code db.table}, or {@code table} resolved in {@link #getDefaultDatabase() the recorded default database}), and an
  * acyclic chain of views. The output is published by position under the published column names; the number of visible
  * output columns must equal the number of published columns, and computed types are kept (they are not compared with
- * or cast to the published types). Not supported: other dialects, a recorded catalog other than the provider's own,
- * and cyclic definitions. No UNION rewrite is applied to native views, as it is for Hive views stored in the
- * metastore, and native UDF metadata is not supported.
+ * or cast to the published types). The one exception is a sole {@code *} or {@code t.*}, with at most a filter,
+ * directly over one physical Iceberg table whose current row has grown: the published columns are then the first
+ * {@code N - k} columns of the current row followed by its {@code k} trailing partition-source columns ({@code k} is
+ * zero for a table known to be unpartitioned). This presumes the same physical table, additions only immediately before
+ * an unchanged set of last-positioned partition sources (or at the end, when unpartitioned), and no rename, removal or
+ * reorder. Coral cannot verify the historical table, its layout, partition sources or original width, so an undetected
+ * violation of these assumptions, including a provider's published schema that is simply too short even though the
+ * table never changed, silently publishes shifted columns under the published names with their current types. A default {@code ADD COLUMN} on a partitioned table whose sources are last lands
+ * after them and keeps the ordinary mismatch error, as do other shapes (explicit projections, joins, derived rows,
+ * sets, DISTINCT, ORDER BY, LIMIT, predicate sub-queries) and tables whose partition facts are not available from an
+ * ordinary physical table. Not supported: other dialects, a recorded catalog other than the provider's own, and cyclic
+ * definitions. No UNION rewrite is applied to native views, as it is for Hive views stored in the metastore, and native
+ * UDF metadata is not supported.
  */
 public final class CoralView implements CoralTable {
 

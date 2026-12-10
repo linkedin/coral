@@ -16,12 +16,20 @@ import java.util.TreeSet;
 import org.apache.avro.Schema;
 import org.apache.calcite.prepare.CalciteCatalogReader;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelRoot;
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql2rel.SqlToRelConverter;
+import org.apache.iceberg.PartitionSpec;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.CoralView;
+import com.linkedin.coral.common.catalog.IcebergTable;
+import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
 import com.linkedin.coral.schema.avro.RelToAvroSchemaConverter;
 import com.linkedin.coral.schema.avro.ViewToAvroSchemaConverter;
@@ -339,5 +347,373 @@ public class OpenHouseViewIntegrationTest {
             "(?is)^(?=.*reports\\.other_dialect)(?=.*\\btrino\\b)(?=.*\\bdialect\\b)"
                 + "(?=.*\\b(?:unsupported|not supported|only|cannot)\\b)"),
         "Expected an unsupported-dialect reason naming the view and dialect:\n" + chainMessages(failure));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A sole direct star over one physical Iceberg table after allowed column additions
+  // ---------------------------------------------------------------------------------------------
+
+  private static Schema optional(Schema schema) {
+    return Schema.createUnion(Schema.create(Schema.Type.NULL), schema);
+  }
+
+  /** Iceberg columns with field ids in order: {@code id} is a long, every other column a string. */
+  private static org.apache.iceberg.Schema schemaOf(String... columns) {
+    org.apache.iceberg.types.Types.NestedField[] fields =
+        new org.apache.iceberg.types.Types.NestedField[columns.length];
+    for (int i = 0; i < columns.length; i++) {
+      fields[i] = org.apache.iceberg.types.Types.NestedField.optional(i + 1, columns[i], columns[i].equals("id")
+          ? org.apache.iceberg.types.Types.LongType.get() : org.apache.iceberg.types.Types.StringType.get());
+    }
+    return new org.apache.iceberg.Schema(fields);
+  }
+
+  private org.apache.iceberg.Table putTable(String db, String name, org.apache.iceberg.Schema schema,
+      PartitionSpec spec) {
+    org.apache.iceberg.Table table = liveIcebergTable(db, name, schema, spec, Collections.emptyMap());
+    provider.put(db, name, new IcebergTable(table));
+    return table;
+  }
+
+  private static List<Boolean> relNullability(RelNode rel) {
+    List<Boolean> nullability = new java.util.ArrayList<>();
+    for (org.apache.calcite.rel.type.RelDataTypeField field : rel.getRowType().getFieldList()) {
+      nullability.add(field.getType().isNullable());
+    }
+    return nullability;
+  }
+
+  /**
+   * Self-check of the single-table Trino readers used below: an alias hides the table's own name, a bare or
+   * table-qualified column is visible only without an alias, a column must exist in the table, and a column-alias list
+   * is rejected rather than ignored.
+   */
+  @Test
+  public void testSingleTableTrinoReadersFollowVisibleScope() {
+    assertEquals(
+        trinoSingleTableOutputs(TrinoParserDriver.parse("SELECT x.id AS a, label FROM tracking.events AS x"), provider),
+        Arrays.asList("a=tracking.events.id", "label=tracking.events.label"));
+    assertEquals(
+        trinoSingleTableWhere(TrinoParserDriver.parse("SELECT id FROM tracking.events WHERE events.id > 0"), provider),
+        Collections.singletonList("tracking.events.id > 0"));
+    assertEquals(
+        trinoSingleTableOutputs(TrinoParserDriver.parse("SELECT tracking.events.id FROM tracking.events"), provider),
+        Collections.singletonList("id=tracking.events.id"));
+    for (String hidden : Arrays.asList("SELECT events.id FROM tracking.events AS x",
+        "SELECT tracking.events.id FROM tracking.events x", "SELECT y.id FROM tracking.events x",
+        "SELECT x.region_key FROM tracking.events x", "SELECT x.a FROM tracking.events AS x (a, b, c)")) {
+      expectThrows(AssertionError.class, () -> trinoSingleTableOutputs(TrinoParserDriver.parse(hidden), provider));
+    }
+  }
+
+  /**
+   * A sole {@code T.*} (ordinary alias, case-different qualifier, scalar filter) in a view whose recorded default
+   * database {@code tracking} is not its own keeps its stored output after a column is added just before the
+   * partition-source suffix. {@code tracking.parted(id, event_time, region_key)} is partitioned by
+   * {@code bucket(region_key, 8)}, {@code truncate(region_key, 4)} and {@code day(event_time)}: two distinct sources
+   * listed in the reverse of their schema order, with partition field names unlike the sources, and stored aliases
+   * unlike either. The stored names bind to {@code id}, {@code event_time} and {@code region_key} (never
+   * {@code new_data}) with their current types; the scan stays full width and the filter stays, in the plan and in
+   * the parsed Trino SQL, and the same-plan Avro matches the named Avro. The physical {@code id} is a required long
+   * while its stored declaration {@code key} is an optional string: the current type is published, never the stored
+   * one, i.e. BIGINT in the plan (nullable, as Coral already types every physical scan column) and a non-null long in
+   * the Avro, which follows the physical field. A parent reading the child through an alias reads its published row;
+   * the explicit projection is unaffected.
+   */
+  @Test
+  public void testDirectStarKeepsStoredColumnsOverPartitionSuffixAfterAddition() throws Exception {
+    org.apache.iceberg.Schema schema = new org.apache.iceberg.Schema(
+        org.apache.iceberg.types.Types.NestedField.required(1, "id", org.apache.iceberg.types.Types.LongType.get()),
+        org.apache.iceberg.types.Types.NestedField.optional(2, "event_time",
+            org.apache.iceberg.types.Types.TimestampType.withZone()),
+        org.apache.iceberg.types.Types.NestedField.optional(3, "region_key",
+            org.apache.iceberg.types.Types.StringType.get()));
+    PartitionSpec spec =
+        PartitionSpec.builderFor(schema).bucket("region_key", 8).truncate("region_key", 4).day("event_time").build();
+    List<Integer> specSources = new java.util.ArrayList<>();
+    for (org.apache.iceberg.PartitionField partitionField : spec.fields()) {
+      specSources.add(partitionField.sourceId());
+    }
+    assertEquals(specSources, Arrays.asList(3, 3, 2), "Fixture: spec sources in reverse schema order");
+    org.apache.iceberg.Table parted = putTable("tracking", "parted", schema, spec);
+    // The stored declaration of the required physical id is an optional string.
+    StructType stored = struct(stringField("key"), timestampField("day"), stringField("region"));
+    provider.put("reports", "parted_star",
+        CoralView.builder("reports", "parted_star").sql("SELECT T.* FROM parted t WHERE t.id > 0").dialect("spark")
+            .schema(stored).defaultNamespace(Collections.singletonList("tracking")).build());
+    provider.put("reports", "parted_explicit",
+        sparkView("reports", "parted_explicit", "SELECT id, event_time, region_key FROM tracking.parted", stored)
+            .build());
+    provider.put("reports", "parted_parent", sparkView("reports", "parted_parent",
+        "SELECT c.region, c.key FROM parted_star c", struct(stringField("region"), bigintField("key"))).build());
+    Schema micros = org.apache.avro.LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
+
+    for (int generation = 0; generation < 2; generation++) {
+      if (generation == 1) {
+        parted.updateSchema().addColumn("new_data", org.apache.iceberg.types.Types.StringType.get())
+            .moveBefore("new_data", "event_time").commit();
+      }
+      String scanRow = generation == 0 ? "tracking.parted[id, event_time, region_key]"
+          : "tracking.parted[id, new_data, event_time, region_key]";
+      for (String view : Arrays.asList("parted_star", "parted_explicit")) {
+        Resolution resolution = resolve(provider, "reports", view);
+        String context = view + " generation " + generation + "\n" + resolution.trinoSql;
+        boolean filtered = view.equals("parted_star");
+        assertEquals(resolution.rel.getRowType().getFieldNames(), Arrays.asList("key", "day", "region"), context);
+        assertEquals(relTypes(resolution.rel),
+            Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.TIMESTAMP, SqlTypeName.VARCHAR), context);
+        assertEquals(relNullability(resolution.rel), Arrays.asList(true, true, true), context);
+        assertEquals(outputOrigins(resolution.rel), Arrays.asList(origins("tracking.parted.id"),
+            origins("tracking.parted.event_time"), origins("tracking.parted.region_key")), context);
+        assertEquals(scanRows(resolution.rel), Collections.singletonList(scanRow), context);
+        assertEquals(filterConjuncts(resolution.rel),
+            filtered ? Collections.singletonList("[tracking.parted.id] > 0") : Collections.emptyList(), context);
+        assertEquals(trinoSingleTableOutputs(resolution.trino, provider), Arrays.asList("key=tracking.parted.id",
+            "day=tracking.parted.event_time", "region=tracking.parted.region_key"), context);
+        assertEquals(trinoSingleTableWhere(resolution.trino, provider),
+            filtered ? Collections.singletonList("tracking.parted.id > 0") : Collections.emptyList(), context);
+        Map<String, Schema> expected = new LinkedHashMap<>();
+        expected.put("key", Schema.create(Schema.Type.LONG));
+        expected.put("day", optional(micros));
+        expected.put("region", optional(Schema.Type.STRING));
+        assertEquals(avroFieldNames(resolution.avro), Arrays.asList("key", "day", "region"), context);
+        assertEquals(avroFieldSchemas(resolution.avro), expected, context);
+        assertSameAvroFieldLists(resolution.avro,
+            ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", view));
+      }
+      Resolution parent = resolve(provider, "reports", "parted_parent");
+      String context = "parted_parent generation " + generation + "\n" + parent.trinoSql;
+      assertEquals(parent.rel.getRowType().getFieldNames(), Arrays.asList("region", "key"), context);
+      assertEquals(relTypes(parent.rel), Arrays.asList(SqlTypeName.VARCHAR, SqlTypeName.BIGINT), context);
+      assertEquals(relNullability(parent.rel), Arrays.asList(true, true), context);
+      assertEquals(outputOrigins(parent.rel),
+          Arrays.asList(origins("tracking.parted.region_key"), origins("tracking.parted.id")), context);
+      assertEquals(scanRows(parent.rel), Collections.singletonList(scanRow), context);
+      assertEquals(trinoSingleTableOutputs(parent.trino, provider),
+          Arrays.asList("region=tracking.parted.region_key", "key=tracking.parted.id"), context);
+      assertEquals(trinoSingleTableWhere(parent.trino, provider), Collections.singletonList("tracking.parted.id > 0"),
+          context);
+      Map<String, Schema> expected = new LinkedHashMap<>();
+      expected.put("region", optional(Schema.Type.STRING));
+      expected.put("key", Schema.create(Schema.Type.LONG));
+      assertEquals(avroFieldNames(parent.avro), Arrays.asList("region", "key"), context);
+      assertEquals(avroFieldSchemas(parent.avro), expected, context);
+      assertSameAvroFieldLists(parent.avro,
+          ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", "parted_parent"));
+    }
+  }
+
+  /**
+   * A sole unqualified {@code *} over a truly unpartitioned table is the append-only case: after an appended column
+   * the view publishes the first stored-width physical columns under its stored names, and a parent star over that
+   * named child reads the child's published row. An ordinary query and a legacy Hive view's expanded projection over
+   * the same table are unchanged.
+   */
+  @Test
+  public void testDirectStarOverUnpartitionedTableKeepsStoredPrefixAfterAppend() throws Exception {
+    org.apache.iceberg.Table plain =
+        putTable("tracking", "plain", schemaOf("id", "title"), PartitionSpec.unpartitioned());
+    provider.put("reports", "plain_star", sparkView("reports", "plain_star", "SELECT * FROM tracking.plain",
+        struct(bigintField("a_id"), stringField("a_title"))).build());
+    provider.put("reports", "plain_parent", sparkView("reports", "plain_parent", "SELECT * FROM plain_star",
+        struct(bigintField("p_id"), stringField("p_title"))).build());
+    provider.put("legacy", "plain_hv",
+        hiveView("legacy", "plain_hv", "SELECT id, title FROM tracking.plain", "id", "title"));
+
+    for (int generation = 0; generation < 2; generation++) {
+      if (generation == 1) {
+        plain.updateSchema().addColumn("added", org.apache.iceberg.types.Types.StringType.get()).commit();
+      }
+      String scanRow = generation == 0 ? "tracking.plain[id, title]" : "tracking.plain[id, title, added]";
+      for (String view : Arrays.asList("plain_star", "plain_parent")) {
+        Resolution resolution = resolve(provider, "reports", view);
+        String context = view + " generation " + generation + "\n" + resolution.trinoSql;
+        String prefix = view.equals("plain_star") ? "a_" : "p_";
+        assertEquals(resolution.rel.getRowType().getFieldNames(), Arrays.asList(prefix + "id", prefix + "title"),
+            context);
+        assertEquals(relTypes(resolution.rel), Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.VARCHAR), context);
+        assertEquals(outputOrigins(resolution.rel),
+            Arrays.asList(origins("tracking.plain.id"), origins("tracking.plain.title")), context);
+        assertEquals(scanRows(resolution.rel), Collections.singletonList(scanRow), context);
+        assertEquals(trinoSingleTableOutputs(resolution.trino, provider),
+            Arrays.asList(prefix + "id=tracking.plain.id", prefix + "title=tracking.plain.title"), context);
+        Map<String, Schema> expected = new LinkedHashMap<>();
+        expected.put(prefix + "id", optional(Schema.Type.LONG));
+        expected.put(prefix + "title", optional(Schema.Type.STRING));
+        assertEquals(avroFieldNames(resolution.avro), Arrays.asList(prefix + "id", prefix + "title"), context);
+        assertEquals(avroFieldSchemas(resolution.avro), expected, context);
+        assertSameAvroFieldLists(resolution.avro,
+            ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", view));
+      }
+    }
+    HiveToRelConverter converter = new HiveToRelConverter(provider);
+    assertEquals(converter.convertSql("SELECT * FROM tracking.plain").getRowType().getFieldNames(),
+        Arrays.asList("id", "title", "added"));
+    assertEquals(converter.convertSql("SELECT * FROM legacy.plain_hv").getRowType().getFieldNames(),
+        Arrays.asList("id", "title"));
+  }
+
+  @DataProvider(name = "validatedRowMismatch")
+  public Object[][] validatedRowMismatch() {
+    return new Object[][] { { "none" }, { "name" }, { "type" }, { "nullability" } };
+  }
+
+  /**
+   * Widening also requires the validated SELECT row to agree with the bound scan, in order, by name, type and
+   * nullability, not only by width. The converter's own converter is wrapped so that every root it returns (whether
+   * or not it validates the query itself) keeps its real plan, bound scan and visible columns but has its first
+   * validated field's name, type or nullability changed: the sole {@code *} over the grown unpartitioned table then
+   * gives the ordinary arity reason. Unchanged ({@code none}), the same wrapped path still publishes the stored prefix.
+   */
+  @Test(dataProvider = "validatedRowMismatch")
+  public void testWideningRequiresValidatedRowToMatchBoundScan(String mismatch) throws Exception {
+    org.apache.iceberg.Table plain =
+        putTable("tracking", "plain", schemaOf("id", "title"), PartitionSpec.unpartitioned());
+    provider.put("reports", "plain_star", sparkView("reports", "plain_star", "SELECT * FROM tracking.plain",
+        struct(bigintField("a_id"), stringField("a_title"))).build());
+    plain.updateSchema().addColumn("added", org.apache.iceberg.types.Types.StringType.get()).commit();
+    int[] alteredRoots = new int[1];
+    HiveToRelConverter converter = new HiveToRelConverter(provider) {
+      private SqlToRelConverter wrapper;
+
+      @Override
+      protected SqlToRelConverter getSqlToRelConverter() {
+        SqlToRelConverter real = super.getSqlToRelConverter();
+        if (wrapper == null) {
+          wrapper = new SqlToRelConverter(null, getSqlValidator(), getCalciteCatalogReader(), real.getCluster(),
+              getConvertletTable(), SqlToRelConverter.configBuilder().build()) {
+            @Override
+            public RelRoot convertQuery(SqlNode query, boolean needsValidation, boolean top) {
+              alteredRoots[0]++;
+              return withValidatedFieldChanged(real.convertQuery(query, needsValidation, top), mismatch);
+            }
+          };
+        }
+        return wrapper;
+      }
+    };
+
+    if (mismatch.equals("none")) {
+      RelNode rel = converter.convertView("reports", "plain_star");
+      assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("a_id", "a_title"));
+      assertEquals(outputOrigins(rel), Arrays.asList(origins("tracking.plain.id"), origins("tracking.plain.title")));
+      assertEquals(scanRows(rel), Collections.singletonList("tracking.plain[id, title, added]"));
+    } else {
+      assertArityReason(expectThrows(RuntimeException.class, () -> converter.convertView("reports", "plain_star")),
+          "reports.plain_star", 3, 2);
+    }
+    assertTrue(alteredRoots[0] > 0, "The view's query went through the wrapped converter");
+  }
+
+  /** {@code root} with the first field of its validated row renamed, retyped or with flipped nullability. */
+  private static RelRoot withValidatedFieldChanged(RelRoot root, String mismatch) {
+    if (mismatch.equals("none")) {
+      return root;
+    }
+    RelDataTypeFactory typeFactory = root.rel.getCluster().getTypeFactory();
+    List<String> names = new java.util.ArrayList<>(root.validatedRowType.getFieldNames());
+    List<RelDataType> types = new java.util.ArrayList<>();
+    for (org.apache.calcite.rel.type.RelDataTypeField field : root.validatedRowType.getFieldList()) {
+      types.add(field.getType());
+    }
+    RelDataType first = types.get(0);
+    if (mismatch.equals("name")) {
+      names.set(0, "renamed");
+    } else if (mismatch.equals("type")) {
+      types.set(0,
+          typeFactory.createTypeWithNullability(typeFactory.createSqlType(SqlTypeName.VARCHAR), first.isNullable()));
+    } else {
+      types.set(0, typeFactory.createTypeWithNullability(first, !first.isNullable()));
+    }
+    RelDataType changed = typeFactory.createStructType(types, names);
+    assertNotEquals(changed, root.validatedRowType, "Fixture: the validated row changed");
+    return new RelRoot(root.rel, changed, root.kind, root.fields, root.collation);
+  }
+
+  /**
+   * A {@code t.*} whose filter holds a predicate subquery reads a second table, so it is not a direct star: it
+   * publishes positionally at the stored width and gives the ordinary arity reason once its base widens.
+   */
+  @Test
+  public void testStarWithPredicateSubqueryKeepsOrdinaryArityCheck() throws Exception {
+    org.apache.iceberg.Table titled =
+        putTable("tracking", "titled", schemaOf("id", "title"), PartitionSpec.unpartitioned());
+    provider.put("reports", "filtered",
+        sparkView("reports", "filtered",
+            "SELECT t.* FROM tracking.titled t WHERE t.id IN (SELECT label_id FROM lookup.labels)",
+            struct(bigintField("id"), stringField("title"))).build());
+    RelNode rel = new HiveToRelConverter(provider).convertView("reports", "filtered");
+    assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("id", "title"));
+    assertEquals(scannedTables(rel), Arrays.asList("lookup.labels", "tracking.titled"));
+
+    titled.updateSchema().addColumn("added", org.apache.iceberg.types.Types.StringType.get()).commit();
+    assertArityReason(
+        expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "filtered")),
+        "reports.filtered", 3, 2);
+  }
+
+  /**
+   * Iceberg's snapshots metadata table forwards its table operations to a partitioned physical base, but it is not
+   * that table: its own row resolves (a view selecting {@code snapshot_id} reads the two-part wrapper name), and a
+   * star over it wider than the stored schema gives the ordinary arity reason. The base's row has another width and
+   * its partition source is its last column, so borrowing the base's facts would wrongly prove a mapping.
+   */
+  @Test
+  public void testMetadataTableStarKeepsOrdinaryArityCheck() throws Exception {
+    org.apache.iceberg.Schema baseSchema = schemaOf("id", "new_data", "p");
+    org.apache.iceberg.Table base =
+        putTable("tracking", "timeline_base", baseSchema, PartitionSpec.builderFor(baseSchema).identity("p").build());
+    org.apache.iceberg.Table snapshots = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(base,
+        org.apache.iceberg.MetadataTableType.SNAPSHOTS);
+    assertTrue(snapshots instanceof org.apache.iceberg.HasTableOperations,
+        "Fixture: the metadata table exposes the base's table operations");
+    provider.put("tracking", "timeline", new IcebergTable(snapshots));
+    List<String> wrapperRow =
+        Arrays.asList("committed_at", "snapshot_id", "parent_id", "operation", "manifest_list", "summary");
+    assertEquals(
+        new HiveToRelConverter(provider).convertSql("SELECT * FROM tracking.timeline").getRowType().getFieldNames(),
+        wrapperRow, "Fixture: the wrapper's own row");
+
+    provider.put("reports", "timeline_ids", sparkView("reports", "timeline_ids",
+        "SELECT snapshot_id FROM tracking.timeline", struct(bigintField("snapshot_id"))).build());
+    Resolution ids = resolve(provider, "reports", "timeline_ids");
+    assertEquals(ids.rel.getRowType().getFieldNames(), Collections.singletonList("snapshot_id"));
+    assertEquals(trinoSingleTableOutputs(ids.trino, provider),
+        Collections.singletonList("snapshot_id=tracking.timeline.snapshot_id"), ids.trinoSql);
+
+    provider
+        .put("reports", "timeline_star",
+            sparkView("reports", "timeline_star", "SELECT * FROM tracking.timeline",
+                struct(bigintField("a"), bigintField("b"), bigintField("c"), bigintField("d"), bigintField("e")))
+                .build());
+    assertArityReason(
+        expectThrows(RuntimeException.class,
+            () -> new HiveToRelConverter(provider).convertView("reports", "timeline_star")),
+        "reports.timeline_star", 6, 5);
+  }
+
+  /**
+   * Iceberg's default {@code ADD COLUMN} appends after a partition source that ends the row ({@code [id, p]} becomes
+   * {@code [id, p, new]}): the sources no longer form the suffix, so the star gives the ordinary arity reason rather
+   * than publishing {@code new} under the stored name {@code p}.
+   */
+  @Test
+  public void testColumnAppendedAfterPartitionSourceKeepsOrdinaryArityCheck() throws Exception {
+    org.apache.iceberg.Schema schema = schemaOf("id", "p");
+    org.apache.iceberg.Table appended =
+        putTable("tracking", "appended", schema, PartitionSpec.builderFor(schema).identity("p").build());
+    provider.put("reports", "appended_star", sparkView("reports", "appended_star", "SELECT * FROM tracking.appended",
+        struct(bigintField("id"), stringField("p"))).build());
+    assertEquals(new HiveToRelConverter(provider).convertView("reports", "appended_star").getRowType().getFieldNames(),
+        Arrays.asList("id", "p"));
+
+    appended.updateSchema().addColumn("new", org.apache.iceberg.types.Types.StringType.get()).commit();
+    assertEquals(
+        new HiveToRelConverter(provider).convertSql("SELECT * FROM tracking.appended").getRowType().getFieldNames(),
+        Arrays.asList("id", "p", "new"), "Fixture: Iceberg appends after the partition source");
+    assertArityReason(
+        expectThrows(RuntimeException.class,
+            () -> new HiveToRelConverter(provider).convertView("reports", "appended_star")),
+        "reports.appended_star", 3, 2);
   }
 }

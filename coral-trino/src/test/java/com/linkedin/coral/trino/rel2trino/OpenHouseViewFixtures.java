@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -52,6 +53,7 @@ import com.linkedin.coral.common.types.CoralTypeKind;
 import com.linkedin.coral.common.types.PrimitiveType;
 import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.common.types.StructType;
+import com.linkedin.coral.common.types.TimestampType;
 import com.linkedin.coral.common.types.VarcharType;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
 import com.linkedin.coral.schema.avro.RelToAvroSchemaConverter;
@@ -78,7 +80,7 @@ import coral.shading.io.trino.sql.tree.Table;
 
 /**
  * Small local fixtures for the OpenHouse (OH) native view tests: a plain map-backed {@link CoralCatalog} provider,
- * fixed in-memory Iceberg tables, Spark-authored {@link CoralView}s, and targeted helpers over the observable outputs
+ * in-memory Iceberg tables, Spark-authored {@link CoralView}s, and targeted helpers over the observable outputs
  * (Calcite plan, parsed Trino SQL and Avro).
  */
 final class OpenHouseViewFixtures {
@@ -87,20 +89,30 @@ final class OpenHouseViewFixtures {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Fixed in-memory Iceberg tables and Coral types
+  // In-memory Iceberg tables and Coral types
   // ---------------------------------------------------------------------------------------------
 
-  /** A real Iceberg {@link BaseTable} whose metadata is held in memory and never changes. */
+  /** A real unpartitioned Iceberg {@link BaseTable} whose metadata is held in memory. */
   static IcebergTable icebergTable(String db, String name, org.apache.iceberg.Schema schema) {
-    TableMetadata metadata = TableMetadata.newTableMetadata(schema, PartitionSpec.unpartitioned(),
-        "memory://" + db + "/" + name, Collections.emptyMap());
-    return new IcebergTable(new BaseTable(new FixedTableOperations(metadata), db + "." + name));
+    return new IcebergTable(liveIcebergTable(db, name, schema, PartitionSpec.unpartitioned(), Collections.emptyMap()));
   }
 
-  private static final class FixedTableOperations implements TableOperations {
-    private final TableMetadata metadata;
+  /**
+   * A real Iceberg {@link BaseTable} with the given partition spec over in-memory metadata: Iceberg's own
+   * {@code updateSchema()} and {@code updateSpec()} commit a new metadata generation to the same table in place.
+   * {@code properties} may set {@code format-version} (v1 keeps a removed partition field as a {@code void} transform).
+   */
+  static org.apache.iceberg.Table liveIcebergTable(String db, String name, org.apache.iceberg.Schema schema,
+      PartitionSpec spec, Map<String, String> properties) {
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(schema, spec, "memory://" + db + "/" + name, new HashMap<>(properties));
+    return new BaseTable(new InMemoryTableOperations(metadata), db + "." + name);
+  }
 
-    FixedTableOperations(TableMetadata metadata) {
+  private static final class InMemoryTableOperations implements TableOperations {
+    private TableMetadata metadata;
+
+    InMemoryTableOperations(TableMetadata metadata) {
       this.metadata = metadata;
     }
 
@@ -116,7 +128,10 @@ final class OpenHouseViewFixtures {
 
     @Override
     public void commit(TableMetadata base, TableMetadata updated) {
-      throw new UnsupportedOperationException("Read-only fixture table");
+      if (base != metadata) {
+        throw new IllegalStateException("Stale fixture table metadata");
+      }
+      metadata = updated;
     }
 
     @Override
@@ -153,6 +168,10 @@ final class OpenHouseViewFixtures {
 
   static StructField stringField(String name) {
     return StructField.of(name, VarcharType.of(Integer.MAX_VALUE, true));
+  }
+
+  static StructField timestampField(String name) {
+    return StructField.of(name, TimestampType.of(6, true));
   }
 
   /** A legacy Hive metastore view with the given expanded text and one stored BIGINT column per name. */
@@ -300,6 +319,20 @@ final class OpenHouseViewFixtures {
       @Override
       public RelNode visit(TableScan scan) {
         scans.add(qualifiedTable(scan.getTable().getQualifiedName()));
+        return scan;
+      }
+    });
+    Collections.sort(scans);
+    return scans;
+  }
+
+  /** Every scan as {@code db.table[its full row]}, sorted. */
+  static List<String> scanRows(RelNode rel) {
+    List<String> scans = new ArrayList<>();
+    rel.accept(new RelShuttleImpl() {
+      @Override
+      public RelNode visit(TableScan scan) {
+        scans.add(qualifiedTable(scan.getTable().getQualifiedName()) + scan.getRowType().getFieldNames());
         return scan;
       }
     });
@@ -458,6 +491,111 @@ final class OpenHouseViewFixtures {
       }
     }
     return names;
+  }
+
+  /**
+   * Every top-level output of a Trino query over one physical table as {@code name=db.table.column}: each output must be
+   * a plain column of that table, referenced bare or through a qualifier visible in the FROM scope, and must exist in
+   * the table's current schema in {@code catalog}.
+   */
+  static List<String> trinoSingleTableOutputs(Statement statement, CoralCatalog catalog) {
+    QuerySpecification query = (QuerySpecification) ((Query) statement).getQueryBody();
+    VisibleTable relation = singleTable(query, catalog);
+    List<String> names = topLevelOutputNames(statement);
+    List<String> outputs = new ArrayList<>();
+    for (int i = 0; i < names.size(); i++) {
+      Node expression = ((SingleColumn) query.getSelect().getSelectItems().get(i)).getExpression();
+      outputs.add(names.get(i) + "=" + relation.column(expression));
+    }
+    return outputs;
+  }
+
+  /** The WHERE of a Trino query over one physical table as {@code db.table.column op literal}, or none. */
+  static List<String> trinoSingleTableWhere(Statement statement, CoralCatalog catalog) {
+    QuerySpecification query = (QuerySpecification) ((Query) statement).getQueryBody();
+    VisibleTable relation = singleTable(query, catalog);
+    if (!query.getWhere().isPresent()) {
+      return Collections.emptyList();
+    }
+    Node where = query.getWhere().get();
+    assertTrue(where instanceof ComparisonExpression, "Expected one comparison: " + where);
+    ComparisonExpression comparison = (ComparisonExpression) where;
+    return Collections.singletonList(relation.column(comparison.getLeft()) + " " + comparison.getOperator().getValue()
+        + " " + comparison.getRight());
+  }
+
+  /**
+   * The single FROM relation, a two-part physical table. With an alias only the alias qualifies its columns (the
+   * table's own name is hidden); without one, the table name or {@code db.table} does. A column-alias list renames the
+   * columns, which these readers do not model, so it fails.
+   */
+  private static VisibleTable singleTable(QuerySpecification query, CoralCatalog catalog) {
+    assertTrue(query.getFrom().isPresent(), "Expected a FROM: " + query);
+    Node from = query.getFrom().get();
+    Set<List<String>> qualifiers = new HashSet<>();
+    if (from instanceof AliasedRelation) {
+      AliasedRelation aliased = (AliasedRelation) from;
+      assertTrue(aliased.getColumnNames() == null || aliased.getColumnNames().isEmpty(),
+          "Column-alias lists are not supported: " + query);
+      qualifiers.add(Collections.singletonList(canonical(aliased.getAlias())));
+      from = aliased.getRelation();
+    }
+    assertTrue(from instanceof Table, "Expected one physical table: " + query);
+    List<String> parts = ((Table) from).getName().getParts();
+    assertEquals(parts.size(), 2, "Expected a two-part Trino name: " + parts);
+    String db = parts.get(0).toLowerCase(Locale.ROOT);
+    String name = parts.get(1).toLowerCase(Locale.ROOT);
+    if (qualifiers.isEmpty()) {
+      qualifiers.add(Collections.singletonList(name));
+      qualifiers.add(Arrays.asList(db, name));
+    }
+    CoralTable table = catalog.getTable(db, name);
+    assertNotNull(table, "Unknown Trino table " + db + "." + name);
+    Set<String> columns = new HashSet<>();
+    for (StructField field : ((StructType) table.getSchema()).getFields()) {
+      columns.add(field.getName().toLowerCase(Locale.ROOT));
+    }
+    return new VisibleTable(db + "." + name, qualifiers, columns);
+  }
+
+  private static String canonical(Identifier identifier) {
+    return identifier.getValue().toLowerCase(Locale.ROOT);
+  }
+
+  private static final class VisibleTable {
+    private final String table;
+    private final Set<List<String>> qualifiers;
+    private final Set<String> columns;
+
+    VisibleTable(String table, Set<List<String>> qualifiers, Set<String> columns) {
+      this.table = table;
+      this.qualifiers = qualifiers;
+      this.columns = columns;
+    }
+
+    /** The {@code db.table.column} a bare or visibly qualified column reference denotes. */
+    String column(Node expression) {
+      List<String> qualifier = new ArrayList<>();
+      Node column = expression;
+      if (expression instanceof DereferenceExpression) {
+        column = ((DereferenceExpression) expression).getField();
+        for (Node base = ((DereferenceExpression) expression).getBase();; base =
+            ((DereferenceExpression) base).getBase()) {
+          if (base instanceof Identifier) {
+            qualifier.add(0, canonical((Identifier) base));
+            break;
+          }
+          assertTrue(base instanceof DereferenceExpression, "Expected a column reference: " + expression);
+          qualifier.add(0, canonical(((DereferenceExpression) base).getField()));
+        }
+        assertTrue(qualifiers.contains(qualifier),
+            "Qualifier " + qualifier + " of " + expression + " is not visible; visible: " + qualifiers);
+      }
+      assertTrue(column instanceof Identifier, "Expected a plain column: " + expression);
+      String name = canonical((Identifier) column);
+      assertTrue(columns.contains(name), "No column " + name + " in " + table + " for " + expression);
+      return table + "." + name;
+    }
   }
 
   /**
