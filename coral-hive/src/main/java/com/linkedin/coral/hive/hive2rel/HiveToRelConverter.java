@@ -182,9 +182,9 @@ public class HiveToRelConverter extends ToRelConverter {
         throw new IllegalStateException("The view " + view.name() + " outputs " + root.fields.size()
             + " columns but its stored schema has " + publishedNames.size());
       }
-      RelNode rel = root.project(true);
+      RelNode rel = root.project();
       if (!rel.getRowType().getFieldNames().equals(publishedNames)) {
-        rel = RelOptUtil.createRename(rel, publishedNames);
+        rel = RelOptUtil.createRename(root.project(true), publishedNames);
       }
       return RelRoot.of(rel, root.kind);
     });
