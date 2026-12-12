@@ -27,8 +27,8 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import com.linkedin.coral.common.catalog.CoralView;
 import com.linkedin.coral.common.catalog.IcebergTable;
+import com.linkedin.coral.common.catalog.OpenHouseView;
 import com.linkedin.coral.common.types.StructType;
 import com.linkedin.coral.hive.hive2rel.HiveToRelConverter;
 import com.linkedin.coral.schema.avro.RelToAvroSchemaConverter;
@@ -40,7 +40,7 @@ import static org.testng.Assert.*;
 
 
 /**
- * Resolving OpenHouse (OH) Spark-authored native views ({@link CoralView}) supplied by an ordinary
+ * Resolving OpenHouse (OH) Spark-authored native views ({@link OpenHouseView}) supplied by an ordinary
  * {@link com.linkedin.coral.common.catalog.CoralCatalog} through Coral's existing Hive/Spark-to-Rel, Rel-to-Trino and
  * Rel-to-Avro pipeline. Every case uses public seams only: {@link HiveToRelConverter#convertView},
  * {@link HiveToRelConverter#convertSql}, {@link RelToTrinoConverter#convert},
@@ -124,7 +124,7 @@ public class OpenHouseViewIntegrationTest {
         sparkView("reports", "after_child",
             "SELECT c.id, c.label_name, e.region FROM child c JOIN events e ON c.id = e.id",
             struct(bigintField("id"), stringField("label_name"), stringField("region"))).build());
-    provider.put("reports", "no_default", CoralView.builder("reports", "no_default").sql("SELECT id FROM events")
+    provider.put("reports", "no_default", OpenHouseView.builder("reports", "no_default").sql("SELECT id FROM events")
         .dialect("spark").schema(struct(bigintField("id"))).build());
     HiveToRelConverter converter = new HiveToRelConverter(provider);
 
@@ -159,8 +159,8 @@ public class OpenHouseViewIntegrationTest {
   @Test(dataProvider = "unusableDefaultDatabase")
   public void testUnqualifiedReferenceWithoutUsableDefaultDatabaseFails(String description,
       List<String> defaultNamespace) throws Exception {
-    CoralView.Builder view = CoralView.builder("reports", "no_default").sql("SELECT id FROM events").dialect("spark")
-        .schema(struct(bigintField("id")));
+    OpenHouseView.Builder view = OpenHouseView.builder("reports", "no_default").sql("SELECT id FROM events")
+        .dialect("spark").schema(struct(bigintField("id")));
     if (defaultNamespace != null) {
       view.defaultNamespace(defaultNamespace);
     }
@@ -177,7 +177,7 @@ public class OpenHouseViewIntegrationTest {
   @Test
   public void testFullyQualifiedReferencesNeedNoDefaultDatabase() throws Exception {
     provider.put("reports", "qualified",
-        CoralView.builder("reports", "qualified").sql("SELECT id, label FROM tracking.events").dialect("spark")
+        OpenHouseView.builder("reports", "qualified").sql("SELECT id, label FROM tracking.events").dialect("spark")
             .schema(struct(bigintField("id"), stringField("label"))).defaultNamespace(Arrays.asList("reports", "sub"))
             .build());
 
@@ -337,7 +337,7 @@ public class OpenHouseViewIntegrationTest {
   @Test
   public void testNonSparkDialectFailsClearly() throws Exception {
     provider.put("reports", "other_dialect",
-        CoralView.builder("reports", "other_dialect").sql("SELECT id FROM tracking.events").dialect("trino")
+        OpenHouseView.builder("reports", "other_dialect").sql("SELECT id FROM tracking.events").dialect("trino")
             .schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("reports")).build());
 
     RuntimeException failure = expectThrows(RuntimeException.class,
@@ -439,7 +439,7 @@ public class OpenHouseViewIntegrationTest {
     // The stored declaration of the required physical id is an optional string.
     StructType stored = struct(stringField("key"), timestampField("day"), stringField("region"));
     provider.put("reports", "parted_star",
-        CoralView.builder("reports", "parted_star").sql("SELECT T.* FROM parted t WHERE t.id > 0").dialect("spark")
+        OpenHouseView.builder("reports", "parted_star").sql("SELECT T.* FROM parted t WHERE t.id > 0").dialect("spark")
             .schema(stored).defaultNamespace(Collections.singletonList("tracking")).build());
     provider.put("reports", "parted_explicit",
         sparkView("reports", "parted_explicit", "SELECT id, event_time, region_key FROM tracking.parted", stored)

@@ -46,9 +46,9 @@ import org.apache.iceberg.types.Types;
 
 import com.linkedin.coral.common.catalog.CoralCatalog;
 import com.linkedin.coral.common.catalog.CoralTable;
-import com.linkedin.coral.common.catalog.CoralView;
 import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.IcebergTable;
+import com.linkedin.coral.common.catalog.OpenHouseView;
 import com.linkedin.coral.common.types.CoralTypeKind;
 import com.linkedin.coral.common.types.PrimitiveType;
 import com.linkedin.coral.common.types.StructField;
@@ -80,7 +80,7 @@ import coral.shading.io.trino.sql.tree.Table;
 
 /**
  * Small local fixtures for the OpenHouse (OH) native view tests: a plain map-backed {@link CoralCatalog} provider,
- * in-memory Iceberg tables, Spark-authored {@link CoralView}s, and targeted helpers over the observable outputs
+ * in-memory Iceberg tables, Spark-authored {@link OpenHouseView}s, and targeted helpers over the observable outputs
  * (Calcite plan, parsed Trino SQL and Avro).
  */
 final class OpenHouseViewFixtures {
@@ -196,8 +196,8 @@ final class OpenHouseViewFixtures {
   }
 
   /** A Spark-authored view whose recorded default database is its own database. */
-  static CoralView.Builder sparkView(String db, String name, String sql, StructType storedSchema) {
-    return CoralView.builder(db, name).sql(sql).dialect("spark").schema(storedSchema)
+  static OpenHouseView.Builder sparkView(String db, String name, String sql, StructType storedSchema) {
+    return OpenHouseView.builder(db, name).sql(sql).dialect("spark").schema(storedSchema)
         .defaultNamespace(Collections.singletonList(db));
   }
 
@@ -279,7 +279,7 @@ final class OpenHouseViewFixtures {
                 + "SELECT events.id, concat(events.label, events.id) AS tag, events.label_name FROM events",
             struct(bigintField("id"), stringField("tag"), stringField("label_name"))).build());
     provider.put("reports", "child",
-        CoralView.builder("reports", "child")
+        OpenHouseView.builder("reports", "child")
             .sql("SELECT e.id, nvl(e.label, 'none') AS label, l.name AS label_name "
                 + "FROM events e LEFT JOIN lookup.labels l ON e.id = l.label_id WHERE e.region = 'us'")
             .dialect("spark").schema(struct(bigintField("id"), stringField("label"), stringField("label_name")))

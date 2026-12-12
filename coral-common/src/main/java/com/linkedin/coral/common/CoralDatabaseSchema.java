@@ -25,9 +25,9 @@ import org.apache.calcite.schema.impl.AbstractTable;
 
 import com.linkedin.coral.common.catalog.CoralCatalog;
 import com.linkedin.coral.common.catalog.CoralTable;
-import com.linkedin.coral.common.catalog.CoralView;
 import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.IcebergTable;
+import com.linkedin.coral.common.catalog.OpenHouseView;
 import com.linkedin.coral.common.types.CoralTypeToRelDataTypeConverter;
 
 import static com.google.common.base.Preconditions.checkNotNull;
@@ -104,9 +104,9 @@ public class CoralDatabaseSchema implements Schema {
     }
 
     // Dispatch based on CoralTable implementation type
-    if (coralTable instanceof CoralView) {
-      return new CoralCalciteViewAdapter((CoralView) coralTable, ImmutableList.of(CoralRootSchema.ROOT_SCHEMA, dbName),
-          name);
+    if (coralTable instanceof OpenHouseView) {
+      return new OpenHouseCalciteViewAdapter((OpenHouseView) coralTable,
+          ImmutableList.of(CoralRootSchema.ROOT_SCHEMA, dbName), name);
     } else if (coralTable instanceof IcebergTable) {
       return new IcebergCalciteTableAdapter((IcebergTable) coralTable);
     } else if (coralTable instanceof HiveTable) {
@@ -185,17 +185,17 @@ public class CoralDatabaseSchema implements Schema {
   }
 
   /**
-   * Bridges a catalog-native {@link CoralView} to Calcite: its row is the published schema, and converting it calls
+   * Bridges a catalog-native {@link OpenHouseView} to Calcite: its row is the published schema, and converting it calls
    * the existing {@link RelOptTable.ViewExpander}, which re-reads the view by the looked-up database and name and
    * expands it through the same converter as a named root. Like {@link HiveCalciteViewAdapter}, it passes the lookup's
    * own path, not any recorded default database.
    */
-  private static final class CoralCalciteViewAdapter extends AbstractTable implements TranslatableTable {
-    private final CoralView view;
+  private static final class OpenHouseCalciteViewAdapter extends AbstractTable implements TranslatableTable {
+    private final OpenHouseView view;
     private final List<String> schemaPath;
     private final String name;
 
-    CoralCalciteViewAdapter(CoralView view, List<String> schemaPath, String name) {
+    OpenHouseCalciteViewAdapter(OpenHouseView view, List<String> schemaPath, String name) {
       this.view = view;
       this.schemaPath = schemaPath;
       this.name = name;

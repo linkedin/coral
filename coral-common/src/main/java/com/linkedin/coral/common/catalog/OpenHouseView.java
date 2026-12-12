@@ -19,7 +19,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 
 /**
- * A catalog-native (for example OpenHouse) view handed to Coral by a {@link CoralCatalog}: its identity, the authored
+ * An OpenHouse view handed to Coral by a {@link CoralCatalog}: its identity, the authored
  * SQL, the dialect it was authored in, the published row and the namespace its unqualified relation names were
  * authored against.
  *
@@ -46,7 +46,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * definitions. No UNION rewrite is applied to native views, as it is for Hive views stored in the metastore, and native
  * UDF metadata is not supported.
  */
-public final class CoralView implements CoralTable {
+public final class OpenHouseView implements CoralTable {
 
   private final String databaseName;
   private final String viewName;
@@ -56,7 +56,7 @@ public final class CoralView implements CoralTable {
   private final List<String> defaultNamespace;
   private final Map<String, String> properties;
 
-  private CoralView(Builder builder) {
+  private OpenHouseView(Builder builder) {
     this.databaseName = builder.databaseName;
     this.viewName = builder.viewName;
     this.sql = builder.sql;
@@ -124,11 +124,11 @@ public final class CoralView implements CoralTable {
 
   @Override
   public String toString() {
-    return "CoralView{" + name() + "}";
+    return "OpenHouseView{" + name() + "}";
   }
 
   /**
-   * Builder for {@link CoralView}; the SQL, dialect and published schema are required.
+   * Builder for {@link OpenHouseView}; the SQL, dialect and published schema are required.
    */
   public static final class Builder {
     private final String databaseName;
@@ -175,12 +175,12 @@ public final class CoralView implements CoralTable {
       return this;
     }
 
-    public CoralView build() {
+    public OpenHouseView build() {
       String name = databaseName + "." + viewName;
       checkArgument(sql != null && !sql.trim().isEmpty(), "View %s needs its authored SQL", name);
       checkArgument(dialect != null && !dialect.trim().isEmpty(), "View %s needs its source dialect", name);
       checkArgument(schema != null, "View %s needs its published schema", name);
-      return new CoralView(this);
+      return new OpenHouseView(this);
     }
   }
 }
