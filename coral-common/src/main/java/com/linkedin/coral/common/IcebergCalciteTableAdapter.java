@@ -6,8 +6,8 @@
 package com.linkedin.coral.common;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.OptionalInt;
-import java.util.TreeSet;
 
 import com.google.common.base.Preconditions;
 
@@ -23,12 +23,9 @@ import org.apache.calcite.schema.Statistic;
 import org.apache.calcite.schema.Statistics;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlNode;
-import org.apache.iceberg.BaseTable;
-import org.apache.iceberg.PartitionField;
-import org.apache.iceberg.TableMetadata;
-import org.apache.iceberg.types.Types;
 
 import com.linkedin.coral.common.catalog.IcebergTable;
+import com.linkedin.coral.common.catalog.IcebergTable.PartitionSourceSnapshot;
 import com.linkedin.coral.common.catalog.TableType;
 import com.linkedin.coral.common.types.CoralTypeToRelDataTypeConverter;
 import com.linkedin.coral.common.types.StructType;
@@ -95,57 +92,23 @@ public class IcebergCalciteTableAdapter implements ScannableTable {
    * a known unpartitioned table has width 0. An empty result means Coral cannot prove a safe width.
    *
    * <p>The table schema and partition spec must come from the same Iceberg metadata snapshot, and its schema must match
-   * the planned scan. Only the exact stock {@link IcebergTable} over an Iceberg {@link BaseTable} qualifies, with every
-   * source a top-level column in the exact trailing suffix. Other wrappers, missing metadata, a row mismatch, void or
-   * nested sources, and non-suffix layouts return empty. Metadata-read failures propagate.
+   * the planned scan. Only the exact stock {@link IcebergTable} over an Iceberg {@link org.apache.iceberg.BaseTable}
+   * qualifies, with every source a top-level column in the exact trailing suffix. Other wrappers, missing metadata, a
+   * row mismatch, void or nested sources, and non-suffix layouts return empty. Metadata-read failures propagate.
    *
    * @param scanRowType the row of the scan being published
    * @param typeFactory the factory that builds the comparison row
    */
   public OptionalInt partitionSourceSuffixWidth(RelDataType scanRowType, RelDataTypeFactory typeFactory) {
-    if (coralTable.getClass() != IcebergTable.class) {
+    Optional<PartitionSourceSnapshot> snapshot = coralTable.partitionSourceSnapshot();
+    if (!snapshot.isPresent()) {
       return OptionalInt.empty();
     }
-    @SuppressWarnings("deprecation")
-    org.apache.iceberg.Table raw = coralTable.getIcebergTable();
-    if (raw == null || raw.getClass() != BaseTable.class) {
-      return OptionalInt.empty();
-    }
-    TableMetadata metadata = ((BaseTable) raw).operations().current();
-    if (metadata == null) {
-      return OptionalInt.empty();
-    }
-    RelDataType metadataRow =
-        CoralTypeToRelDataTypeConverter.convert(IcebergToCoralTypeConverter.convert(metadata.schema()), typeFactory);
+    RelDataType metadataRow = CoralTypeToRelDataTypeConverter.convert(snapshot.get().getSchema(), typeFactory);
     if (!sameRow(metadataRow, scanRowType)) {
       return OptionalInt.empty();
     }
-    List<PartitionField> fields = metadata.spec().fields();
-    if (fields.isEmpty()) {
-      return OptionalInt.of(0);
-    }
-    List<Types.NestedField> columns = metadata.schema().columns();
-    TreeSet<Integer> ordinals = new TreeSet<>();
-    for (PartitionField field : fields) {
-      int ordinal = -1;
-      for (int i = 0; i < columns.size() && !field.transform().isVoid(); i++) {
-        if (columns.get(i).fieldId() == field.sourceId()) {
-          ordinal = i;
-        }
-      }
-      if (ordinal < 0) {
-        return OptionalInt.empty();
-      }
-      ordinals.add(ordinal);
-    }
-    int k = ordinals.size();
-    int i = columns.size() - k;
-    for (int ordinal : ordinals) {
-      if (ordinal != i++) {
-        return OptionalInt.empty();
-      }
-    }
-    return OptionalInt.of(k);
+    return snapshot.get().partitionSourceSuffixWidth();
   }
 
   private static boolean sameRow(RelDataType first, RelDataType second) {
