@@ -90,21 +90,14 @@ public class IcebergCalciteTableAdapter implements ScannableTable {
   }
 
   /**
-   * Proves how many trailing columns of this physical table are the sources of its partition spec, for a caller that
-   * widens a native view's direct star: the stored view row is then the first {@code N - k} columns of the current row
-   * followed by those {@code k} trailing columns.
+   * Returns the number of distinct partition-source columns at the end of this table's row, if Coral can prove that
+   * count for the scan. For example, row {@code (id, title, region)} partitioned by {@code region} has suffix width 1;
+   * a known unpartitioned table has width 0. An empty result means Coral cannot prove a safe width.
    *
-   * <p>The proof is made from one immutable metadata generation: the table must be exactly an {@link IcebergTable}
-   * over exactly an Iceberg {@link BaseTable}, whose single {@code operations().current()} supplies both the schema
-   * and the partition spec. The row derived from that schema must equal {@code scanRowType}, the row of the scan that
-   * is actually in the plan, in field names, order and types. It never reads the schema or spec separately, the
-   * properties, or the catalog again, and keeps nothing of the metadata.
-   *
-   * <p>The result is empty, meaning nothing is proven (never "unpartitioned"), for any other wrapper (for example a
-   * metadata table, which implements {@code HasTableOperations} over its base table's operations but exposes a
-   * different row), absent metadata, a row that differs from the scan, a void transform, a source that is not a top-level column, or
-   * sources that are not exactly the last columns. A spec without fields is known to be unpartitioned and gives zero.
-   * A failure of the metadata read itself propagates.
+   * <p>The table schema and partition spec must come from the same Iceberg metadata snapshot, and its schema must match
+   * the planned scan. Only the exact stock {@link IcebergTable} over an Iceberg {@link BaseTable} qualifies, with every
+   * source a top-level column in the exact trailing suffix. Other wrappers, missing metadata, a row mismatch, void or
+   * nested sources, and non-suffix layouts return empty. Metadata-read failures propagate.
    *
    * @param scanRowType the row of the scan being published
    * @param typeFactory the factory that builds the comparison row
