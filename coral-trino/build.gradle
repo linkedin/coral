@@ -14,4 +14,6 @@ dependencies {
   testImplementation deps.'hadoop'.'hadoop-mapreduce-client-common'
   testImplementation deps.'kryo'
   testImplementation deps.'jetbrains'
+  // OpenHouse view integration tests infer Avro schemas from the same expanded plan
+  testImplementation project(':coral-schema')
 }

@@ -5,6 +5,10 @@
  */
 package com.linkedin.coral.common;
 
+import java.util.List;
+import java.util.Optional;
+import java.util.OptionalInt;
+
 import com.google.common.base.Preconditions;
 
 import org.apache.calcite.DataContext;
@@ -12,6 +16,7 @@ import org.apache.calcite.config.CalciteConnectionConfig;
 import org.apache.calcite.linq4j.Enumerable;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.schema.ScannableTable;
 import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.Statistic;
@@ -20,6 +25,7 @@ import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlNode;
 
 import com.linkedin.coral.common.catalog.IcebergTable;
+import com.linkedin.coral.common.catalog.IcebergTable.PartitionSourceSnapshot;
 import com.linkedin.coral.common.catalog.TableType;
 import com.linkedin.coral.common.types.CoralTypeToRelDataTypeConverter;
 import com.linkedin.coral.common.types.StructType;
@@ -78,6 +84,45 @@ public class IcebergCalciteTableAdapter implements ScannableTable {
 
     // Step 2: Coral → Calcite
     return CoralTypeToRelDataTypeConverter.convert(structType, typeFactory);
+  }
+
+  /**
+   * Returns the number of distinct partition-source columns at the end of this table's row, if Coral can prove that
+   * count for the scan. For example, row {@code (id, title, region)} partitioned by {@code region} has suffix width 1;
+   * a known unpartitioned table has width 0. An empty result means Coral cannot prove a safe width.
+   *
+   * <p>The table schema and partition spec must come from the same Iceberg metadata snapshot, and its schema must match
+   * the planned scan. Only the exact stock {@link IcebergTable} over an Iceberg {@link org.apache.iceberg.BaseTable}
+   * qualifies, with every source a top-level column in the exact trailing suffix. Other wrappers, missing metadata, a
+   * row mismatch, void or nested sources, and non-suffix layouts return empty. Metadata-read failures propagate.
+   *
+   * @param scanRowType the row of the scan being published
+   * @param typeFactory the factory that builds the comparison row
+   */
+  public OptionalInt partitionSourceSuffixWidth(RelDataType scanRowType, RelDataTypeFactory typeFactory) {
+    Optional<PartitionSourceSnapshot> snapshot = coralTable.partitionSourceSnapshot();
+    if (!snapshot.isPresent()) {
+      return OptionalInt.empty();
+    }
+    RelDataType metadataRow = CoralTypeToRelDataTypeConverter.convert(snapshot.get().getSchema(), typeFactory);
+    if (!sameRow(metadataRow, scanRowType)) {
+      return OptionalInt.empty();
+    }
+    return snapshot.get().partitionSourceSuffixWidth();
+  }
+
+  private static boolean sameRow(RelDataType first, RelDataType second) {
+    List<RelDataTypeField> a = first.getFieldList();
+    List<RelDataTypeField> b = second.getFieldList();
+    if (a.size() != b.size()) {
+      return false;
+    }
+    for (int i = 0; i < a.size(); i++) {
+      if (!a.get(i).getName().equals(b.get(i).getName()) || !a.get(i).getType().equals(b.get(i).getType())) {
+        return false;
+      }
+    }
+    return true;
   }
 
   @Override

@@ -6,6 +6,7 @@
 package com.linkedin.coral.common;
 
 import java.util.Collection;
+import java.util.List;
 import java.util.Set;
 
 import javax.annotation.Nonnull;
@@ -14,13 +15,20 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
 import org.apache.calcite.linq4j.tree.Expression;
+import org.apache.calcite.plan.RelOptTable;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelProtoDataType;
 import org.apache.calcite.schema.*;
+import org.apache.calcite.schema.impl.AbstractTable;
 
 import com.linkedin.coral.common.catalog.CoralCatalog;
 import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.IcebergTable;
+import com.linkedin.coral.common.catalog.OpenHouseView;
+import com.linkedin.coral.common.types.CoralTypeToRelDataTypeConverter;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.linkedin.coral.common.catalog.TableType.VIEW;
@@ -79,6 +87,7 @@ public class CoralDatabaseSchema implements Schema {
    *
    * <p>This method performs format-aware dispatch:
    * <ul>
+   *   <li>Catalog-native views → a view that expands through the existing view expander</li>
    *   <li>Iceberg tables → {@link IcebergCalciteTableAdapter}</li>
    *   <li>Hive views → {@link HiveCalciteViewAdapter}</li>
    *   <li>Hive tables → {@link HiveCalciteTableAdapter}</li>
@@ -95,7 +104,10 @@ public class CoralDatabaseSchema implements Schema {
     }
 
     // Dispatch based on CoralTable implementation type
-    if (coralTable instanceof IcebergTable) {
+    if (coralTable instanceof OpenHouseView) {
+      return new OpenHouseCalciteViewAdapter((OpenHouseView) coralTable,
+          ImmutableList.of(CoralRootSchema.ROOT_SCHEMA, dbName), name);
+    } else if (coralTable instanceof IcebergTable) {
       return new IcebergCalciteTableAdapter((IcebergTable) coralTable);
     } else if (coralTable instanceof HiveTable) {
       HiveTable hiveTable = (HiveTable) coralTable;
@@ -170,5 +182,38 @@ public class CoralDatabaseSchema implements Schema {
   @Override
   public Schema snapshot(SchemaVersion schemaVersion) {
     return this;
+  }
+
+  /**
+   * Bridges a catalog-native {@link OpenHouseView} to Calcite: its row is the published schema, and converting it calls
+   * the existing {@link RelOptTable.ViewExpander}, which re-reads the view by the looked-up database and name and
+   * expands it through the same converter as a named root. Like {@link HiveCalciteViewAdapter}, it passes the lookup's
+   * own path, not any recorded default database.
+   */
+  private static final class OpenHouseCalciteViewAdapter extends AbstractTable implements TranslatableTable {
+    private final OpenHouseView view;
+    private final List<String> schemaPath;
+    private final String name;
+
+    OpenHouseCalciteViewAdapter(OpenHouseView view, List<String> schemaPath, String name) {
+      this.view = view;
+      this.schemaPath = schemaPath;
+      this.name = name;
+    }
+
+    @Override
+    public RelDataType getRowType(RelDataTypeFactory typeFactory) {
+      return CoralTypeToRelDataTypeConverter.convert(view.getSchema(), typeFactory);
+    }
+
+    @Override
+    public Schema.TableType getJdbcTableType() {
+      return Schema.TableType.VIEW;
+    }
+
+    @Override
+    public RelNode toRel(RelOptTable.ToRelContext relContext, RelOptTable relOptTable) {
+      return relContext.expandView(relOptTable.getRowType(), view.getSql(), schemaPath, ImmutableList.of(name)).rel;
+    }
   }
 }
