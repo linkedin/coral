@@ -31,7 +31,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * <p>Supports Spark-authored SQL through Coral's SQL-to-relational pipeline, one- or two-part relation names, and
  * acyclic view chains. Unqualified names resolve in {@link #getDefaultDatabase() the recorded default database}.
  * Other dialects (including Trino), cyclic definitions, and catalog qualifiers outside the provider's own catalog are
- * unsupported.
+ * not yet supported.
  * Results are published by position under stored names; arity must match and computed types are retained.
  *
  * <p>For a sole {@code *} or {@code t.*}, optionally with a filter, over one physical Iceberg table, eligible growth
