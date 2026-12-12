@@ -28,24 +28,20 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * metadata consistency across repeated reads and the lifecycle of its resources; Coral reads a view's definition when
  * it expands it and keeps nothing.
  *
- * <p>Supported: Spark-authored SQL parsed through Coral's existing SQL-to-relational pipeline (Trino-authored SQL is
- * not supported), relation names of one or two parts ({@code db.table}, or {@code table} resolved in
- * {@link #getDefaultDatabase() the recorded default database}), and an acyclic chain of views. The output is published
- * by position under the published column names; the number of visible
- * output columns must equal the number of published columns, and computed types are kept (they are not compared with
- * or cast to the published types). The one exception is a sole {@code *} or {@code t.*}, with at most a filter,
- * directly over one physical Iceberg table whose current row has grown: the published columns are then the first
- * {@code N - k} columns of the current row followed by its {@code k} trailing partition-source columns ({@code k} is
- * zero for a table known to be unpartitioned). This presumes the same physical table, additions only immediately before
- * an unchanged set of last-positioned partition sources (or at the end, when unpartitioned), and no rename, removal or
- * reorder. Coral cannot verify the historical table, its layout, partition sources or original width, so an undetected
- * violation of these assumptions, including a provider's published schema that is simply too short even though the
- * table never changed, silently publishes shifted columns under the published names with their current types. A default {@code ADD COLUMN} on a partitioned table whose sources are last lands
- * after them and keeps the ordinary mismatch error, as do other shapes (explicit projections, joins, derived rows,
- * sets, DISTINCT, ORDER BY, LIMIT, predicate sub-queries) and tables whose partition facts are not available from an
- * ordinary physical table. Not supported: other dialects, a recorded catalog other than the provider's own, and cyclic
- * definitions. No UNION rewrite is applied to native views, as it is for Hive views stored in the metastore, and native
- * UDF metadata is not supported.
+ * <p>Supports Spark-authored SQL through Coral's SQL-to-relational pipeline, one- or two-part relation names, and
+ * acyclic view chains. Unqualified names resolve in {@link #getDefaultDatabase() the recorded default database}.
+ * Other dialects (including Trino), cyclic definitions, and catalog qualifiers outside the provider's own catalog are
+ * unsupported.
+ * Results are published by position under stored names; arity must match and computed types are retained.
+ *
+ * <p>For a sole {@code *} or {@code t.*}, optionally with a filter, over one physical Iceberg table, eligible growth
+ * preserves the stored width by selecting the first {@code N - k} current columns and the trailing {@code k}
+ * partition-source columns ({@code N} is the stored width; {@code k=0} for a known unpartitioned table). This assumes
+ * the same table, no rename, removal or reorder, and additions before unchanged trailing partition sources (or at the
+ * end if unpartitioned). Default appends after partition sources and other shapes retain ordinary arity behavior.
+ * Coral cannot verify table identity, history or original width, so violations, including an undersized stored schema,
+ * can silently map shifted columns under stored names. Native UDF metadata is unsupported, and no UNION rewrite is
+ * applied to native views.
  */
 public final class OpenHouseView implements CoralTable {
 
