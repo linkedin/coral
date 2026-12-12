@@ -28,9 +28,10 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * metadata consistency across repeated reads and the lifecycle of its resources; Coral reads a view's definition when
  * it expands it and keeps nothing.
  *
- * <p>Supported: {@code spark} SQL that the existing Hive/Spark front end parses, relation names of one or two parts
- * ({@code db.table}, or {@code table} resolved in {@link #getDefaultDatabase() the recorded default database}), and an
- * acyclic chain of views. The output is published by position under the published column names; the number of visible
+ * <p>Supported: Spark-authored SQL parsed through Coral's existing SQL-to-relational pipeline (Trino-authored SQL is
+ * not supported), relation names of one or two parts ({@code db.table}, or {@code table} resolved in
+ * {@link #getDefaultDatabase() the recorded default database}), and an acyclic chain of views. The output is published
+ * by position under the published column names; the number of visible
  * output columns must equal the number of published columns, and computed types are kept (they are not compared with
  * or cast to the published types). The one exception is a sole {@code *} or {@code t.*}, with at most a filter,
  * directly over one physical Iceberg table whose current row has grown: the published columns are then the first
